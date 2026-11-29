@@ -2325,7 +2325,11 @@ def test_projected_trees_for_wide_data(monkeypatch):
     monkeypatch.setattr(pynnd, "project_for_trees", recording)
     wide = _clustered(2000, 2048)
     k = 10
-    projected = NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0)
+    # SQ8 code trees replace the projection when used ("auto" at this width)
+    NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0)
+    assert calls == []
+    projected = NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0,
+                          tree_codes=False)
     assert calls == [wide.shape]
     exact = NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0,
                       progressive_build=False)

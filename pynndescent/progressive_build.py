@@ -169,16 +169,12 @@ def _row_weights(data, kernel, offsets, scales, lo, hi, code_means, code_norms, 
             meta[i, 3] = np.float32(0.0)
 
 
-def encode_sq8_build(data, kernel):
-    """(codes, weights, meta) for the approximate build phase of ``data``.
+def sq8_build_codes(data):
+    """(codes, lo, scales, hi): SQ8 codes of ``data`` for the build phase.
 
-    Each feature's code range spans its ``CLIP_QUANTILE``..``1 - CLIP_QUANTILE``
-    quantiles (estimated on a row sample) rather than its full min/max: a few
-    extreme values would otherwise stretch the range until nearly every row
-    falls into a handful of codes (one value 1000 std out squeezes 98% of a
-    feature into ~1 code, and the approximate phase goes blind). Values outside
-    the range are clamped to the end codes; the exact re-score repairs the few
-    rows this distorts.
+    Each feature's code range spans its full range, or its ``CLIP_QUANTILE``..
+    ``1 - CLIP_QUANTILE`` sample quantiles when it has outliers (see
+    :func:`_clipped_column_ranges`). Rows are zero-padded to cache lines.
     """
     n, dim = data.shape
     lo, hi = _clipped_column_ranges(data)
@@ -188,11 +184,34 @@ def encode_sq8_build(data, kernel):
     scales = np.where(
         scales > np.finfo(np.float32).tiny * 255.0, scales, np.float32(1.0)
     ).astype(np.float32)
-    offsets = lo.astype(np.float32)
+    lo = lo.astype(np.float32)
     width = -(-dim // CACHE_LINE) * CACHE_LINE
     codes = _aligned_empty((n, width), np.uint8)
     codes[:, dim:] = 0
-    _encode_sq8(data, offsets, (np.float32(1.0) / scales).astype(np.float32), codes[:, :dim])
+    _encode_sq8(data, lo, (np.float32(1.0) / scales).astype(np.float32), codes[:, :dim])
+    return codes, lo, scales, hi
+
+
+def encode_sq8_build(data, kernel, codes=None):
+    """(codes, weights, meta) for the approximate build phase of ``data``.
+
+    Each feature's code range spans its ``CLIP_QUANTILE``..``1 - CLIP_QUANTILE``
+    quantiles (estimated on a row sample) rather than its full min/max: a few
+    extreme values would otherwise stretch the range until nearly every row
+    falls into a handful of codes (one value 1000 std out squeezes 98% of a
+    feature into ~1 code, and the approximate phase goes blind). Values outside
+    the range are clamped to the end codes; the exact re-score repairs the few
+    rows this distorts.
+
+    ``codes`` may be a :func:`sq8_build_codes` result for ``data`` (e.g. the
+    codes the initialisation forest was built on), which is then reused.
+    """
+    n, dim = data.shape
+    if codes is None:
+        codes = sq8_build_codes(data)
+    codes, offsets, scales, hi = codes
+    lo = offsets
+    width = codes.shape[1]
     layout = code_layout_scales(scales, 8, width)
     means, norms = _code_statistics(codes, layout, kernel == KERNEL_SQEUCLIDEAN)
     weights = _aligned_empty((n, 1, width), np.int8)
@@ -522,7 +541,7 @@ def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
 def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel, n_iters,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
-                           exact_iters=None):
+                           exact_iters=None, codes=None):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
@@ -541,7 +560,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         join_leaves = _join_leaves_alternative_dot
         rescore = _rescore_alternative_dot
 
-    codes, weights, meta = encode_sq8_build(data, kernel)
+    codes, weights, meta = encode_sq8_build(data, kernel, codes)
     lines = default_prefetch_lines(codes)
     heap = make_heap(n, width)
     offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
