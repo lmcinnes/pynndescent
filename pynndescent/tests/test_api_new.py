@@ -294,6 +294,30 @@ def test_init_graph_with_init_dist(data):
 	)
 
 
+@pytest.mark.parametrize("metric", ["euclidean", "l2"])
+def test_euclidean_init_dist_uses_metric_units(metric):
+    data = np.array([[0.0], [0.25], [4.0], [12.0]], dtype=np.float32)
+    distances = np.abs(data - data.T)
+    neighbors = np.argsort(distances, axis=1)
+    init_graph = neighbors[:, 1:].astype(np.int32)
+    init_dist = np.take_along_axis(distances, init_graph, axis=1)
+
+    index = _build(
+        data,
+        metric=metric,
+        n_neighbors=3,
+        n_iters=0,
+        init_graph=init_graph,
+        init_dist=init_dist,
+    )
+    indices, result = index.neighbor_graph
+    np.testing.assert_array_equal(indices, neighbors[:, :3])
+    np.testing.assert_allclose(result, np.take_along_axis(distances, indices, axis=1))
+    np.testing.assert_array_equal(
+        init_dist, np.take_along_axis(distances, init_graph, axis=1)
+    )
+
+
 def test_init_graph_with_unknown_entries_is_completed(data):
 	truth = NearestNeighbors(n_neighbors=16).fit(data).kneighbors(data)[1][:, 1:]
 	partial = truth.astype(np.int32)

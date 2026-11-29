@@ -1515,6 +1515,9 @@ class NNDescent:
                     _init_graph = initalize_heap_from_graph_indices_and_distances(
                         _init_graph, init_graph, init_dist
                     )
+                    if self._distance_correction is np.sqrt:
+                        # The Euclidean heap stores squared distances.
+                        np.square(_init_graph[1], out=_init_graph[1])
 
             if verbose:
                 print(ts(), "NN descent for", str(n_iters), "iterations")
