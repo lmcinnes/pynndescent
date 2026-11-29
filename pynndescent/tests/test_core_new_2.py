@@ -788,20 +788,20 @@ def test_sinkhorn_distance_decreases_with_regularization_and_hits_the_product_li
 	assert values[-1] >= wasserstein_distance(np.arange(n) / (n - 1), np.arange(n) / (n - 1), x, y) - 1e-6
 
 
-def test_sinkhorn_distance_batch_matches_row_by_row_distance():
-	"""Check sinkhorn distance batch matches row by row distance."""
-	rs = np.random.RandomState(12)
-	n = 6
-	x = _dist(rs, n)
-	y = np.stack([_dist(rs, n) for _ in range(n)])
-	cost = _grid_cost(n, n)
-	got = ot.sinkhorn_distance_batch(x, y, cost, 0.5)
-	assert got.shape == (n,)
-	expected = [ot.sinkhorn_distance(x, y[i], cost, 0.5) for i in range(n)]
-	np.testing.assert_allclose(got, expected, rtol=1e-6)
-	for i in range(n):
-		plan = _numpy_sinkhorn_plan(x, y[i], cost, 0.5)
-		assert got[i] == pytest.approx((plan * cost).sum(), rel=1e-6)
+@pytest.mark.parametrize("batch_size, dim_x, dim_y", [(6, 6, 6), (3, 4, 6)])
+def test_sinkhorn_distance_batch_matches_row_by_row_distance(batch_size, dim_x, dim_y):
+    """Check sinkhorn distance batch matches row by row distance."""
+    rs = np.random.RandomState(12)
+    x = _dist(rs, dim_x)
+    y = np.stack([_dist(rs, dim_y) for _ in range(batch_size)])
+    cost = _grid_cost(dim_x, dim_y)
+    got = ot.sinkhorn_distance_batch(x, y, cost, 0.5)
+    assert got.shape == (batch_size,)
+    expected = [ot.sinkhorn_distance(x, row, cost, 0.5) for row in y]
+    np.testing.assert_allclose(got, expected, rtol=1e-6)
+    for i, row in enumerate(y):
+        plan = _numpy_sinkhorn_plan(x, row, cost, 0.5)
+        assert got[i] == pytest.approx((plan * cost).sum(), rel=1e-6)
 
 
 def test_make_fixed_cost_sinkhorn_distance_matches_sinkhorn_distance():
