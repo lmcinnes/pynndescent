@@ -1243,7 +1243,7 @@ def true_angular(x, y):
         return FLOAT32_MAX
     else:
         result = result / np.sqrt(norm_x * norm_y)
-        return np.arccos(result) / np.pi
+        return np.arccos(min(result, 1.0)) / np.pi
 
 
 @numba.vectorize(fastmath=True)
@@ -1253,7 +1253,7 @@ def true_angular_from_alt_cosine(d):
     .. math::
         D_{angular}(x, y) = \frac{\arccos(2^{-D_{alt}})}{\pi}
     """
-    return np.arccos(pow(2.0, -d)) / np.pi
+    return np.arccos(min(pow(2.0, -d), 1.0)) / np.pi
 
 
 @numba.njit(fastmath=True)
