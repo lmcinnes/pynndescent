@@ -399,7 +399,7 @@ def _join_candidates_alternative_dot(update_array, n_updates_per_thread, new_blo
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_leaves_sqeuclidean(update_array, n_updates_per_thread, leaf_block, heap_d, codes,
                              weights, meta, lines, n_threads):
-    leaves_per_thread = leaf_block.shape[0] // n_threads + 1
+    leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_leaves_thread(
             t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
@@ -410,7 +410,7 @@ def _join_leaves_sqeuclidean(update_array, n_updates_per_thread, leaf_block, hea
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_leaves_alternative_dot(update_array, n_updates_per_thread, leaf_block, heap_d,
                                  codes, weights, meta, lines, n_threads):
-    leaves_per_thread = leaf_block.shape[0] // n_threads + 1
+    leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_leaves_thread(
             t, update_array, leaf_block, heap_d, codes, weights, meta, lines,

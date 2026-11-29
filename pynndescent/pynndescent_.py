@@ -141,7 +141,8 @@ def generate_leaf_updates(
 ):
     """Generate leaf updates into pre-allocated arrays for parallel efficiency."""
     n_leaves = leaf_block.shape[0]
-    leaves_per_thread = (n_leaves // n_threads) + 1
+    # Ceiling division: the buffers hold block_size / n_threads full leaves.
+    leaves_per_thread = (n_leaves + n_threads - 1) // n_threads
     heap_distances = current_graph[1]
 
     # Reset update counts
