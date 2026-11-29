@@ -925,6 +925,26 @@ def _assert_updates_match(got, expected, rtol=2e-4):
 			assert d1 == pytest.approx(d2, rel=rtol, abs=1e-5)
 
 
+def _as_one_sided(update_lists, hd):
+	"""The batched kernels' encoding of two-sided reference updates: each side is
+	kept only if it can enter that heap (d below its threshold), and an update
+	with a single such side is written (target, ~other, d)."""
+	result = []
+	for ups in update_lists:
+		out = []
+		for p, q, d in ups:
+			to_p = d < hd[p, 0]
+			to_q = d < hd[q, 0]
+			if to_p and to_q:
+				out.append((p, q, d))
+			elif to_p:
+				out.append((p, ~q, d))
+			elif to_q:
+				out.append((q, ~p, d))
+		result.append(out)
+	return result
+
+
 def _thresholds(rs, n, k, scale):
 	hd = np.full((n, k), np.inf, dtype=np.float32)
 	finite = rs.rand(n) < 0.7
@@ -1142,6 +1162,78 @@ def test_sort_updates_by_block_buckets_and_apply_sorted_equals_apply(n_threads):
 	assert c1 == c2 and c1 > 0
 	for a, b in zip(g1, g2):
 		np.testing.assert_array_equal(a, b)
+
+
+def _one_sided_mix(rs, update_lists):
+	"""Turn about half of the updates into one-sided (p, ~q, d) form."""
+	return [
+		[(p, ~q, d) if rs.rand() < 0.5 else (p, q, d) for p, q, d in ups]
+		for ups in update_lists
+	]
+
+
+def _apply_reference_one_sided(graph, update_lists):
+	rows = [
+		_row_entries(graph[0][i], graph[1][i], graph[2][i]) for i in range(graph[0].shape[0])
+	]
+	changes = 0
+	for ups in update_lists:
+		for p, q, d in ups:
+			if q < 0:
+				changes += _ref_push(rows[p], np.float32(d), ~q, 1, True)
+			else:
+				changes += _ref_push(rows[p], np.float32(d), q, 1, True)
+				changes += _ref_push(rows[q], np.float32(d), p, 1, True)
+	return rows, changes
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 4])
+def test_one_sided_updates_only_enter_their_target(n_threads):
+	"""One-sided updates (p, ~q, d) are pushed into p's heap only, by both the
+	scanning and the bucketed appliers."""
+	rs = np.random.RandomState(80 + n_threads)
+	n, k, per = 700, 4, 40
+	graph = _random_heap(rs, n, k, n, 3)
+	ups = _one_sided_mix(rs, _random_updates(rs, n, n_threads, per))
+	update_array, counts = _pack_updates(ups, 50)
+	expected_rows, expected_changes = _apply_reference_one_sided(graph, ups)
+	g1, g2 = _copy_graph(graph), _copy_graph(graph)
+	assert U.apply_graph_update_array(g1, update_array, counts, n_threads) == expected_changes
+	sorted_updates = np.zeros((n_threads, 100, 3), dtype=np.float32)
+	offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
+	U.sort_updates_by_block(update_array, counts, sorted_updates, offsets, n, n_threads)
+	ids = sorted_updates.view(np.int32)
+	for t in range(n_threads):
+		for b in range(n_threads):
+			for j in range(offsets[t, b], offsets[t, b + 1]):
+				p, q = int(ids[t, j, 0]), int(ids[t, j, 1])
+				# routed to p's owner, and to q's only when two-sided
+				assert _owner(p, n_threads) == b or (q >= 0 and _owner(q, n_threads) == b)
+	assert U.apply_sorted_graph_update_array(g2, sorted_updates, offsets, n_threads) == expected_changes
+	for i in range(n):
+		assert sorted(_row_entries(g1[0][i], g1[1][i], g1[2][i])) == sorted(expected_rows[i])
+	for a, b in zip(g1, g2):
+		np.testing.assert_array_equal(a, b)
+
+
+def test_emit_writes_only_the_sides_that_can_accept():
+	"""kernels._emit: two-sided, one-sided towards either endpoint, or nothing."""
+	@numba.njit(fastmath=True)
+	def emit(d, thresh_p, thresh_q):
+		update_array = np.zeros((1, 2, 3), np.float32)
+		heap_distances = np.zeros((3, 1), np.float32)
+		heap_distances[2, 0] = thresh_q
+		n = kernels._emit(update_array, 0, 0, np.int32(1), np.int32(2), d, thresh_p, heap_distances)
+		p, q, two_sided = U.decode_update(update_array[0, 0, 0], update_array[0, 0, 1])
+		return n, p, q, two_sided
+
+	f = np.float32
+	inf = f(np.inf)
+	assert emit(f(0.5), inf, inf) == (1, 1, 2, True)
+	assert emit(f(0.5), f(0.9), f(0.6)) == (1, 1, 2, True)
+	assert emit(f(0.5), f(0.9), f(0.5)) == (1, 1, 2, False)  # ties are rejected
+	assert emit(f(0.5), f(0.2), inf) == (1, 2, 1, False)
+	assert emit(f(0.5), f(0.5), f(0.1))[0] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1687,6 +1779,8 @@ def test_generate_graph_update_array_batched_matches_reference(kernel, max_updat
 	ref = _ref_sqeuclid if kernel == 1 else _ref_alt_dot
 	expected = _ref_join_updates(new_blk, old_blk, hd, data, n_threads, max_updates, ref, True)
 	assert sum(len(e) for e in expected) > 0
+	expected = _as_one_sided(expected, hd)
+	assert any(q < 0 for e in expected for _, q, _ in e)
 	_assert_updates_match(_unpack_updates(update_array, counts), expected)
 	if max_updates < 20:
 		assert (counts == max_updates).any()
@@ -1707,4 +1801,6 @@ def test_generate_graph_update_array_batched_agrees_with_pairwise_generator(kern
 	c2 = np.zeros(n_threads, dtype=np.int64)
 	U.generate_graph_update_array(ua1, c1, new_blk, old_blk, graph, data, dist, n_threads)
 	kernels.generate_graph_update_array_batched(ua2, c2, new_blk, old_blk, graph, data, kernel, n_threads)
-	_assert_updates_match(_unpack_updates(ua2, c2), _unpack_updates(ua1, c1), rtol=1e-3)
+	_assert_updates_match(
+		_unpack_updates(ua2, c2), _as_one_sided(_unpack_updates(ua1, c1), hd), rtol=1e-3
+	)

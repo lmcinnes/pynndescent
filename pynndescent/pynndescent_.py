@@ -69,6 +69,7 @@ from pynndescent.kernels import (
     select_kernel,
     generate_graph_update_array_batched,
     four_distances,
+    _emit,
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
 from pynndescent.progressive_build import (
@@ -168,13 +169,12 @@ def generate_leaf_updates(
                         break
 
                     d = dist(data[p], data[q])
-                    max_threshold = max(heap_distances[p, 0], heap_distances[q, 0])
-                    if d < max_threshold:
-                        if count < max_updates:
-                            updates[t, count, 0] = int32_bits_as_float32(p)
-                            updates[t, count, 1] = int32_bits_as_float32(q)
-                            updates[t, count, 2] = d
-                            count += 1
+                    # one-sided where only one heap can take it (see _emit)
+                    if count < max_updates:
+                        count = _emit(
+                            updates, t, count, p, q, d, heap_distances[p, 0],
+                            heap_distances,
+                        )
 
         n_updates_per_thread[t] = count
 

@@ -950,6 +950,21 @@ def generate_graph_update_array(
         n_updates_per_thread[t] = idx
 
 
+@numba.njit(inline="always")
+def decode_update(p_bits, q_bits):
+    """(p, q, two_sided) of an update row.
+
+    A two-sided update ``(p, q, d)`` is pushed into both heaps; a one-sided
+    update is stored as ``(p, ~q, d)`` (a negative second id) and only goes
+    into p's heap.
+    """
+    p = float32_bits_as_int32(p_bits)
+    q = float32_bits_as_int32(q_bits)
+    if q < 0:
+        return p, ~q, False
+    return p, q, True
+
+
 # Graph updates are applied by the thread that owns the destination vertex.
 # Ownership is dealt out in stripes of 2**OWNER_STRIPE_SHIFT consecutive
 # vertices, hashed to threads, rather than one contiguous block per thread: on data whose order
@@ -1022,8 +1037,9 @@ def apply_graph_update_array(
         # where p or q is a vertex it owns
         for t in range(n_threads):
             for j in range(n_updates_per_thread[t]):
-                p = float32_bits_as_int32(update_array[t, j, 0])
-                q = float32_bits_as_int32(update_array[t, j, 1])
+                p, q, two_sided = decode_update(
+                    update_array[t, j, 0], update_array[t, j, 1]
+                )
                 d = np.float32(update_array[t, j, 2])
 
                 if vertex_owner(p, n_threads) == n:
@@ -1032,7 +1048,7 @@ def apply_graph_update_array(
                     )
                     n_changes += added
 
-                if vertex_owner(q, n_threads) == n:
+                if two_sided and vertex_owner(q, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[q], indices[q], flags[q], d, p, 1
                     )
@@ -1060,7 +1076,8 @@ def sort_updates_by_block(
     that the updates destined for vertices owned by thread ``b`` (see
     :func:`vertex_owner`) occupy the half-open range
     ``block_offsets[t, b]:block_offsets[t, b + 1]``. An update whose endpoints
-    have different owners is written to both ranges. Producer order is kept
+    have different owners is written to both ranges; a one-sided update (see
+    :func:`decode_update`) only to its target's. Producer order is kept
     within each range, so applying the ranges in thread order reproduces the
     exact push sequence of :func:`apply_graph_update_array`.
 
@@ -1072,15 +1089,15 @@ def sort_updates_by_block(
         n_updates = n_updates_per_thread[t]
 
         for j in range(n_updates):
-            p = float32_bits_as_int32(update_array[t, j, 0])
+            p, q, two_sided = decode_update(update_array[t, j, 0], update_array[t, j, 1])
             if p < 0:
                 continue
-            q = float32_bits_as_int32(update_array[t, j, 1])
             bp = vertex_owner(p, n_threads)
-            bq = vertex_owner(q, n_threads)
             positions[bp + 1] += 1
-            if bq != bp:
-                positions[bq + 1] += 1
+            if two_sided:
+                bq = vertex_owner(q, n_threads)
+                if bq != bp:
+                    positions[bq + 1] += 1
 
         for b in range(n_threads):
             positions[b + 1] += positions[b]
@@ -1088,17 +1105,18 @@ def sort_updates_by_block(
             block_offsets[t, b] = positions[b]
 
         for j in range(n_updates):
-            p = float32_bits_as_int32(update_array[t, j, 0])
+            p, q, two_sided = decode_update(update_array[t, j, 0], update_array[t, j, 1])
             if p < 0:
                 continue
-            q = float32_bits_as_int32(update_array[t, j, 1])
             bp = vertex_owner(p, n_threads)
-            bq = vertex_owner(q, n_threads)
             k = positions[bp]
             sorted_updates[t, k, 0] = update_array[t, j, 0]
             sorted_updates[t, k, 1] = update_array[t, j, 1]
             sorted_updates[t, k, 2] = update_array[t, j, 2]
             positions[bp] = k + 1
+            if not two_sided:
+                continue
+            bq = vertex_owner(q, n_threads)
             if bq != bp:
                 k = positions[bq]
                 sorted_updates[t, k, 0] = update_array[t, j, 0]
@@ -1134,8 +1152,9 @@ def apply_sorted_graph_update_array(current_graph, sorted_updates, block_offsets
     for n in numba.prange(n_threads):
         for t in range(n_threads):
             for j in range(block_offsets[t, n], block_offsets[t, n + 1]):
-                p = float32_bits_as_int32(sorted_updates[t, j, 0])
-                q = float32_bits_as_int32(sorted_updates[t, j, 1])
+                p, q, two_sided = decode_update(
+                    sorted_updates[t, j, 0], sorted_updates[t, j, 1]
+                )
                 d = np.float32(sorted_updates[t, j, 2])
 
                 if vertex_owner(p, n_threads) == n:
@@ -1144,7 +1163,7 @@ def apply_sorted_graph_update_array(current_graph, sorted_updates, block_offsets
                     )
                     n_changes += added
 
-                if vertex_owner(q, n_threads) == n:
+                if two_sided and vertex_owner(q, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[q], indices[q], flags[q], d, p, 1
                     )
