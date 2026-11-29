@@ -131,3 +131,4 @@ def test_tree_codes_selection(monkeypatch):
 def test_tree_codes_validation():
     with pytest.raises(ValueError, match="tree_codes"):
         NNDescent(_clustered(200, 300), n_neighbors=5, tree_codes="yes")
+
