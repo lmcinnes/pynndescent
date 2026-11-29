@@ -1084,18 +1084,44 @@ def test_apply_graph_update_array_hand_case():
 	assert rows[2] == [(0.5, 1, 1), (np.inf, -1, 0)]
 
 
+def _owner(v, n_threads):
+	"""Python reference for utils.vertex_owner: hashed 64-vertex stripes."""
+	stripe = v >> U.OWNER_STRIPE_SHIFT
+	return (((stripe * 2654435761) & 0xFFFFFFFF) * n_threads) >> 32
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 12])
+def test_vertex_owner_matches_reference_and_balances_local_ids(n_threads):
+	"""Owners are in range, constant within stripes, and a run of consecutive
+	ids (neighbours on data sorted by class) is spread across all threads."""
+	@numba.njit
+	def owners(n, t):
+		out = np.empty(n, np.int64)
+		for v in range(n):
+			out[v] = U.vertex_owner(np.int32(v), t)
+		return out
+
+	got = owners(200_000, n_threads)
+	expected = np.array([_owner(v, n_threads) for v in range(200_000)])
+	np.testing.assert_array_equal(got, expected)
+	stripe = 1 << U.OWNER_STRIPE_SHIFT
+	assert np.all(got.reshape(-1, stripe) == got[::stripe, None])
+	load = np.bincount(got[50_000:66_384], minlength=n_threads)
+	assert load.max() <= 1.25 * load.mean()
+
+
 @pytest.mark.parametrize("n_threads", [1, 2, 4])
 def test_sort_updates_by_block_buckets_and_apply_sorted_equals_apply(n_threads):
 	"""Check sort updates by block buckets and apply sorted equals apply."""
 	rs = np.random.RandomState(60 + n_threads)
-	n, k, per = 23, 4, 30
+	# several ownership stripes of 2**OWNER_STRIPE_SHIFT vertices
+	n, k, per = 700, 4, 30
 	graph = _random_heap(rs, n, k, n, 3)
 	ups = _random_updates(rs, n, n_threads, per)
 	update_array, counts = _pack_updates(ups, 40)
 	sorted_updates = np.zeros((n_threads, 80, 3), dtype=np.float32)
 	offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
 	U.sort_updates_by_block(update_array, counts, sorted_updates, offsets, n, n_threads)
-	block_size = n // n_threads + 1
 	ids = sorted_updates.view(np.int32)
 	for t in range(n_threads):
 		assert offsets[t, 0] == 0
@@ -1103,7 +1129,7 @@ def test_sort_updates_by_block_buckets_and_apply_sorted_equals_apply(n_threads):
 		for b in range(n_threads):
 			expected = [
 				(p, q, d) for p, q, d in ups[t]
-				if p // block_size == b or q // block_size == b
+				if _owner(p, n_threads) == b or _owner(q, n_threads) == b
 			]
 			got = [
 				(int(ids[t, j, 0]), int(ids[t, j, 1]), float(sorted_updates[t, j, 2]))

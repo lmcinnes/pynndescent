@@ -950,6 +950,28 @@ def generate_graph_update_array(
         n_updates_per_thread[t] = idx
 
 
+# Graph updates are applied by the thread that owns the destination vertex.
+# Ownership is dealt out in stripes of 2**OWNER_STRIPE_SHIFT consecutive
+# vertices, hashed to threads, rather than one contiguous block per thread: on data whose order
+# groups similar points (sorted by class, source or time) neighbours have
+# nearby ids, and contiguous blocks would send most of a block of updates to
+# one or two threads. Each vertex's updates are still applied in producer
+# order, so the resulting graph does not depend on the ownership scheme.
+OWNER_STRIPE_SHIFT = 6
+
+
+@numba.njit(inline="always")
+def vertex_owner(v, n_threads):
+    """The thread that applies graph updates to vertex ``v``.
+
+    Stripes are mapped to threads by a multiplicative hash and a
+    multiply-shift range reduction, avoiding an integer division per update.
+    """
+    stripe = np.uint64(v) >> np.uint64(OWNER_STRIPE_SHIFT)
+    h = (stripe * np.uint64(2654435761)) & np.uint64(0xFFFFFFFF)
+    return np.intp((h * np.uint64(n_threads)) >> np.uint64(32))
+
+
 @numba.njit(
     parallel=True,
     cache=True,
@@ -968,8 +990,8 @@ def apply_graph_update_array(
 ):
     """Apply graph updates from a pre-allocated array.
 
-    Uses block-based processing where each thread only updates vertices
-    in its assigned block, avoiding the need for duplicate checking.
+    Each thread only updates the vertices it owns (see :func:`vertex_owner`),
+    avoiding the need for locking.
 
     Parameters
     ----------
@@ -995,28 +1017,22 @@ def apply_graph_update_array(
     indices = current_graph[0]
     flags = current_graph[2]
 
-    n_vertices = priorities.shape[0]
-    vertex_block_size = n_vertices // n_threads + 1
-
     for n in numba.prange(n_threads):
-        block_start = n * vertex_block_size
-        block_end = min(block_start + vertex_block_size, n_vertices)
-
         # Each thread scans all updates but only applies those
-        # where p or q falls in its block
+        # where p or q is a vertex it owns
         for t in range(n_threads):
             for j in range(n_updates_per_thread[t]):
                 p = float32_bits_as_int32(update_array[t, j, 0])
                 q = float32_bits_as_int32(update_array[t, j, 1])
                 d = np.float32(update_array[t, j, 2])
 
-                if p >= block_start and p < block_end:
+                if vertex_owner(p, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[p], indices[p], flags[p], d, q, 1
                     )
                     n_changes += added
 
-                if q >= block_start and q < block_end:
+                if vertex_owner(q, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[q], indices[q], flags[q], d, p, 1
                     )
@@ -1038,18 +1054,18 @@ def apply_graph_update_array(
 def sort_updates_by_block(
     update_array, n_updates_per_thread, sorted_updates, block_offsets, n_vertices, n_threads
 ):
-    """Counting-sort each thread's updates by destination vertex block.
+    """Counting-sort each thread's updates by the thread owning their destination.
 
     Each producer thread ``t`` sorts its own updates into ``sorted_updates[t]`` so
-    that the updates destined for vertex block ``b`` occupy the half-open range
+    that the updates destined for vertices owned by thread ``b`` (see
+    :func:`vertex_owner`) occupy the half-open range
     ``block_offsets[t, b]:block_offsets[t, b + 1]``. An update whose endpoints
-    lie in different blocks is written to both blocks. Producer order is kept
+    have different owners is written to both ranges. Producer order is kept
     within each range, so applying the ranges in thread order reproduces the
     exact push sequence of :func:`apply_graph_update_array`.
 
     ``sorted_updates`` must have room for twice the per-thread update capacity.
     """
-    vertex_block_size = n_vertices // n_threads + 1
 
     for t in numba.prange(n_threads):
         positions = np.zeros(n_threads + 1, dtype=np.int64)
@@ -1060,8 +1076,8 @@ def sort_updates_by_block(
             if p < 0:
                 continue
             q = float32_bits_as_int32(update_array[t, j, 1])
-            bp = p // vertex_block_size
-            bq = q // vertex_block_size
+            bp = vertex_owner(p, n_threads)
+            bq = vertex_owner(q, n_threads)
             positions[bp + 1] += 1
             if bq != bp:
                 positions[bq + 1] += 1
@@ -1076,8 +1092,8 @@ def sort_updates_by_block(
             if p < 0:
                 continue
             q = float32_bits_as_int32(update_array[t, j, 1])
-            bp = p // vertex_block_size
-            bq = q // vertex_block_size
+            bp = vertex_owner(p, n_threads)
+            bq = vertex_owner(q, n_threads)
             k = positions[bp]
             sorted_updates[t, k, 0] = update_array[t, j, 0]
             sorted_updates[t, k, 1] = update_array[t, j, 1]
@@ -1107,7 +1123,7 @@ def sort_updates_by_block(
 def apply_sorted_graph_update_array(current_graph, sorted_updates, block_offsets, n_threads):
     """Apply updates bucketed by :func:`sort_updates_by_block`.
 
-    Each thread reads only the updates destined for its own vertex block, rather
+    Each thread reads only the updates destined for vertices it owns, rather
     than scanning every update produced by every thread.
     """
     n_changes = 0
@@ -1115,26 +1131,20 @@ def apply_sorted_graph_update_array(current_graph, sorted_updates, block_offsets
     indices = current_graph[0]
     flags = current_graph[2]
 
-    n_vertices = priorities.shape[0]
-    vertex_block_size = n_vertices // n_threads + 1
-
     for n in numba.prange(n_threads):
-        block_start = n * vertex_block_size
-        block_end = min(block_start + vertex_block_size, n_vertices)
-
         for t in range(n_threads):
             for j in range(block_offsets[t, n], block_offsets[t, n + 1]):
                 p = float32_bits_as_int32(sorted_updates[t, j, 0])
                 q = float32_bits_as_int32(sorted_updates[t, j, 1])
                 d = np.float32(sorted_updates[t, j, 2])
 
-                if p >= block_start and p < block_end:
+                if vertex_owner(p, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[p], indices[p], flags[p], d, q, 1
                     )
                     n_changes += added
 
-                if q >= block_start and q < block_end:
+                if vertex_owner(q, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[q], indices[q], flags[q], d, p, 1
                     )
