@@ -2212,21 +2212,26 @@ def test_update_with_query_sample():
 def test_update_prepared_quantized_index(metric, quantization):
     rng = np.random.default_rng(0)
     data = rng.normal(size=(1500, 16)).astype(np.float32)
-    index = NNDescent(
-        data[:1000], metric=metric, n_neighbors=15, random_state=42,
-        quantization=quantization,
-    )
-    index.prepare()
-    index.update(xs_fresh=data[1000:])
-    fresh_build = NNDescent(
-        data, metric=metric, n_neighbors=15, random_state=42, quantization=quantization
-    )
     # The fresh points must be quantized and searchable: each should find itself
-    # about as often as in an index built with them from the start
-    self_recall = {}
-    for name, nnd in (("updated", index), ("fresh_build", fresh_build)):
-        found = nnd.query_indices(data[1000:], k=1, epsilon=0.2)
-        self_recall[name] = np.mean(found[:, 0] == np.arange(1000, 1500))
+    # about as often as in an index built with them from the start. Self-recall
+    # of a single build varies by a few percent with the random state (binary
+    # codes of 16 features are coarse), so compare means over several.
+    self_recall = {"updated": [], "fresh_build": []}
+    for random_state in (42, 7, 0):
+        index = NNDescent(
+            data[:1000], metric=metric, n_neighbors=15, random_state=random_state,
+            quantization=quantization,
+        )
+        index.prepare()
+        index.update(xs_fresh=data[1000:])
+        fresh_build = NNDescent(
+            data, metric=metric, n_neighbors=15, random_state=random_state,
+            quantization=quantization,
+        )
+        for name, nnd in (("updated", index), ("fresh_build", fresh_build)):
+            found = nnd.query_indices(data[1000:], k=1, epsilon=0.2)
+            self_recall[name].append(np.mean(found[:, 0] == np.arange(1000, 1500)))
+    self_recall = {name: np.mean(values) for name, values in self_recall.items()}
     assert self_recall["updated"] > self_recall["fresh_build"] - 0.05
     assert self_recall["updated"] > 0.7
 

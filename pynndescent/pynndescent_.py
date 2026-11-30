@@ -59,6 +59,7 @@ from pynndescent.utils import (
     initalize_heap_from_graph_indices_and_distances,
     sparse_initalize_heap_from_graph_indices,
     EMPTY_GRAPH,
+    CANDIDATE_CAP_MULTIPLIER,
 )
 
 from pynndescent.kernels import (
@@ -69,6 +70,7 @@ from pynndescent.kernels import (
     select_kernel,
     generate_graph_update_array_batched,
     four_distances,
+    _emit,
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
 from pynndescent.progressive_build import (
@@ -168,13 +170,12 @@ def generate_leaf_updates(
                         break
 
                     d = dist(data[p], data[q])
-                    max_threshold = max(heap_distances[p, 0], heap_distances[q, 0])
-                    if d < max_threshold:
-                        if count < max_updates:
-                            updates[t, count, 0] = int32_bits_as_float32(p)
-                            updates[t, count, 1] = int32_bits_as_float32(q)
-                            updates[t, count, 2] = d
-                            count += 1
+                    # one-sided where only one heap can take it (see _emit)
+                    if count < max_updates:
+                        count = _emit(
+                            updates, t, count, p, q, d, heap_distances[p, 0],
+                            heap_distances,
+                        )
 
         n_updates_per_thread[t] = count
 
@@ -408,6 +409,8 @@ def nn_descent_internal(
             reverse_dst,
             reverse_src,
             bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(n + 1) * np.int64(7919) + rng_state[0],
         )
 
         c = process_candidates(
