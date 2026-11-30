@@ -55,6 +55,7 @@ from pynndescent.utils import (
     sort_updates_by_block,
     tau_rand_int,
     checked_flagged_heap_push,
+    CANDIDATE_CAP_MULTIPLIER,
 )
 
 # Below this many features the faster SQ8 distances do not pay for the wider
@@ -624,6 +625,8 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         new_c, old_c = build_candidates_owner(
             heap, max_candidates, rng_state, n_threads, new_i, new_p, old_i, old_p, active,
             reverse_dst, reverse_src, bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(it + 1) * np.int64(7919) + rng_state[0],
         )
         c = 0
         for b in range(n_blocks + 1):

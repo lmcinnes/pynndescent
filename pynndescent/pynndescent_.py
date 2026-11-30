@@ -59,6 +59,7 @@ from pynndescent.utils import (
     initalize_heap_from_graph_indices_and_distances,
     sparse_initalize_heap_from_graph_indices,
     EMPTY_GRAPH,
+    CANDIDATE_CAP_MULTIPLIER,
 )
 
 from pynndescent.kernels import (
@@ -408,6 +409,8 @@ def nn_descent_internal(
             reverse_dst,
             reverse_src,
             bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(n + 1) * np.int64(7919) + rng_state[0],
         )
 
         c = process_candidates(

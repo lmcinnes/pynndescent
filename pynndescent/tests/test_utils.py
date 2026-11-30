@@ -782,6 +782,93 @@ def _run_owner(graph, mc, rng, n_threads, ws):
 	)
 
 
+def _reference_occurrences(indices, flags):
+	n = indices.shape[0]
+	occ = np.zeros(n, dtype=np.int64)
+	for i in range(n):
+		for j in range(indices.shape[1]):
+			b = indices[i, j]
+			if b >= 0 and flags[i, j] == 1:
+				occ[b] += 1  # b enters i's list
+				occ[i] += 1  # i enters b's list
+	return occ
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 4])
+def test_count_new_occurrences_matches_reference(n_threads):
+	"""Forward plus reverse new-entry counts, through the owner buckets."""
+	rs = np.random.RandomState(70 + n_threads)
+	n, k = 57, 6
+	indices, _, flags = _random_knn_graph(rs, n, k, flag_probability=0.6)
+	indices[3, 2] = -1
+	occ = np.zeros(n, dtype=np.int32)
+	U.count_new_occurrences(
+		indices, flags, n_threads, occ, np.zeros(n * k, dtype=np.int32),
+		np.zeros((n_threads, n_threads + 1), dtype=np.int64),
+	)
+	np.testing.assert_array_equal(occ, _reference_occurrences(indices, flags))
+
+
+def _hub_graph(rs, n, k, hub):
+	"""A kNN-style graph where every row lists ``hub`` as a new neighbour."""
+	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=1.0)
+	for i in range(n):
+		if i != hub and hub not in indices[i]:
+			indices[i, 0] = hub
+	flags[:] = 1
+	return indices, distances, flags
+
+
+@pytest.mark.parametrize("n_threads", [1, 4])
+def test_build_candidates_owner_cap_limits_new_list_membership(n_threads):
+	"""A point that could enter every new list is kept in about ``cap`` of them;
+	the occurrences it loses also lose their new flag (they are not retried)."""
+	rs = np.random.RandomState(5)
+	n, k, mc, hub, cap = 400, 6, 30, 17, 15.0
+	indices, distances, flags = _hub_graph(rs, n, k, hub)
+	occ = _reference_occurrences(indices, flags)
+	assert occ[hub] > 20 * cap
+	graph = (indices.copy(), distances.copy(), flags.copy())
+	ws = _owner_workspace(n, mc, k, n_threads)
+	new_c, _ = U.build_candidates_owner(
+		graph, mc, _new_state(3), n_threads, ws["new_idx"], ws["new_pri"], ws["old_idx"],
+		ws["old_pri"], ws["active"], ws["reverse_dst"], ws["reverse_src"], ws["bounds"],
+		cap, 12345,
+	)
+	appearances = int((new_c == hub).sum())
+	assert 0.5 * cap <= appearances <= 2.0 * cap
+	# uncapped: the hub enters (nearly) every list
+	graph0 = (indices.copy(), distances.copy(), flags.copy())
+	ws0 = _owner_workspace(n, mc, k, n_threads)
+	new0, _ = _run_owner(graph0, mc, _new_state(3), n_threads, ws0)
+	assert int((new0 == hub).sum()) > 0.9 * (n - 1)
+	# rows that lost the hub to the cap have its entry flagged old
+	for i in range(n):
+		if i == hub or hub in new_c[i]:
+			continue
+		j = int(np.flatnonzero(indices[i] == hub)[0])
+		assert graph[2][i, j] == 0
+
+
+def test_build_candidates_owner_cap_zero_is_uncapped():
+	"""cap=0 (the default) reproduces the uncapped builder exactly."""
+	rs = np.random.RandomState(9)
+	n, k, mc = 80, 5, 8
+	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=0.5)
+	runs = []
+	for extra in ((), (0.0, 99)):
+		graph = (indices.copy(), distances.copy(), flags.copy())
+		ws = _owner_workspace(n, mc, k, 2)
+		new_c, old_c = U.build_candidates_owner(
+			graph, mc, _new_state(4), 2, ws["new_idx"], ws["new_pri"], ws["old_idx"],
+			ws["old_pri"], ws["active"], ws["reverse_dst"], ws["reverse_src"], ws["bounds"],
+			*extra,
+		)
+		runs.append((new_c.copy(), old_c.copy(), graph[2].copy()))
+	for a, b in zip(*runs):
+		np.testing.assert_array_equal(a, b)
+
+
 @pytest.mark.parametrize("n_threads", [1, 2, 4])
 def test_build_candidates_owner_matches_reference_sets(n_threads):
 	"""Check build candidates owner matches reference sets."""
