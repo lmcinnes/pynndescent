@@ -77,6 +77,7 @@ from pynndescent.progressive_build import (
     progressive_build_applies,
     progressive_nn_descent,
     project_for_trees,
+    sq8_build_codes,
 )
 from pynndescent.hub_tree import make_hub_search_tree
 from pynndescent.search_graph import build_search_graph, permute_graph, permute_rows
@@ -141,7 +142,8 @@ def generate_leaf_updates(
 ):
     """Generate leaf updates into pre-allocated arrays for parallel efficiency."""
     n_leaves = leaf_block.shape[0]
-    leaves_per_thread = (n_leaves // n_threads) + 1
+    # Ceiling division: the buffers hold block_size / n_threads full leaves.
+    leaves_per_thread = (n_leaves + n_threads - 1) // n_threads
     heap_distances = current_graph[1]
 
     # Reset update counts
@@ -540,9 +542,13 @@ def nn_descent_alternative_inner_product(
     )
 
 
+# Leaf size of the hub search tree when search_tree_leaf_size is None.
+DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
+
+
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, progressive="auto",
+    rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
 ):
     """NN-descent with the fastest available kernels.
 
@@ -566,7 +572,7 @@ def run_nn_descent(
     ):
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
-            leaf_array, numba.get_num_threads(), verbose=verbose,
+            leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
         )
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
@@ -1184,11 +1190,22 @@ class NNDescent:
         float32 data with euclidean, cosine or dot metrics and tree
         initialisation; "auto" uses it from 512 features up, where it is
         faster (around 25% at 784 features, 45% at 4096). It needs about half
-        the data's memory again during the build. From 1024 features up the
-        initialisation forest is also built on a 128-dimensional random
-        projection of the data, with 1.5 times as many trees, which is several
-        times faster at equal graph quality. ``False`` keeps the original
-        build throughout.
+        the data's memory again during the build. The initialisation forest
+        then decides its splits on the same codes (see ``tree_codes``); with
+        ``tree_codes=False``, from 1024 features up it is instead built on a
+        128-dimensional random projection of the data, with 1.5 times as many
+        trees. ``False`` keeps the original build throughout.
+
+    tree_codes: "auto", True or False (optional, default="auto")
+        Whether to decide the sides of the initialisation forest's splits on
+        8-bit scalar-quantized (SQ8) codes of the data. Splits are still chosen
+        on the float32 data, but every point's side is computed with an integer
+        dot product, reading a quarter of the bytes. It applies to dense
+        float32 data with euclidean, cosine or dot metrics; "auto" uses it
+        whenever the build is progressive (see ``progressive_build``), which
+        reuses the same codes, so encoding costs nothing extra. When used, the
+        forest is built on the full-dimensional codes rather than a random
+        projection.
 
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
@@ -1250,6 +1267,7 @@ class NNDescent:
         rerank_precision="float32",
         quantization_dims=None,
         progressive_build="auto",
+        tree_codes="auto",
     ):
 
         if n_neighbors < 1:
@@ -1337,6 +1355,11 @@ class NNDescent:
                 f"progressive_build must be 'auto', True or False, got {progressive_build!r}"
             )
         self.progressive_build = progressive_build
+        if tree_codes not in ("auto", True, False):
+            raise ValueError(
+                f"tree_codes must be 'auto', True or False, got {tree_codes!r}"
+            )
+        self.tree_codes = tree_codes
         self.low_memory = low_memory
         self.n_iters = n_iters
         self.delta = delta
@@ -1536,7 +1559,10 @@ class NNDescent:
                 leaf_array=leaf_array,
                 verbose=verbose,
                 progressive=self.progressive_build,
+                codes=getattr(self, "_tree_codes", None),
             )
+            if hasattr(self, "_tree_codes"):
+                del self._tree_codes
 
         if np.any(self._neighbor_graph[0][:, :-1] < 0):
             warn(
@@ -1576,7 +1602,13 @@ class NNDescent:
         )
         seed = int(random_state.randint(0, 2**62, dtype=np.int64))
         tree_data = data
-        if self._projected_trees(data):
+        codes = None
+        if self._use_tree_codes(data):
+            # Sides on SQ8 codes of the full data; a progressive build reuses
+            # the codes (see run_nn_descent).
+            codes = sq8_build_codes(data)
+            self._tree_codes = codes
+        elif self._projected_trees(data):
             # Build the forest on a random projection (see
             # progressive_build.project_for_trees), with more trees to make
             # up for the slightly less accurate leaves.
@@ -1591,12 +1623,37 @@ class NNDescent:
             seed,
             angular=self._angular_trees,
             max_depth=self.max_rptree_depth,
+            codes=codes,
         )
         del tree_data
         # Only the leaves are kept; prepare() checks for a construction forest
         # before building its graph-informed search tree.
         self._rp_forest = leaf_array
         return leaf_array
+
+    def _use_tree_codes(self, data):
+        """Whether to decide the initialisation forest's sides on SQ8 codes."""
+        mode = getattr(self, "tree_codes", False)
+        if mode is False or (
+            mode == "auto" and getattr(self, "progressive_build", "auto") is False
+        ):
+            return False
+        if not (
+            isinstance(data, np.ndarray)
+            and data.ndim == 2
+            and data.dtype == np.float32
+            and data.shape[1] <= MAX_CODE_BYTES
+            and select_kernel(self._distance_func, data)
+            in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
+        ):
+            return False
+        if mode is True:
+            return True
+        # "auto": only alongside a progressive build, which reuses the codes;
+        # on their own, encoding costs about what the faster forest saves.
+        progressive = getattr(self, "progressive_build", "auto")
+        kernel = select_kernel(self._distance_func, data)
+        return progressive is True or progressive_build_applies(kernel, data)
 
     def _projected_trees(self, data):
         """Whether to build the initialisation forest on a random projection:
@@ -1743,10 +1800,12 @@ class NNDescent:
             numba.set_num_threads(self.n_jobs)
 
         # Determine search tree parameters (use dedicated params or fall back to init params)
+        # Independent of the construction leaf_size: VIBE sweeps show search
+        # QPS flat for 24..48 point leaves and falling beyond (-4% at 96).
         search_leaf_size = (
             self.search_tree_leaf_size
             if self.search_tree_leaf_size is not None
-            else (self.leaf_size if self.leaf_size is not None else 30)
+            else DEFAULT_SEARCH_TREE_LEAF_SIZE
         )
         search_tree_depth = (
             self.max_search_tree_depth
@@ -4102,6 +4161,8 @@ class NNDescent:
             leaf_array = self._build_init_forest(
                 self._raw_data, self.n_trees, rng_state, current_random_state
             )
+            # update() joins on float32 data only; drop the forest's codes
+            self.__dict__.pop("_tree_codes", None)
             current_graph = make_heap(self._raw_data.shape[0], self.n_neighbors)
             init_from_neighbor_graph(
                 current_graph, self._neighbor_graph[0], self._neighbor_graph[1]
