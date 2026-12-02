@@ -241,6 +241,22 @@ KIND_IDS = ["dense-euclid", "dense-angular", "sparse-euclid", "sparse-angular", 
 # ------------------------------------------------------------ single splits
 
 
+def test_euclidean_split_pivot_pairs():
+	# With unit basis vectors, the positive and negative coordinates of the
+	# normal identify the two pivots without inspecting the tree internals.
+	data = np.eye(4, dtype=np.float32)
+	indices = np.arange(4, dtype=np.int32)
+	rng = _rng_state(31)
+	counts = np.zeros((4, 4), dtype=int)
+	for _ in range(6000):
+		_, _, plane, _ = euclidean_random_projection_split(data, indices, rng)
+		counts[plane.argmax(), plane.argmin()] += 1
+	assert not counts.diagonal().any()
+	# Each of the 12 ordered pairs should occur about 500 times. Redirecting
+	# collisions to the next index raises four of these counts to about 750.
+	np.testing.assert_allclose(counts[~np.eye(4, dtype=bool)], 500, rtol=0.25)
+
+
 def test_euclidean_split_hand_case():
 	"""Two points: the hyperplane is the perpendicular bisector, one point per side."""
 	data = np.array([[0.0, 0.0], [2.0, 0.0]], dtype=np.float32)

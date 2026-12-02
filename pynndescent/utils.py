@@ -149,6 +149,20 @@ def tau_rand_int(state):
     return state[0] ^ state[1] ^ state[2]
 
 
+@numba.njit(inline="always")
+def sample_tree_pivots(indices, rng_state):
+    """Choose distinct pivots when the tree node contains at least two points."""
+    size = len(indices)
+    left = tau_rand_int(rng_state) % size
+    draw = tau_rand_int(rng_state)
+    if size == 1:
+        return indices[left], indices[left]
+    right = draw % (size - 1)
+    if right >= left:
+        right += 1
+    return indices[left], indices[right]
+
+
 @numba.njit(inline="always", cache=True)
 def _splitmix64(x, v):
     x = x ^ np.uint64(v)
