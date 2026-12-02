@@ -1122,6 +1122,53 @@ def test_padded_sparse_search_tree_from_older_pickles(sparse_nn_data):
     np.testing.assert_allclose(distances1, distances2, atol=1.0e-6)
 
 
+def test_unpickle_older_state_without_newer_attributes(nn_data, sparse_nn_data):
+    dense_index = NNDescent(nn_data[:100], "euclidean", n_neighbors=10, random_state=42)
+    neighbors1, distances1 = dense_index.query(nn_data[100:110], k=5)
+
+    sparse_index = NNDescent(
+        sparse_nn_data, "cosine", n_neighbors=10, random_state=42
+    )
+    sp_neighbors1, sp_distances1 = sparse_index.query(sparse_nn_data[:10], k=5)
+
+    legacy_missing_attrs = (
+        "parallel_batch_queries",
+        "quantization",
+        "_mips_max_norm",
+        "diversify_method",
+        "degree_prune_aggressiveness",
+        "diversify_alpha",
+        "search_tree_leaf_size",
+        "search_tree_leaf_budget",
+        "max_search_tree_depth",
+        "max_rptree_depth",
+        "_bit_trees",
+        "_input_dtype",
+        "_min_distance",
+        "rerank_precision",
+        "quantization_dims",
+        "progressive_build",
+        "angular_trees",
+        "bit_metric",
+    )
+
+    for index, queries, expected_neighbors, expected_distances in (
+        (dense_index, nn_data[100:110], neighbors1, distances1),
+        (sparse_index, sparse_nn_data[:10], sp_neighbors1, sp_distances1),
+    ):
+        state = index.__getstate__()
+        for attr in legacy_missing_attrs:
+            state.pop(attr, None)
+        restored = NNDescent.__new__(NNDescent)
+        restored.__setstate__(state)
+        neighbors2, distances2 = restored.query(queries, k=5)
+        np.testing.assert_array_equal(expected_neighbors, neighbors2)
+        np.testing.assert_allclose(expected_distances, distances2, atol=1.0e-6)
+        if not restored._is_sparse:
+            restored.update(xs_fresh=nn_data[110:120])
+            assert restored.query(queries, k=5)[0].shape == (10, 5)
+
+
 def test_compressed_pickle_unpickle():
     seed = np.random.RandomState(42)
 
