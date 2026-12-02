@@ -782,6 +782,93 @@ def _run_owner(graph, mc, rng, n_threads, ws):
 	)
 
 
+def _reference_occurrences(indices, flags):
+	n = indices.shape[0]
+	occ = np.zeros(n, dtype=np.int64)
+	for i in range(n):
+		for j in range(indices.shape[1]):
+			b = indices[i, j]
+			if b >= 0 and flags[i, j] == 1:
+				occ[b] += 1  # b enters i's list
+				occ[i] += 1  # i enters b's list
+	return occ
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 4])
+def test_count_new_occurrences_matches_reference(n_threads):
+	"""Forward plus reverse new-entry counts, through the owner buckets."""
+	rs = np.random.RandomState(70 + n_threads)
+	n, k = 57, 6
+	indices, _, flags = _random_knn_graph(rs, n, k, flag_probability=0.6)
+	indices[3, 2] = -1
+	occ = np.zeros(n, dtype=np.int32)
+	U.count_new_occurrences(
+		indices, flags, n_threads, occ, np.zeros(n * k, dtype=np.int32),
+		np.zeros((n_threads, n_threads + 1), dtype=np.int64),
+	)
+	np.testing.assert_array_equal(occ, _reference_occurrences(indices, flags))
+
+
+def _hub_graph(rs, n, k, hub):
+	"""A kNN-style graph where every row lists ``hub`` as a new neighbour."""
+	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=1.0)
+	for i in range(n):
+		if i != hub and hub not in indices[i]:
+			indices[i, 0] = hub
+	flags[:] = 1
+	return indices, distances, flags
+
+
+@pytest.mark.parametrize("n_threads", [1, 4])
+def test_build_candidates_owner_cap_limits_new_list_membership(n_threads):
+	"""A point that could enter every new list is kept in about ``cap`` of them;
+	the occurrences it loses also lose their new flag (they are not retried)."""
+	rs = np.random.RandomState(5)
+	n, k, mc, hub, cap = 400, 6, 30, 17, 15.0
+	indices, distances, flags = _hub_graph(rs, n, k, hub)
+	occ = _reference_occurrences(indices, flags)
+	assert occ[hub] > 20 * cap
+	graph = (indices.copy(), distances.copy(), flags.copy())
+	ws = _owner_workspace(n, mc, k, n_threads)
+	new_c, _ = U.build_candidates_owner(
+		graph, mc, _new_state(3), n_threads, ws["new_idx"], ws["new_pri"], ws["old_idx"],
+		ws["old_pri"], ws["active"], ws["reverse_dst"], ws["reverse_src"], ws["bounds"],
+		cap, 12345,
+	)
+	appearances = int((new_c == hub).sum())
+	assert 0.5 * cap <= appearances <= 2.0 * cap
+	# uncapped: the hub enters (nearly) every list
+	graph0 = (indices.copy(), distances.copy(), flags.copy())
+	ws0 = _owner_workspace(n, mc, k, n_threads)
+	new0, _ = _run_owner(graph0, mc, _new_state(3), n_threads, ws0)
+	assert int((new0 == hub).sum()) > 0.9 * (n - 1)
+	# rows that lost the hub to the cap have its entry flagged old
+	for i in range(n):
+		if i == hub or hub in new_c[i]:
+			continue
+		j = int(np.flatnonzero(indices[i] == hub)[0])
+		assert graph[2][i, j] == 0
+
+
+def test_build_candidates_owner_cap_zero_is_uncapped():
+	"""cap=0 (the default) reproduces the uncapped builder exactly."""
+	rs = np.random.RandomState(9)
+	n, k, mc = 80, 5, 8
+	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=0.5)
+	runs = []
+	for extra in ((), (0.0, 99)):
+		graph = (indices.copy(), distances.copy(), flags.copy())
+		ws = _owner_workspace(n, mc, k, 2)
+		new_c, old_c = U.build_candidates_owner(
+			graph, mc, _new_state(4), 2, ws["new_idx"], ws["new_pri"], ws["old_idx"],
+			ws["old_pri"], ws["active"], ws["reverse_dst"], ws["reverse_src"], ws["bounds"],
+			*extra,
+		)
+		runs.append((new_c.copy(), old_c.copy(), graph[2].copy()))
+	for a, b in zip(*runs):
+		np.testing.assert_array_equal(a, b)
+
+
 @pytest.mark.parametrize("n_threads", [1, 2, 4])
 def test_build_candidates_owner_matches_reference_sets(n_threads):
 	"""Check build candidates owner matches reference sets."""
@@ -923,6 +1010,26 @@ def _assert_updates_match(got, expected, rtol=2e-4):
 		for (p1, q1, d1), (p2, q2, d2) in zip(ups_got, ups_exp):
 			assert (p1, q1) == (p2, q2)
 			assert d1 == pytest.approx(d2, rel=rtol, abs=1e-5)
+
+
+def _as_one_sided(update_lists, hd):
+	"""The batched kernels' encoding of two-sided reference updates: each side is
+	kept only if it can enter that heap (d below its threshold), and an update
+	with a single such side is written (target, ~other, d)."""
+	result = []
+	for ups in update_lists:
+		out = []
+		for p, q, d in ups:
+			to_p = d < hd[p, 0]
+			to_q = d < hd[q, 0]
+			if to_p and to_q:
+				out.append((p, q, d))
+			elif to_p:
+				out.append((p, ~q, d))
+			elif to_q:
+				out.append((q, ~p, d))
+		result.append(out)
+	return result
 
 
 def _thresholds(rs, n, k, scale):
@@ -1084,18 +1191,44 @@ def test_apply_graph_update_array_hand_case():
 	assert rows[2] == [(0.5, 1, 1), (np.inf, -1, 0)]
 
 
+def _owner(v, n_threads):
+	"""Python reference for utils.vertex_owner: hashed 64-vertex stripes."""
+	stripe = v >> U.OWNER_STRIPE_SHIFT
+	return (((stripe * 2654435761) & 0xFFFFFFFF) * n_threads) >> 32
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 12])
+def test_vertex_owner_matches_reference_and_balances_local_ids(n_threads):
+	"""Owners are in range, constant within stripes, and a run of consecutive
+	ids (neighbours on data sorted by class) is spread across all threads."""
+	@numba.njit
+	def owners(n, t):
+		out = np.empty(n, np.int64)
+		for v in range(n):
+			out[v] = U.vertex_owner(np.int32(v), t)
+		return out
+
+	got = owners(200_000, n_threads)
+	expected = np.array([_owner(v, n_threads) for v in range(200_000)])
+	np.testing.assert_array_equal(got, expected)
+	stripe = 1 << U.OWNER_STRIPE_SHIFT
+	assert np.all(got.reshape(-1, stripe) == got[::stripe, None])
+	load = np.bincount(got[50_000:66_384], minlength=n_threads)
+	assert load.max() <= 1.25 * load.mean()
+
+
 @pytest.mark.parametrize("n_threads", [1, 2, 4])
 def test_sort_updates_by_block_buckets_and_apply_sorted_equals_apply(n_threads):
 	"""Check sort updates by block buckets and apply sorted equals apply."""
 	rs = np.random.RandomState(60 + n_threads)
-	n, k, per = 23, 4, 30
+	# several ownership stripes of 2**OWNER_STRIPE_SHIFT vertices
+	n, k, per = 700, 4, 30
 	graph = _random_heap(rs, n, k, n, 3)
 	ups = _random_updates(rs, n, n_threads, per)
 	update_array, counts = _pack_updates(ups, 40)
 	sorted_updates = np.zeros((n_threads, 80, 3), dtype=np.float32)
 	offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
 	U.sort_updates_by_block(update_array, counts, sorted_updates, offsets, n, n_threads)
-	block_size = n // n_threads + 1
 	ids = sorted_updates.view(np.int32)
 	for t in range(n_threads):
 		assert offsets[t, 0] == 0
@@ -1103,7 +1236,7 @@ def test_sort_updates_by_block_buckets_and_apply_sorted_equals_apply(n_threads):
 		for b in range(n_threads):
 			expected = [
 				(p, q, d) for p, q, d in ups[t]
-				if p // block_size == b or q // block_size == b
+				if _owner(p, n_threads) == b or _owner(q, n_threads) == b
 			]
 			got = [
 				(int(ids[t, j, 0]), int(ids[t, j, 1]), float(sorted_updates[t, j, 2]))
@@ -1116,6 +1249,78 @@ def test_sort_updates_by_block_buckets_and_apply_sorted_equals_apply(n_threads):
 	assert c1 == c2 and c1 > 0
 	for a, b in zip(g1, g2):
 		np.testing.assert_array_equal(a, b)
+
+
+def _one_sided_mix(rs, update_lists):
+	"""Turn about half of the updates into one-sided (p, ~q, d) form."""
+	return [
+		[(p, ~q, d) if rs.rand() < 0.5 else (p, q, d) for p, q, d in ups]
+		for ups in update_lists
+	]
+
+
+def _apply_reference_one_sided(graph, update_lists):
+	rows = [
+		_row_entries(graph[0][i], graph[1][i], graph[2][i]) for i in range(graph[0].shape[0])
+	]
+	changes = 0
+	for ups in update_lists:
+		for p, q, d in ups:
+			if q < 0:
+				changes += _ref_push(rows[p], np.float32(d), ~q, 1, True)
+			else:
+				changes += _ref_push(rows[p], np.float32(d), q, 1, True)
+				changes += _ref_push(rows[q], np.float32(d), p, 1, True)
+	return rows, changes
+
+
+@pytest.mark.parametrize("n_threads", [1, 3, 4])
+def test_one_sided_updates_only_enter_their_target(n_threads):
+	"""One-sided updates (p, ~q, d) are pushed into p's heap only, by both the
+	scanning and the bucketed appliers."""
+	rs = np.random.RandomState(80 + n_threads)
+	n, k, per = 700, 4, 40
+	graph = _random_heap(rs, n, k, n, 3)
+	ups = _one_sided_mix(rs, _random_updates(rs, n, n_threads, per))
+	update_array, counts = _pack_updates(ups, 50)
+	expected_rows, expected_changes = _apply_reference_one_sided(graph, ups)
+	g1, g2 = _copy_graph(graph), _copy_graph(graph)
+	assert U.apply_graph_update_array(g1, update_array, counts, n_threads) == expected_changes
+	sorted_updates = np.zeros((n_threads, 100, 3), dtype=np.float32)
+	offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
+	U.sort_updates_by_block(update_array, counts, sorted_updates, offsets, n, n_threads)
+	ids = sorted_updates.view(np.int32)
+	for t in range(n_threads):
+		for b in range(n_threads):
+			for j in range(offsets[t, b], offsets[t, b + 1]):
+				p, q = int(ids[t, j, 0]), int(ids[t, j, 1])
+				# routed to p's owner, and to q's only when two-sided
+				assert _owner(p, n_threads) == b or (q >= 0 and _owner(q, n_threads) == b)
+	assert U.apply_sorted_graph_update_array(g2, sorted_updates, offsets, n_threads) == expected_changes
+	for i in range(n):
+		assert sorted(_row_entries(g1[0][i], g1[1][i], g1[2][i])) == sorted(expected_rows[i])
+	for a, b in zip(g1, g2):
+		np.testing.assert_array_equal(a, b)
+
+
+def test_emit_writes_only_the_sides_that_can_accept():
+	"""kernels._emit: two-sided, one-sided towards either endpoint, or nothing."""
+	@numba.njit(fastmath=True)
+	def emit(d, thresh_p, thresh_q):
+		update_array = np.zeros((1, 2, 3), np.float32)
+		heap_distances = np.zeros((3, 1), np.float32)
+		heap_distances[2, 0] = thresh_q
+		n = kernels._emit(update_array, 0, 0, np.int32(1), np.int32(2), d, thresh_p, heap_distances)
+		p, q, two_sided = U.decode_update(update_array[0, 0, 0], update_array[0, 0, 1])
+		return n, p, q, two_sided
+
+	f = np.float32
+	inf = f(np.inf)
+	assert emit(f(0.5), inf, inf) == (1, 1, 2, True)
+	assert emit(f(0.5), f(0.9), f(0.6)) == (1, 1, 2, True)
+	assert emit(f(0.5), f(0.9), f(0.5)) == (1, 1, 2, False)  # ties are rejected
+	assert emit(f(0.5), f(0.2), inf) == (1, 2, 1, False)
+	assert emit(f(0.5), f(0.5), f(0.1))[0] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1661,6 +1866,8 @@ def test_generate_graph_update_array_batched_matches_reference(kernel, max_updat
 	ref = _ref_sqeuclid if kernel == 1 else _ref_alt_dot
 	expected = _ref_join_updates(new_blk, old_blk, hd, data, n_threads, max_updates, ref, True)
 	assert sum(len(e) for e in expected) > 0
+	expected = _as_one_sided(expected, hd)
+	assert any(q < 0 for e in expected for _, q, _ in e)
 	_assert_updates_match(_unpack_updates(update_array, counts), expected)
 	if max_updates < 20:
 		assert (counts == max_updates).any()
@@ -1681,4 +1888,6 @@ def test_generate_graph_update_array_batched_agrees_with_pairwise_generator(kern
 	c2 = np.zeros(n_threads, dtype=np.int64)
 	U.generate_graph_update_array(ua1, c1, new_blk, old_blk, graph, data, dist, n_threads)
 	kernels.generate_graph_update_array_batched(ua2, c2, new_blk, old_blk, graph, data, kernel, n_threads)
-	_assert_updates_match(_unpack_updates(ua2, c2), _unpack_updates(ua1, c1), rtol=1e-3)
+	_assert_updates_match(
+		_unpack_updates(ua2, c2), _as_one_sided(_unpack_updates(ua1, c1), hd), rtol=1e-3
+	)

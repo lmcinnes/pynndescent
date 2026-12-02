@@ -1021,3 +1021,13 @@ def test_sparse_metric_kwds_and_metric_choice(sparse_pair):
 	np.testing.assert_allclose(
 		found_d, np.take_along_axis(true_q, found, axis=1), rtol=1e-3, atol=1e-4
 	)
+
+
+def test_search_tree_leaf_size_is_independent_of_leaf_size():
+	data = np.random.default_rng(0).standard_normal((3000, 16)).astype(np.float32)
+	index = NNDescent(data, n_neighbors=10, random_state=0, leaf_size=120)
+	index.prepare()
+	assert index._search_forest[0].leaf_size <= 30
+	index = NNDescent(data, n_neighbors=10, random_state=0, search_tree_leaf_size=48)
+	index.prepare()
+	assert index._search_forest[0].leaf_size == 48

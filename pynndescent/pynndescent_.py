@@ -60,6 +60,7 @@ from pynndescent.utils import (
     initalize_heap_from_graph_indices_and_distances,
     sparse_initalize_heap_from_graph_indices,
     EMPTY_GRAPH,
+    CANDIDATE_CAP_MULTIPLIER,
 )
 
 from pynndescent.kernels import (
@@ -70,6 +71,7 @@ from pynndescent.kernels import (
     select_kernel,
     generate_graph_update_array_batched,
     four_distances,
+    _emit,
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
 from pynndescent.progressive_build import (
@@ -78,10 +80,11 @@ from pynndescent.progressive_build import (
     progressive_build_applies,
     progressive_nn_descent,
     project_for_trees,
+    sq8_build_codes,
 )
 from pynndescent.hub_tree import make_hub_search_tree
 from pynndescent.search_graph import build_search_graph, permute_graph, permute_rows
-from pynndescent.integer_dot import aligned_padded_codes
+from pynndescent.integer_dot import MAX_CODE_BYTES, aligned_padded_codes
 from pynndescent.quantized_search import (
     SQ_MODES,
     encode as sq_encode,
@@ -180,7 +183,8 @@ def generate_leaf_updates(
 ):
     """Generate leaf updates into pre-allocated arrays for parallel efficiency."""
     n_leaves = leaf_block.shape[0]
-    leaves_per_thread = (n_leaves // n_threads) + 1
+    # Ceiling division: the buffers hold block_size / n_threads full leaves.
+    leaves_per_thread = (n_leaves + n_threads - 1) // n_threads
     heap_distances = current_graph[1]
 
     # Reset update counts
@@ -205,13 +209,12 @@ def generate_leaf_updates(
                         break
 
                     d = dist(data[p], data[q])
-                    max_threshold = max(heap_distances[p, 0], heap_distances[q, 0])
-                    if d < max_threshold:
-                        if count < max_updates:
-                            updates[t, count, 0] = int32_bits_as_float32(p)
-                            updates[t, count, 1] = int32_bits_as_float32(q)
-                            updates[t, count, 2] = d
-                            count += 1
+                    # one-sided where only one heap can take it (see _emit)
+                    if count < max_updates:
+                        count = _emit(
+                            updates, t, count, p, q, d, heap_distances[p, 0],
+                            heap_distances,
+                        )
 
         n_updates_per_thread[t] = count
 
@@ -445,6 +448,8 @@ def nn_descent_internal(
             reverse_dst,
             reverse_src,
             bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(n + 1) * np.int64(7919) + rng_state[0],
         )
 
         c = process_candidates(
@@ -579,9 +584,13 @@ def nn_descent_alternative_inner_product(
     )
 
 
+# Leaf size of the hub search tree when search_tree_leaf_size is None.
+DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
+
+
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, progressive="auto",
+    rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
 ):
     """NN-descent with the fastest available kernels.
 
@@ -598,11 +607,14 @@ def run_nn_descent(
         and leaf_array is not None
         and leaf_array.shape[1] > 1
         and kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
-        and (progressive is True or progressive_build_applies(kernel, data))
+        and (
+            (progressive is True and data.shape[1] <= MAX_CODE_BYTES)
+            or progressive_build_applies(kernel, data)
+        )
     ):
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
-            leaf_array, numba.get_num_threads(), verbose=verbose,
+            leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
         )
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
@@ -1221,11 +1233,22 @@ class NNDescent:
         float32 data with euclidean, cosine or dot metrics and tree
         initialisation; "auto" uses it from 512 features up, where it is
         faster (around 25% at 784 features, 45% at 4096). It needs about half
-        the data's memory again during the build. From 1024 features up the
-        initialisation forest is also built on a 128-dimensional random
-        projection of the data, with 1.5 times as many trees, which is several
-        times faster at equal graph quality. ``False`` keeps the original
-        build throughout.
+        the data's memory again during the build. The initialisation forest
+        then decides its splits on the same codes (see ``tree_codes``); with
+        ``tree_codes=False``, from 1024 features up it is instead built on a
+        128-dimensional random projection of the data, with 1.5 times as many
+        trees. ``False`` keeps the original build throughout.
+
+    tree_codes: "auto", True or False (optional, default="auto")
+        Whether to decide the sides of the initialisation forest's splits on
+        8-bit scalar-quantized (SQ8) codes of the data. Splits are still chosen
+        on the float32 data, but every point's side is computed with an integer
+        dot product, reading a quarter of the bytes. It applies to dense
+        float32 data with euclidean, cosine or dot metrics; "auto" uses it
+        whenever the build is progressive (see ``progressive_build``), which
+        reuses the same codes, so encoding costs nothing extra. When used, the
+        forest is built on the full-dimensional codes rather than a random
+        projection.
 
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
@@ -1287,6 +1310,7 @@ class NNDescent:
         rerank_precision="float32",
         quantization_dims=None,
         progressive_build="auto",
+        tree_codes="auto",
     ):
 
         if n_neighbors < 1:
@@ -1384,6 +1408,11 @@ class NNDescent:
                 f"progressive_build must be 'auto', True or False, got {progressive_build!r}"
             )
         self.progressive_build = progressive_build
+        if tree_codes not in ("auto", True, False):
+            raise ValueError(
+                f"tree_codes must be 'auto', True or False, got {tree_codes!r}"
+            )
+        self.tree_codes = tree_codes
         self.low_memory = low_memory
         self.n_iters = n_iters
         self.delta = delta
@@ -1583,7 +1612,10 @@ class NNDescent:
                 leaf_array=leaf_array,
                 verbose=verbose,
                 progressive=self.progressive_build,
+                codes=getattr(self, "_tree_codes", None),
             )
+            if hasattr(self, "_tree_codes"):
+                del self._tree_codes
 
         if np.any(self._neighbor_graph[0][:, :-1] < 0):
             warn(
@@ -1622,12 +1654,19 @@ class NNDescent:
             else max(60, min(256, 5 * int(self.n_neighbors)))
         )
         seed = int(random_state.randint(0, 2**62, dtype=np.int64))
+
         tree_data = (
             _nan_impute_column_means(data)
             if self.metric == "nan_euclidean" and isinstance(data, np.ndarray)
             else data
         )
-        if self._projected_trees(tree_data):
+        codes = None
+        if self._use_tree_codes(data):
+            # Sides on SQ8 codes of the full data; a progressive build reuses
+            # the codes (see run_nn_descent).
+            codes = sq8_build_codes(data)
+            self._tree_codes = codes
+        elif self._projected_trees(data):
             # Build the forest on a random projection (see
             # progressive_build.project_for_trees), with more trees to make
             # up for the slightly less accurate leaves.
@@ -1642,12 +1681,37 @@ class NNDescent:
             seed,
             angular=self._angular_trees,
             max_depth=self.max_rptree_depth,
+            codes=codes,
         )
         del tree_data
         # Only the leaves are kept; prepare() checks for a construction forest
         # before building its graph-informed search tree.
         self._rp_forest = leaf_array
         return leaf_array
+
+    def _use_tree_codes(self, data):
+        """Whether to decide the initialisation forest's sides on SQ8 codes."""
+        mode = getattr(self, "tree_codes", False)
+        if mode is False or (
+            mode == "auto" and getattr(self, "progressive_build", "auto") is False
+        ):
+            return False
+        if not (
+            isinstance(data, np.ndarray)
+            and data.ndim == 2
+            and data.dtype == np.float32
+            and data.shape[1] <= MAX_CODE_BYTES
+            and select_kernel(self._distance_func, data)
+            in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
+        ):
+            return False
+        if mode is True:
+            return True
+        # "auto": only alongside a progressive build, which reuses the codes;
+        # on their own, encoding costs about what the faster forest saves.
+        progressive = getattr(self, "progressive_build", "auto")
+        kernel = select_kernel(self._distance_func, data)
+        return progressive is True or progressive_build_applies(kernel, data)
 
     def _projected_trees(self, data):
         """Whether to build the initialisation forest on a random projection:
@@ -1769,6 +1833,8 @@ class NNDescent:
         d.setdefault("_mips_max_norm", None)
         if d.get("metric") == "nan_euclidean" and "_nan_col_means" not in d:
             d["_nan_col_means"] = _compute_nan_column_means(d["_raw_data"])
+        if "_vertex_order" in d:
+            d["_vertex_order"] = np.ascontiguousarray(d["_vertex_order"], dtype=np.int32)
         self.__dict__ = d
         self._set_distance_func()
         if self._is_sparse:
@@ -1794,10 +1860,12 @@ class NNDescent:
             numba.set_num_threads(self.n_jobs)
 
         # Determine search tree parameters (use dedicated params or fall back to init params)
+        # Independent of the construction leaf_size: VIBE sweeps show search
+        # QPS flat for 24..48 point leaves and falling beyond (-4% at 96).
         search_leaf_size = (
             self.search_tree_leaf_size
             if self.search_tree_leaf_size is not None
-            else (self.leaf_size if self.leaf_size is not None else 30)
+            else DEFAULT_SEARCH_TREE_LEAF_SIZE
         )
         search_tree_depth = (
             self.max_search_tree_depth
@@ -2026,6 +2094,7 @@ class NNDescent:
                     rows = np.sort(rng.choice(rows.shape[0], 100_000, replace=False))
                 self._query_pca_sample = query_sample[rows]
             del self._query_sample, self._query_neighbors
+            self._query_sample_used = True
 
         if self.verbose:
             print(
@@ -2084,7 +2153,9 @@ class NNDescent:
                 for tree in self._search_forest[:1]
             )
         else:
-            self._vertex_order = np.arange(self._raw_data.shape[0])
+            self._vertex_order = np.arange(self._raw_data.shape[0], dtype=np.int32)
+        # Query results are mapped through _vertex_order: keep them int32
+        self._vertex_order = np.ascontiguousarray(self._vertex_order, dtype=np.int32)
 
         n_vertices = self._raw_data.shape[0]
         self._search_graph = csr_array(
@@ -3429,7 +3500,10 @@ class NNDescent:
             self._sq_codes = sq_encode(encoded, self._sq_offsets, self._sq_scales, bits)
             del encoded
             self.__dict__.pop("_query_pca_sample", None)
-        integer_query = bool(getattr(self, "_sq_integer_query", False))
+        integer_query = (
+            bool(getattr(self, "_sq_integer_query", False))
+            and self._sq_codes.shape[1] <= MAX_CODE_BYTES
+        )
         if integer_query or getattr(self, "_sq_align_codes", False):
             self._sq_codes = aligned_padded_codes(self._sq_codes)
         projection = getattr(self, "_sq_projection", None)
@@ -4010,7 +4084,14 @@ class NNDescent:
             pre_normalized,
         )
 
-    def update(self, xs_fresh=None, xs_updated=None, updated_indices=None):
+    def update(
+        self,
+        xs_fresh=None,
+        xs_updated=None,
+        updated_indices=None,
+        query_sample=None,
+        query_neighbors=None,
+    ):
         """
         Updates the index with a) fresh data (that is appended to
         the existing data), and b) data that was only updated (but should not be appended
@@ -4033,6 +4114,18 @@ class NNDescent:
             If self is currently built from xs, then xs[update_indices[i]]
             will be replaced by xs_updated[i].
 
+        query_sample: array of shape (n_samples, n_features) (optional, default=None)
+            Example queries to prepare the updated index for, as in ``prepare``.
+            The sample given to an earlier ``prepare`` is not kept, so if the
+            index was prepared with one, pass it (or a new one) again here to
+            keep the adaptation; otherwise the updated index is prepared
+            without it, with a warning.
+
+        query_neighbors: array of shape (n_samples, n_query_neighbors) (optional, default=None)
+            The indices of each sample query's nearest neighbours in the
+            updated data (the original data followed by ``xs_fresh``), as in
+            ``prepare``. If None they are found with a search of the index.
+
         Returns
         -------
             None
@@ -4040,6 +4133,8 @@ class NNDescent:
         error_sparse_to_do = NotImplementedError("Sparse update not complete yet")
         if self._is_sparse:
             raise error_sparse_to_do
+        if query_neighbors is not None and query_sample is None:
+            raise ValueError("query_neighbors requires query_sample")
         current_random_state = check_random_state(self.random_state)
         rng_state = current_random_state.randint(INT32_MIN, INT32_MAX, 3).astype(
             np.int64
@@ -4153,9 +4248,15 @@ class NNDescent:
             raise error_sparse_to_do
         else:
             self.n_trees = self.n_trees_after_update
+            if self.quantization == "binary":
+                # prepare() searches bit trees over the packed codes, but the
+                # forest here is built on the raw data (prepare() resets this)
+                self._bit_trees = False
             leaf_array = self._build_init_forest(
                 self._raw_data, self.n_trees, rng_state, current_random_state
             )
+            # update() joins on float32 data only; drop the forest's codes
+            self.__dict__.pop("_tree_codes", None)
             current_graph = make_heap(self._raw_data.shape[0], self.n_neighbors)
             init_from_neighbor_graph(
                 current_graph, self._neighbor_graph[0], self._neighbor_graph[1]
@@ -4209,7 +4310,20 @@ class NNDescent:
                     if hasattr(self, attribute):
                         delattr(self, attribute)
 
-                self.prepare()
+                if query_sample is None and getattr(self, "_query_sample_used", False):
+                    warn(
+                        "This index was prepared with a query_sample, which is not "
+                        "kept; the updated index is prepared without it. Pass "
+                        "query_sample to update() to keep the adaptation."
+                    )
+                self._query_sample_used = False
+                self.prepare(
+                    compile_search=getattr(self, "_compile_search", False),
+                    query_sample=query_sample,
+                    query_neighbors=query_neighbors,
+                )
+            elif query_sample is not None:
+                self.prepare(query_sample=query_sample, query_neighbors=query_neighbors)
 
 
 class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
@@ -4358,6 +4472,24 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
     verbose: bool (optional, default=False)
         Whether to print status graph_data during the computation.
 
+    quantization: string or None (optional, default=None)
+        Quantize the indexed data to speed up the searches of ``transform``
+        (see :class:`NNDescent` for the options and the metrics each supports).
+        The k-neighbor graph of the training data returned by
+        ``fit_transform`` is not affected.
+
+    rerank_precision: string (optional, default="float32")
+        With ``"sq8"`` or ``"sq4"`` quantization, the precision of the data the
+        best candidates are reranked with (see :class:`NNDescent`).
+
+    quantization_dims: int, float or None (optional, default=None)
+        With ``"sq8"`` or ``"sq4"`` quantization, search over codes of the
+        data's top principal components (see :class:`NNDescent`).
+
+    progressive_build: "auto", True or False (optional, default="auto")
+        Whether to run the early phases of index construction on 8-bit codes
+        (see :class:`NNDescent`).
+
     Examples
     --------
     >>> from sklearn.manifold import Isomap
@@ -4388,6 +4520,10 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         early_termination_value=0.001,
         parallel_batch_queries=False,
         verbose=False,
+        quantization=None,
+        rerank_precision="float32",
+        quantization_dims=None,
+        progressive_build="auto",
     ):
 
         self.n_neighbors = n_neighbors
@@ -4408,6 +4544,10 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         self.n_jobs = n_jobs
         self.parallel_batch_queries = parallel_batch_queries
         self.verbose = verbose
+        self.quantization = quantization
+        self.rerank_precision = rerank_precision
+        self.quantization_dims = quantization_dims
+        self.progressive_build = progressive_build
 
     def fit(self, X, compress_index=True):
         """Fit the PyNNDescent transformer to build KNN graphs with
@@ -4462,6 +4602,10 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
             compressed=compress_index,
             parallel_batch_queries=self.parallel_batch_queries,
             verbose=self.verbose,
+            quantization=self.quantization,
+            rerank_precision=self.rerank_precision,
+            quantization_dims=self.quantization_dims,
+            progressive_build=self.progressive_build,
         )
 
         return self
