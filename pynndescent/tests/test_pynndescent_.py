@@ -2337,3 +2337,82 @@ def test_cosine_normalization_copies_only_when_needed():
     index = NNDescent(rounded, metric="cosine", n_neighbors=5, random_state=0)
     assert index._raw_data is not rounded
     np.testing.assert_allclose(np.linalg.norm(index._raw_data[:7], axis=1), 1.0, atol=1e-6)
+
+
+def test_nan_euclidean_index_and_query():
+    from sklearn.metrics.pairwise import nan_euclidean_distances
+
+    rng = np.random.default_rng(123)
+    data = rng.normal(size=(120, 8)).astype(np.float32)
+    data[rng.random(data.shape) < 0.2] = np.nan
+    queries = rng.normal(size=(25, 8)).astype(np.float32)
+    queries[rng.random(queries.shape) < 0.2] = np.nan
+
+    index = NNDescent(data, metric="nan_euclidean", n_neighbors=10, random_state=42)
+    nn_idx, nn_dist = index.neighbor_graph
+    true_train = nan_euclidean_distances(data.astype(np.float64))
+    for row in range(data.shape[0]):
+        finite_mask = np.isfinite(nn_dist[row]) & (nn_idx[row] >= 0)
+        np.testing.assert_allclose(
+            nn_dist[row, finite_mask],
+            true_train[row, nn_idx[row, finite_mask]],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+    q_idx, q_dist = index.query(queries, k=5, epsilon=0.25)
+    true_query = nan_euclidean_distances(
+        queries.astype(np.float64), data.astype(np.float64)
+    )
+    true_sorted = np.argsort(
+        np.where(np.isnan(true_query), np.inf, true_query), axis=1
+    )[:, :5]
+    recalls = [
+        len(set(q_idx[i]) & set(true_sorted[i])) / 5.0 for i in range(queries.shape[0])
+    ]
+    assert np.mean(recalls) >= 0.85
+
+    # All-NaN query row should produce infinite distances without NaN poisoning
+    all_nan_query = np.full((1, 8), np.nan, dtype=np.float32)
+    bad_idx, bad_dist = index.query(all_nan_query, k=5)
+    assert bad_idx.shape == (1, 5)
+    assert np.all(np.isinf(bad_dist))
+
+    # Incremental update with NaN rows should succeed
+    fresh = rng.normal(size=(10, 8)).astype(np.float32)
+    fresh[rng.random(fresh.shape) < 0.2] = np.nan
+    index.update(xs_fresh=fresh)
+    assert index.query(queries[:3], k=5)[0].shape == (3, 5)
+
+    # PyNNDescentTransformer should also support nan_euclidean
+    Xt = PyNNDescentTransformer(
+        n_neighbors=5, metric="nan_euclidean", random_state=42
+    ).fit_transform(data[:60])
+    assert Xt.shape == (60, 60)
+
+    # Search-tree routing with NaN-bearing queries across separated clusters
+    centers = rng.normal(scale=10.0, size=(12, 16)).astype(np.float32)
+    clustered = centers[np.repeat(np.arange(12), 25)] + rng.normal(
+        scale=0.3, size=(300, 16)
+    ).astype(np.float32)
+    clustered[rng.random(clustered.shape) < 0.25] = np.nan
+    clustered_queries = centers[np.repeat(np.arange(12), 2)] + rng.normal(
+        scale=0.3, size=(24, 16)
+    ).astype(np.float32)
+    clustered_queries[rng.random(clustered_queries.shape) < 0.25] = np.nan
+    clustered_index = NNDescent(
+        clustered,
+        metric="nan_euclidean",
+        n_neighbors=10,
+        search_tree_leaf_budget=2,
+        random_state=42,
+    )
+    cq_idx, _ = clustered_index.query(clustered_queries, k=8, epsilon=0.1)
+    cq_true = nan_euclidean_distances(
+        clustered_queries.astype(np.float64), clustered.astype(np.float64)
+    )
+    cq_sorted = np.argsort(np.where(np.isnan(cq_true), np.inf, cq_true), axis=1)[:, :8]
+    cq_recall = np.mean(
+        [len(set(cq_idx[i]) & set(cq_sorted[i])) / 8.0 for i in range(24)]
+    )
+    assert cq_recall >= 0.9
