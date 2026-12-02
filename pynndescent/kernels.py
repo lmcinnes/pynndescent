@@ -100,12 +100,25 @@ def _four_alt_dot(x, data, q0, q1, q2, q3):
 
 @numba.njit(fastmath=True, inline="always")
 def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
-    if d <= max(dist_thresh_p, heap_distances[q, 0]):
-        update_array[t, idx, 0] = int32_bits_as_float32(p)
-        update_array[t, idx, 1] = int32_bits_as_float32(q)
-        update_array[t, idx, 2] = d
-        return idx + 1
-    return idx
+    """Emit the update (p, q, d) for the endpoints whose heaps it can enter.
+
+    Heap thresholds only fall until the update is applied, so a side failing
+    ``d < threshold`` now is certain to be rejected then; most emitted updates
+    can only enter one heap. Those are written one-sided, as
+    ``(target, ~other, d)`` (see :func:`pynndescent.utils.decode_update`), so
+    the other endpoint's owner never sorts or reads them.
+    """
+    # Branch-free: the slot at idx is always written (callers guarantee room)
+    # and only kept, by advancing idx, when some side can take the update.
+    to_p = d < dist_thresh_p
+    to_q = d < heap_distances[q, 0]
+    target = p if to_p else q
+    other = q if to_p else p
+    other = other if (to_p and to_q) else ~other
+    update_array[t, idx, 0] = int32_bits_as_float32(target)
+    update_array[t, idx, 1] = int32_bits_as_float32(other)
+    update_array[t, idx, 2] = d
+    return idx + (1 if (to_p or to_q) else 0)
 
 
 @numba.njit(fastmath=True, inline="always")

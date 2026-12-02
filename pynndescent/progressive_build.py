@@ -27,7 +27,7 @@ import numba
 import numpy as np
 
 from pynndescent.distances import alternative_dot, squared_euclidean
-from pynndescent.integer_dot import dot4_u8, dot_u8
+from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot_u8
 from pynndescent.kernels import (
     KERNEL_ALT_DOT,
     KERNEL_SQEUCLIDEAN,
@@ -55,6 +55,7 @@ from pynndescent.utils import (
     sort_updates_by_block,
     tau_rand_int,
     checked_flagged_heap_push,
+    CANDIDATE_CAP_MULTIPLIER,
 )
 
 # Below this many features the faster SQ8 distances do not pay for the wider
@@ -99,7 +100,7 @@ def progressive_build_applies(kernel, data):
     return (
         kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
         and data.ndim == 2
-        and data.shape[1] >= MIN_DIMENSION
+        and MIN_DIMENSION <= data.shape[1] <= MAX_CODE_BYTES
         and data.shape[0] > 1
     )
 
@@ -169,16 +170,12 @@ def _row_weights(data, kernel, offsets, scales, lo, hi, code_means, code_norms, 
             meta[i, 3] = np.float32(0.0)
 
 
-def encode_sq8_build(data, kernel):
-    """(codes, weights, meta) for the approximate build phase of ``data``.
+def sq8_build_codes(data):
+    """(codes, lo, scales, hi): SQ8 codes of ``data`` for the build phase.
 
-    Each feature's code range spans its ``CLIP_QUANTILE``..``1 - CLIP_QUANTILE``
-    quantiles (estimated on a row sample) rather than its full min/max: a few
-    extreme values would otherwise stretch the range until nearly every row
-    falls into a handful of codes (one value 1000 std out squeezes 98% of a
-    feature into ~1 code, and the approximate phase goes blind). Values outside
-    the range are clamped to the end codes; the exact re-score repairs the few
-    rows this distorts.
+    Each feature's code range spans its full range, or its ``CLIP_QUANTILE``..
+    ``1 - CLIP_QUANTILE`` sample quantiles when it has outliers (see
+    :func:`_clipped_column_ranges`). Rows are zero-padded to cache lines.
     """
     n, dim = data.shape
     lo, hi = _clipped_column_ranges(data)
@@ -188,11 +185,34 @@ def encode_sq8_build(data, kernel):
     scales = np.where(
         scales > np.finfo(np.float32).tiny * 255.0, scales, np.float32(1.0)
     ).astype(np.float32)
-    offsets = lo.astype(np.float32)
+    lo = lo.astype(np.float32)
     width = -(-dim // CACHE_LINE) * CACHE_LINE
     codes = _aligned_empty((n, width), np.uint8)
     codes[:, dim:] = 0
-    _encode_sq8(data, offsets, (np.float32(1.0) / scales).astype(np.float32), codes[:, :dim])
+    _encode_sq8(data, lo, (np.float32(1.0) / scales).astype(np.float32), codes[:, :dim])
+    return codes, lo, scales, hi
+
+
+def encode_sq8_build(data, kernel, codes=None):
+    """(codes, weights, meta) for the approximate build phase of ``data``.
+
+    Each feature's code range spans its ``CLIP_QUANTILE``..``1 - CLIP_QUANTILE``
+    quantiles (estimated on a row sample) rather than its full min/max: a few
+    extreme values would otherwise stretch the range until nearly every row
+    falls into a handful of codes (one value 1000 std out squeezes 98% of a
+    feature into ~1 code, and the approximate phase goes blind). Values outside
+    the range are clamped to the end codes; the exact re-score repairs the few
+    rows this distorts.
+
+    ``codes`` may be a :func:`sq8_build_codes` result for ``data`` (e.g. the
+    codes the initialisation forest was built on), which is then reused.
+    """
+    n, dim = data.shape
+    if codes is None:
+        codes = sq8_build_codes(data)
+    codes, offsets, scales, hi = codes
+    lo = offsets
+    width = codes.shape[1]
     layout = code_layout_scales(scales, 8, width)
     means, norms = _code_statistics(codes, layout, kernel == KERNEL_SQEUCLIDEAN)
     weights = _aligned_empty((n, 1, width), np.int8)
@@ -399,7 +419,7 @@ def _join_candidates_alternative_dot(update_array, n_updates_per_thread, new_blo
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_leaves_sqeuclidean(update_array, n_updates_per_thread, leaf_block, heap_d, codes,
                              weights, meta, lines, n_threads):
-    leaves_per_thread = leaf_block.shape[0] // n_threads + 1
+    leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_leaves_thread(
             t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
@@ -410,7 +430,7 @@ def _join_leaves_sqeuclidean(update_array, n_updates_per_thread, leaf_block, hea
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_leaves_alternative_dot(update_array, n_updates_per_thread, leaf_block, heap_d,
                                  codes, weights, meta, lines, n_threads):
-    leaves_per_thread = leaf_block.shape[0] // n_threads + 1
+    leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_leaves_thread(
             t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
@@ -522,7 +542,7 @@ def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
 def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel, n_iters,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
-                           exact_iters=None):
+                           exact_iters=None, codes=None):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
@@ -541,7 +561,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         join_leaves = _join_leaves_alternative_dot
         rescore = _rescore_alternative_dot
 
-    codes, weights, meta = encode_sq8_build(data, kernel)
+    codes, weights, meta = encode_sq8_build(data, kernel, codes)
     lines = default_prefetch_lines(codes)
     heap = make_heap(n, width)
     offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
@@ -605,6 +625,8 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         new_c, old_c = build_candidates_owner(
             heap, max_candidates, rng_state, n_threads, new_i, new_p, old_i, old_p, active,
             reverse_dst, reverse_src, bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(it + 1) * np.int64(7919) + rng_state[0],
         )
         c = 0
         for b in range(n_blocks + 1):
