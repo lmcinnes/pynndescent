@@ -1711,8 +1711,35 @@ class NNDescent:
         return result
 
     def __setstate__(self, d):
-        # Indexes pickled before metric='mips' existed have no augmented data.
+        # Provide defaults for attributes added in newer versions so older
+        # pickled indexes remain loadable.
         d.setdefault("_mips_max_norm", None)
+        d.setdefault("parallel_batch_queries", False)
+        d.setdefault("quantization", None)
+        d.setdefault("diversify_method", "standard")
+        d.setdefault("degree_prune_aggressiveness", 1.0)
+        d.setdefault("diversify_alpha", 1.0)
+        d.setdefault("search_tree_leaf_size", None)
+        d.setdefault("search_tree_leaf_budget", 1)
+        d.setdefault("max_search_tree_depth", None)
+        d.setdefault("max_rptree_depth", 200)
+        d.setdefault("rerank_precision", "float32")
+        d.setdefault("quantization_dims", None)
+        d.setdefault("progressive_build", "auto")
+        d.setdefault("angular_trees", False)
+        d.setdefault("bit_metric", False)
+        d.setdefault("_is_proxy_distance", False)
+        d.setdefault("_distance_correction", None)
+        d.setdefault("_dist_args", ())
+        d.setdefault("_min_distance", np.float32(0.0))
+        metric = d.get("metric")
+        is_bit = metric in ("bit_hamming", "bit_jaccard") or (
+            callable(metric) and d["bit_metric"]
+        )
+        d.setdefault("_bit_trees", is_bit)
+        d.setdefault("_input_dtype", np.uint8 if d["_bit_trees"] else np.float32)
+        if "rng_state" in d:
+            d.setdefault("search_rng_state", d["rng_state"].copy())
         self.__dict__ = d
         self._set_distance_func()
         if self._is_sparse:
