@@ -2337,3 +2337,66 @@ def test_cosine_normalization_copies_only_when_needed():
     index = NNDescent(rounded, metric="cosine", n_neighbors=5, random_state=0)
     assert index._raw_data is not rounded
     np.testing.assert_allclose(np.linalg.norm(index._raw_data[:7], axis=1), 1.0, atol=1e-6)
+
+
+def test_weighted_minkowski_metric_kwds(spatial_data):
+    data = spatial_data[:80]
+    queries = spatial_data[80:90]
+    weights = np.linspace(1.0, 2.0, data.shape[1], dtype=np.float32)
+
+    # Passing only p without w should use unit weights matching data dimension
+    index_p1 = NNDescent(
+        data,
+        metric="weighted_minkowski",
+        metric_kwds={"p": 1},
+        n_neighbors=5,
+        random_state=42,
+    )
+    index_l1 = NNDescent(data, metric="manhattan", n_neighbors=5, random_state=42)
+    np.testing.assert_allclose(
+        index_p1.neighbor_graph[1], index_l1.neighbor_graph[1], rtol=1e-5
+    )
+
+    # Parameter order in metric_kwds should not matter
+    index_pw = NNDescent(
+        data,
+        metric="weighted_minkowski",
+        metric_kwds={"p": 1, "w": weights},
+        n_neighbors=5,
+        random_state=42,
+    )
+    index_wp = NNDescent(
+        data,
+        metric="weighted_minkowski",
+        metric_kwds={"w": weights, "p": 1},
+        n_neighbors=5,
+        random_state=42,
+    )
+    np.testing.assert_array_equal(
+        index_pw.neighbor_graph[0], index_wp.neighbor_graph[0]
+    )
+    np.testing.assert_allclose(
+        index_pw.neighbor_graph[1], index_wp.neighbor_graph[1], rtol=1e-6
+    )
+
+    # Passing only w (including as a list) should default p=2 and survive pickle
+    index_w_only = NNDescent(
+        data,
+        metric="wminkowski",
+        metric_kwds={"w": weights.tolist()},
+        n_neighbors=5,
+        random_state=42,
+    )
+    restored = pickle.loads(pickle.dumps(index_w_only))
+    ind1, dist1 = index_w_only.query(queries, k=3)
+    ind2, dist2 = restored.query(queries, k=3)
+    np.testing.assert_array_equal(ind1, ind2)
+    np.testing.assert_allclose(dist1, dist2, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="Weight vector"):
+        NNDescent(
+            data,
+            metric="weighted_minkowski",
+            metric_kwds={"w": np.ones(data.shape[1] + 1, dtype=np.float32)},
+            n_neighbors=5,
+        )

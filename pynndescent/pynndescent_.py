@@ -3,6 +3,7 @@
 # License: BSD 2 clause
 
 from warnings import warn
+import inspect
 import numbers
 
 import numba
@@ -133,6 +134,62 @@ def _canonicalize_sparse_data(data):
 def is_c_contiguous(array_like):
     flags = getattr(array_like, "flags", None)
     return flags is not None and flags["C_CONTIGUOUS"]
+
+
+_METRIC_ARRAY_PARAMS = {
+    "weighted_minkowski": (
+        "w",
+        1,
+        "Weight vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "wminkowski": (
+        "w",
+        1,
+        "Weight vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "standardised_euclidean": (
+        "sigma",
+        1,
+        "Sigma vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "seuclidean": (
+        "sigma",
+        1,
+        "Sigma vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "mahalanobis": (
+        "vinv",
+        2,
+        "Inverse covariance matrix",
+        lambda dim: np.eye(dim, dtype=np.float32),
+    ),
+}
+
+
+def _resolve_dist_args(func, metric_kwds, n_leading_args, default_kwds=None):
+    """Resolve keyword arguments into positional trailing args."""
+    kwds = dict(metric_kwds) if metric_kwds else {}
+    if default_kwds:
+        for key, value in default_kwds.items():
+            kwds.setdefault(key, value)
+    if not kwds:
+        return ()
+
+    sig = inspect.signature(func)
+    if any(
+        param.kind
+        in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for param in sig.parameters.values()
+    ):
+        return tuple(kwds.values())
+
+    bound = sig.bind(*([None] * n_leading_args), **kwds)
+    bound.apply_defaults()
+    return tuple(bound.args[n_leading_args:])
 
 
 @numba.njit(parallel=True, cache=False, fastmath=True)
@@ -1353,9 +1410,6 @@ class NNDescent:
         else:
             self.tree_init = True
 
-        metric_kwds = metric_kwds or {}
-        self._dist_args = tuple(metric_kwds.values())
-
         self.random_state = random_state
 
         current_random_state = check_random_state(self.random_state)
@@ -1368,7 +1422,10 @@ class NNDescent:
             metric == "cosine" and not issparse(data)
         )
 
-        self._set_distance_func()
+        self._is_proxy_distance = False
+        self._is_sparse = isspmatrix_csr(data) or isinstance(data, csr_array)
+        if not self._is_sparse:
+            self._set_distance_func()
 
         if metric in (
             "cosine",
@@ -1453,9 +1510,6 @@ class NNDescent:
             if not self._raw_data.has_sorted_indices:
                 self._raw_data.sort_indices()
 
-            if metric in sparse.sparse_need_n_features:
-                metric_kwds["n_features"] = self._raw_data.shape[1]
-            self._dist_args = tuple(metric_kwds.values())
             self._set_sparse_distance_func()
 
             if init_graph is None:
@@ -1609,6 +1663,7 @@ class NNDescent:
         )
 
     def _set_sparse_distance_func(self):
+        self._is_proxy_distance = False
         metric = self.metric
         if metric in sparse.sparse_named_distances:
             if metric in sparse.sparse_fast_distance_alternatives:
@@ -1624,6 +1679,13 @@ class NNDescent:
             _distance_func = metric
         else:
             raise ValueError("Metric {} not supported for sparse data".format(metric))
+
+        default_kwds = None
+        if metric in sparse.sparse_need_n_features:
+            default_kwds = {"n_features": self._raw_data.shape[1]}
+        self._dist_args = _resolve_dist_args(
+            _distance_func, self.metric_kwds, 4, default_kwds=default_kwds
+        )
 
         # Create a partial function for distances with arguments
         if len(self._dist_args) > 0:
@@ -1672,6 +1734,28 @@ class NNDescent:
         else:
             raise ValueError("Metric is neither callable, " + "nor a recognised string")
 
+        kwds = dict(self.metric_kwds) if self.metric_kwds else {}
+        default_kwds = None
+        if self.metric in _METRIC_ARRAY_PARAMS:
+            param_name, ndim, label, default_fn = _METRIC_ARRAY_PARAMS[self.metric]
+            expected_shape = (self.dim,) * ndim
+            if param_name in kwds:
+                arr = kwds[param_name]
+                if not isinstance(arr, np.ndarray):
+                    arr = np.asarray(arr, dtype=np.float32)
+                if arr.shape != expected_shape:
+                    raise ValueError(
+                        f"{label} {param_name} must have shape {expected_shape}, "
+                        f"got {arr.shape}"
+                    )
+                kwds[param_name] = arr
+            else:
+                default_kwds = {param_name: default_fn(self.dim)}
+
+        self._dist_args = _resolve_dist_args(
+            _distance_func, kwds, 2, default_kwds=default_kwds
+        )
+
         # Create a partial function for distances with arguments
         if len(self._dist_args) > 0:
             dist_args = self._dist_args
@@ -1714,10 +1798,10 @@ class NNDescent:
         # Indexes pickled before metric='mips' existed have no augmented data.
         d.setdefault("_mips_max_norm", None)
         self.__dict__ = d
-        self._set_distance_func()
         if self._is_sparse:
-            # _set_distance_func only knows the dense distances
             self._set_sparse_distance_func()
+        else:
+            self._set_distance_func()
         if self.quantization is not None and self.quantization not in SQ_MODES:
             # _set_distance_func resets the proxy state that prepare() set up
             self._is_proxy_distance = True
