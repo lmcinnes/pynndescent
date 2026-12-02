@@ -678,3 +678,31 @@ def test_proxy_inner_product_query_orders_by_inner_product():
         np.argsort(dists[positive], kind="stable"),
         np.argsort(-ips[positive], kind="stable"),
     )
+
+
+def test_nan_euclidean(spatial_data):
+    from sklearn.metrics.pairwise import nan_euclidean_distances
+
+    rng = np.random.default_rng(42)
+    data = spatial_data.copy()
+    mask = rng.random(data.shape) < 0.25
+    data[mask] = np.nan
+    # Ensure a pair with zero overlapping present coordinates
+    half = data.shape[1] // 2
+    rem = data.shape[1] % 2
+    data[0] = np.array([1.0, np.nan] * half + ([1.0] if rem else []), dtype=np.float32)
+    data[1] = np.array(
+        [np.nan, 2.0] * half + ([np.nan] if rem else []), dtype=np.float32
+    )
+
+    expected = nan_euclidean_distances(data)
+    fn = dist.named_distances["nan_euclidean"]
+    got = np.array(
+        [
+            [fn(data[i], data[j]) for j in range(data.shape[0])]
+            for i in range(data.shape[0])
+        ]
+    )
+    assert_array_almost_equal(got, expected, decimal=5)
+    assert np.isnan(got[0, 1])
+    assert np.isinf(dist.nan_squared_euclidean(data[0], data[1]))
