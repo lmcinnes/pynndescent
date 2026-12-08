@@ -3607,7 +3607,8 @@ class NNDescent:
             features as the indexed data.
 
         k: integer (default = 10)
-            The number of nearest neighbors to return
+            The number of nearest neighbors to return. Must not exceed the
+            number of indexed points.
 
         epsilon: float (optional, default=0.1)
             When searching for nearest neighbors of a query point this values
@@ -3733,6 +3734,10 @@ class NNDescent:
         pre_normalized,
     ):
         """query() on the indexed data as stored (see query for the parameters)."""
+        n_samples = self._raw_data.shape[0]
+        if k > n_samples:
+            raise ValueError(f"k={k} exceeds the number of indexed points ({n_samples})")
+
         if not hasattr(self, "_search_graph") or not hasattr(self, "_search_function"):
             self.prepare()
 
