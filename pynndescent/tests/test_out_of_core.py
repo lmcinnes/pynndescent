@@ -366,3 +366,48 @@ def test_query_partitions(blobs, tmp_path):
     idx3, _ = query_partitions(wd, queries, k=10, n_probes=6, read_rows_from=10**9)
     np.testing.assert_array_equal(idx3, idx)
     prepare_partitions(wd)  # already done: a no-op
+
+    # Query-at-a-time search of the partition gives the batch's answers.
+    from pynndescent.out_of_core_query import PartitionIndex
+
+    idx4, dist4 = PartitionIndex(wd).query(queries, k=10, n_probes=6)
+    np.testing.assert_array_equal(idx4, idx)
+    np.testing.assert_allclose(dist4, dist, rtol=1e-5)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_global_index(blobs, tmp_path, metric):
+    from pynndescent.out_of_core_query import GlobalIndex, prepare_global
+
+    data, queries = blobs[:-300], blobs[-300:]
+    if metric == "cosine":
+        unit = lambda a: a / np.linalg.norm(a, axis=1, keepdims=True)
+        truth = np.argsort(-unit(queries) @ unit(data).T, axis=1)[:, :10]
+    else:
+        truth = np.argsort(power_values(queries, data), axis=1)[:, :10]
+    wd = str(tmp_path / "wd")
+    build_knn_graph(data, n_neighbors=15, n_clusters=16, spill=3, metric=metric,
+                    random_state=0, work_dir=wd)
+    prepare_global(wd)
+    index = GlobalIndex(wd)
+    idx, dist = index.query(queries, k=10, epsilon=0.2)
+    assert idx.shape == (300, 10) and idx.dtype == np.int64
+    # As good as an in-memory index over a graph of the same width.
+    ref = NNDescent(data, metric=metric, n_neighbors=15, random_state=0)
+    ref_idx, ref_dist = ref.query(queries, k=10, epsilon=0.2)
+    assert recall(idx, truth) >= recall(ref_idx, truth) - 0.02
+    # Distances are in the build's metric.
+    both = idx[:, 0] == ref_idx[:, 0]
+    np.testing.assert_allclose(dist[both, 0], ref_dist[both, 0], rtol=1e-4, atol=1e-6)
+    # Single queries (serial search) give the batch's answers.
+    single = GlobalIndex(wd, parallel_batch_queries=False)
+    np.testing.assert_array_equal(
+        np.vstack([single.query(q, k=10, epsilon=0.2)[0] for q in queries[:50]]), idx[:50]
+    )
+    prepare_global(wd)  # already done: a no-op
+
+    # A second index on the same rows, searching 8-bit codes.
+    prepare_global(wd, name="sq8", index_kwds={"quantization": "sq8"})
+    sq_idx, _ = GlobalIndex(wd, name="sq8").query(queries, k=10, epsilon=0.2)
+    assert recall(sq_idx, truth) >= recall(ref_idx, truth) - 0.03
+    np.testing.assert_array_equal(index.query(queries, k=10, epsilon=0.2)[0], idx)

@@ -36,7 +36,7 @@ as dask or Ray tasks, with intermediate data held (and spilled) by the framework
 The partition of a build (``work_dir``) also answers batches of queries:
 
 .. automodule:: pynndescent.out_of_core_query
-   :members: query_partitions, prepare_partitions, merge_probes
+   :members: prepare_global, GlobalIndex, query_partitions, prepare_partitions, PartitionIndex, merge_probes
 
 A number of internal functions can also be accessed separately for more fine tuned work.
 

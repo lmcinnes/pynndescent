@@ -1,4 +1,22 @@
-"""Batch k-NN queries against an out-of-core build's partition.
+"""k-NN queries against an out-of-core build, without holding its data in memory.
+
+Two ways to search the rows of a :func:`~pynndescent.out_of_core.build_knn_graph`
+run:
+
+* *The global graph* (:func:`prepare_global`, :class:`GlobalIndex`): one search
+  index over all rows, made from the build's final k-NN graph, with the rows
+  memory-mapped from disk. One graph walk per query, and recall is not capped by
+  routing. This is the better choice on one machine: on MSMARCO (8.8M x 1024,
+  rows cached) it answered single queries 5-7 times faster than the partition at
+  the same recall, with a third of the memory, and its rows take a third of the
+  disk (the partition stores each row once per cluster it was assigned to). With
+  ``index_kwds={"quantization": "sq8"}`` the search runs on 8-bit codes held in
+  memory and only the rerank reads rows, so it stays fast with the rows uncached.
+* *The partition* (:func:`query_partitions`, :class:`PartitionIndex`): each
+  cluster searched on its own, as when clusters live on different machines.
+
+Partition search
+----------------
 
 :func:`query_partitions` answers a batch of queries from the ``work_dir`` of a
 :func:`~pynndescent.out_of_core.build_knn_graph` run without holding the data in
@@ -39,6 +57,27 @@ from pynndescent.out_of_core import (
     _push_rows,
 )
 from pynndescent.utils import deheap_sort, make_heap, ts
+
+
+def _existing_work_dir(work_dir):
+    # _WorkDir creates its directories: a mistyped path must not leave any.
+    if not os.path.isdir(work_dir):
+        raise ValueError(f"{work_dir} is not a directory")
+    return _WorkDir(work_dir)
+
+
+def _map_rows(path, random_access=False):
+    """The rows in ``path`` memory-mapped (copy-on-write, so searches see a
+    writable array). ``random_access`` tells the system not to read ahead: a
+    search reads scattered rows, and read-ahead fills memory with rows it will
+    not use."""
+    rows = np.load(path, mmap_mode="c")
+    if random_access:
+        import mmap
+
+        if hasattr(mmap, "MADV_RANDOM"):
+            rows._mmap.madvise(mmap.MADV_RANDOM)
+    return rows
 
 
 def route(queries, centroids, offsets, n_probes):
@@ -108,7 +147,7 @@ def prepare_partitions(
         Halves the disk used, but the build can then no longer run its
         refinement phase or rebuild clusters.
     """
-    wd = _WorkDir(work_dir)
+    wd = _existing_work_dir(work_dir)
     if not wd.is_done("phase3"):
         raise ValueError(f"{work_dir} holds no completed build (phase 3)")
     config = wd.read_json("config.json")
@@ -160,7 +199,7 @@ def prepare_partitions(
         print(ts(), f"prepared {sizes.shape[0]} search indexes in {time.time() - t0:.1f}s")
 
 
-def _load_cluster_index(wd, j, read_rows=False):
+def _load_cluster_index(wd, j, read_rows=False, random_access=False):
     """``(ids, index_or_None, rows)`` for a prepared cluster. ``rows`` are read
     into memory with one sequential read if ``read_rows``, else memory-mapped
     (copy-on-write, so the search sees a writable array)."""
@@ -168,7 +207,7 @@ def _load_cluster_index(wd, j, read_rows=False):
 
     vecs_path, state_path = _search_paths(wd, j)
     ids = np.fromfile(wd.shard_ids(j), dtype=np.int64)
-    rows = np.load(vecs_path) if read_rows else np.load(vecs_path, mmap_mode="c")
+    rows = np.load(vecs_path) if read_rows else _map_rows(vecs_path, random_access)
     with open(state_path, "rb") as f:
         state = pickle.load(f)
     if state is None:
@@ -228,7 +267,7 @@ def query_partitions(
     distances: array (n_queries, k) float32, in the build's metric
     probe_results: tuple, if ``return_probe_results``
     """
-    wd = _WorkDir(work_dir)
+    wd = _existing_work_dir(work_dir)
     if not wd.is_done("phase3"):
         raise ValueError(f"{work_dir} holds no completed build (phase 3)")
     config = wd.read_json("config.json")
@@ -308,6 +347,307 @@ def query_partitions(
     if return_probe_results:
         return idx, dist, (probe_idx, probe_dist)
     return idx, dist
+
+
+def _global_paths(wd, name):
+    return wd.sub("global", "rows.npy"), wd.sub("global", f"{name}.pkl")
+
+
+def _init_global_search_graph(index, verbose=False):
+    """The search graph and hub search tree of ``index``, as ``prepare()``
+    builds them, but with the rows left where they are: ``prepare()`` would
+    reorder them in memory, and the rows of a global index are on disk, already
+    in cluster order (which serves the same purpose)."""
+    import numba
+    from scipy.sparse import csr_array
+
+    from pynndescent.hub_tree import make_hub_search_tree
+    from pynndescent.pynndescent_ import (
+        DEFAULT_SEARCH_TREE_LEAF_SIZE,
+        FLOAT32_EPS,
+        diversify_squared_euclidean,
+    )
+    from pynndescent.search_graph import build_search_graph
+
+    n_threads = numba.get_num_threads()
+    if index.n_jobs not in (-1, None):
+        numba.set_num_threads(index.n_jobs)
+    try:
+        data = index._raw_data
+        rows, dists = index._neighbor_graph
+        del index._neighbor_graph
+        leaf_size = index.search_tree_leaf_size or DEFAULT_SEARCH_TREE_LEAF_SIZE
+        depth = index.max_search_tree_depth or index.max_rptree_depth
+        if verbose:
+            print(ts(), "global index: hub search tree")
+        index._search_forest = (
+            make_hub_search_tree(
+                data,
+                rows,
+                leaf_size=leaf_size,
+                max_depth=depth,
+                angular=index._angular_trees,
+                seed=int(index.rng_state[0]),
+            ),
+        )
+        if verbose:
+            print(ts(), "global index: diversify")
+        relax = np.float32(index.diversify_alpha) ** 2
+        rows, dists = diversify_squared_euclidean(
+            rows, dists, data, index.rng_state, index.diversify_prob, relax
+        )
+        dists[dists == 0.0] = FLOAT32_EPS
+        max_degree = int(np.round(index.prune_degree_multiplier * index.n_neighbors))
+        if verbose:
+            print(ts(), "global index: search graph")
+        indptr, indices, index._min_distance = build_search_graph(rows, dists, max_degree)
+        del rows, dists
+        n = data.shape[0]
+        index._search_graph = csr_array(
+            (np.ones(indices.shape[0], dtype=np.uint8), indices, indptr), shape=(n, n)
+        )
+        index._search_graph.has_sorted_indices = True
+        index._visited = np.zeros(n // 8 + 1, dtype=np.uint8)
+    finally:
+        numba.set_num_threads(n_threads)
+
+
+def prepare_global(work_dir, name="index", n_jobs=-1, index_kwds=None, verbose=False):
+    """Prepare one search index over all rows of a build, from its final graph.
+
+    Searching one graph costs one graph walk per query, where searching the
+    partition costs one walk per probed cluster, and recall is not capped by
+    routing. The index is an ordinary :class:`NNDescent` search index (hub search
+    tree, diversified and symmetrised search graph) whose rows stay on disk:
+
+    * the rows are written once to ``work_dir/global/rows.npy``, each from its
+      first cluster's shard (so cosine rows are already normalized), ordered by
+      that cluster, so graph neighbours sit close together on disk;
+    * the build's final k-NN graph is renumbered to that order, and the search
+      graph and tree are built from it with the rows memory-mapped;
+    * the index is pickled without its rows to ``work_dir/global/{name}.pkl``.
+
+    Memory is the graph and tree (and quantized codes, with
+    ``index_kwds={"quantization": "sq8"}``, which then answer the search and
+    leave only a rerank to the rows), plus whatever of the rows the operating
+    system keeps cached. Load the index with :class:`GlobalIndex`.
+
+    Parameters
+    ----------
+    work_dir: str
+        Work directory of a completed :func:`build_knn_graph` run.
+    name: str (default "index")
+        Name of the index, so that indexes prepared with different
+        ``index_kwds`` can be kept side by side; they share the rows.
+    index_kwds: dict, optional
+        Extra keyword arguments for the :class:`NNDescent` index, for instance
+        ``pruning_degree_multiplier``, ``search_tree_leaf_size`` or
+        ``quantization``.
+    """
+    from pynndescent import NNDescent
+
+    wd = _existing_work_dir(work_dir)
+    if not wd.is_done("final"):
+        raise ValueError(f"{work_dir} holds no completed build")
+    config = wd.read_json("config.json")
+    graph_name = wd.read_json("final.json")["graph"]
+    os.makedirs(wd.sub("global"), exist_ok=True)
+    spec = {"index_kwds": index_kwds or {}, "graph": graph_name}
+    marker = f"global/{name}"
+    spec_path = wd.sub("global", f"{name}.spec.json")
+    if os.path.exists(spec_path):
+        with open(spec_path) as f:
+            if json.load(f) != spec:
+                wd.clear(marker)
+    with open(spec_path, "w") as f:
+        json.dump(spec, f)
+    if wd.is_done(marker):
+        return
+    N, d = config["n_rows"], config["n_features"]
+    t0 = time.time()
+
+    # Rows in order of their first cluster, then by id.
+    primary = np.asarray(np.load(wd.sub("labels.npy"), mmap_mode="r")[:, 0])
+    order = np.argsort(primary, kind="stable").astype(np.int32)
+    bounds = np.concatenate([[0], np.cumsum(np.bincount(primary, minlength=config["n_clusters"]))])
+    rows_path, state_path = _global_paths(wd, name)
+    if not wd.is_done("global/rows"):
+        out = np.lib.format.open_memmap(rows_path, mode="w+", dtype=np.float32, shape=(N, d))
+        for j in range(bounds.shape[0] - 1):
+            if bounds[j + 1] == bounds[j]:
+                continue
+            ids, vecs = _load_shard(wd, j, d)
+            mine = primary[ids] == j
+            if not np.array_equal(ids[mine], order[bounds[j] : bounds[j + 1]]):
+                raise RuntimeError(f"shard {j} does not hold its rows in id order")
+            out[bounds[j] : bounds[j + 1]] = vecs[mine]
+            del ids, vecs
+        out.flush()
+        del out
+        wd.mark_done("global/rows")
+        if verbose:
+            print(ts(), f"global index: rows written ({time.time() - t0:.1f}s)")
+
+    # The final graph, renumbered to the row order.
+    position = np.empty(N, dtype=np.int32)
+    position[order] = np.arange(N, dtype=np.int32)
+    g_idx = np.load(wd.sub(f"{graph_name}_idx.npy"), mmap_mode="r")[order]
+    g_dist = np.load(wd.sub(f"{graph_name}_dist.npy"), mmap_mode="r")[order]
+    g_idx = np.where(g_idx >= 0, position[np.maximum(g_idx, 0)], -1).astype(np.int32)
+    del position
+
+    rows = np.load(rows_path, mmap_mode="r")
+    kwds = dict(index_kwds or {})
+    kwds.pop("n_iters", None)
+    index = NNDescent(
+        rows,
+        metric="euclidean",
+        n_neighbors=g_idx.shape[1],
+        init_graph=g_idx,
+        init_dist=g_dist,
+        n_iters=0,
+        random_state=config["random_state"],
+        n_jobs=n_jobs,
+        **kwds,
+    )
+    del g_idx, g_dist
+    index.tree_init = True
+    index._rp_forest = None
+    _init_global_search_graph(index, verbose=verbose)
+    # Results are reported through _vertex_order: row i is build row order[i].
+    index._vertex_order = order
+    if verbose:
+        print(ts(), "global index: search function")
+    index.prepare()
+    state = index.__getstate__()
+    state["_raw_data"] = None
+    with open(state_path, "wb") as f:
+        pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+    wd.mark_done(marker)
+    if verbose:
+        print(ts(), f"global index prepared in {time.time() - t0:.1f}s")
+
+
+class GlobalIndex:
+    """Queries against the global search index of a build (see
+    :func:`prepare_global`), with its rows memory-mapped.
+
+    Parameters
+    ----------
+    work_dir: str
+        Work directory where :func:`prepare_global` has run.
+    name: str (default "index")
+        The name the index was prepared under.
+    read_rows: bool (default False)
+        Read the rows into memory instead of memory-mapping them.
+    random_access: bool (default True)
+        Ask the system not to read ahead in the memory-mapped rows. Searches
+        read scattered rows; read-ahead brings in neighbouring rows they will not
+        use, which slows searches whose rows are not cached and evicts rows that
+        are.
+    parallel_batch_queries: bool (default True)
+        Search a batch's queries in parallel. Single queries are faster without.
+    """
+
+    def __init__(
+        self,
+        work_dir,
+        name="index",
+        read_rows=False,
+        random_access=True,
+        parallel_batch_queries=True,
+    ):
+        from pynndescent import NNDescent
+
+        wd = _existing_work_dir(work_dir)
+        if not wd.is_done(f"global/{name}"):
+            raise ValueError(f"{work_dir} has no global index {name!r}; run prepare_global")
+        config = wd.read_json("config.json")
+        self.metric = config["metric"]
+        self.n_features = config["n_features"]
+        rows_path, state_path = _global_paths(wd, name)
+        rows = np.load(rows_path) if read_rows else _map_rows(rows_path, random_access)
+        with open(state_path, "rb") as f:
+            state = pickle.load(f)
+        state["_raw_data"] = rows
+        state["parallel_batch_queries"] = bool(parallel_batch_queries)
+        self.index = NNDescent.__new__(NNDescent)
+        self.index.__setstate__(state)
+
+    def query(self, queries, k=10, epsilon=0.1):
+        """``(indices, distances)`` of the ``k`` approximate nearest rows of each
+        query: build row ids (int64) and distances in the build's metric."""
+        Q = np.array(queries, dtype=np.float32, order="C", copy=True)
+        if Q.ndim == 1:
+            Q = Q[None, :]
+        if Q.ndim != 2 or Q.shape[1] != self.n_features:
+            raise ValueError(f"queries must have shape (n, {self.n_features})")
+        if self.metric == "cosine":
+            _normalize_rows(Q)
+        idx, dist = self.index.query(Q, k=k, epsilon=epsilon)
+        dist = np.asarray(dist, dtype=np.float32)
+        if self.metric == "cosine":
+            dist = dist**2 / 2.0
+        return idx.astype(np.int64), dist
+
+
+class PartitionIndex:
+    """Query-at-a-time search of a build's partition, every cluster's prepared
+    index (see :func:`prepare_partitions`) held in memory with its rows
+    memory-mapped. :func:`query_partitions` serves batches with less memory;
+    this serves queries one at a time, as a service would.
+
+    Holds every cluster's search graph and tree (several times the global
+    index's, as rows are spilled to several clusters), and the rows a search
+    touches are spread over ``spill`` times the data.
+    """
+
+    def __init__(self, work_dir, route_with_offsets=True, random_access=True):
+        wd = _existing_work_dir(work_dir)
+        if not wd.is_done("search"):
+            raise ValueError(f"{work_dir} has no saved search indexes; run prepare_partitions")
+        config = wd.read_json("config.json")
+        self.metric = config["metric"]
+        self.n_features = config["n_features"]
+        self.centroids = np.load(wd.sub("centroids.npy"))
+        self.offsets = np.load(wd.sub("offsets.npy")) if route_with_offsets else None
+        sizes = np.load(wd.sub("cluster_sizes.npy"))
+        self.clusters = [
+            _load_cluster_index(wd, j, random_access=random_access) if sizes[j] > 0 else None
+            for j in range(sizes.shape[0])
+        ]
+
+    def query(self, queries, k=10, n_probes=4, epsilon=0.1):
+        """As :meth:`GlobalIndex.query`, each query searched on its own in its
+        ``n_probes`` clusters."""
+        Q = np.array(queries, dtype=np.float32, order="C", copy=True)
+        if Q.ndim == 1:
+            Q = Q[None, :]
+        if Q.ndim != 2 or Q.shape[1] != self.n_features:
+            raise ValueError(f"queries must have shape (n, {self.n_features})")
+        if self.metric == "cosine":
+            _normalize_rows(Q)
+        n_q = Q.shape[0]
+        m = int(min(n_probes, self.centroids.shape[0]))
+        labels = route(Q, self.centroids, self.offsets, m)
+        probe_idx = np.full((n_q, m, k), -1, dtype=np.int64)
+        probe_dist = np.full((n_q, m, k), np.inf, dtype=np.float32)
+        for i in range(n_q):
+            q = Q[i : i + 1]
+            for r in range(m):
+                entry = self.clusters[labels[i, r]]
+                if entry is None:
+                    continue
+                ids, index, vecs = entry
+                k_eff = min(k, ids.shape[0])
+                if index is None:
+                    li, ld, _ = _row_top_s(power_values(q, vecs), k_eff)
+                else:
+                    li, ld = index.query(q, k=k_eff, epsilon=epsilon)
+                    ld = ld.astype(np.float32) ** 2
+                probe_idx[i, r, :k_eff] = np.where(li[0] >= 0, ids[np.maximum(li[0], 0)], -1)
+                probe_dist[i, r, :k_eff] = ld[0]
+        return merge_probes(probe_idx, probe_dist, k, self.metric)
 
 
 def merge_probes(probe_idx, probe_dist, k, metric="euclidean", n_probes=None):
