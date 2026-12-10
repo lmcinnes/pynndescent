@@ -1508,7 +1508,7 @@ def kantorovich(x, y, cost=_dummy_cost, max_iter=100000):
     initialize_supply(a, -b, graph, node_arc_data.supply)
     initialize_cost(sub_cost, graph, node_arc_data.cost)
     init_status = initialize_graph_structures(graph, node_arc_data, spanning_tree)
-    if init_status == False:
+    if not init_status:
         raise ValueError(
             "Kantorovich distance inputs must be valid probability distributions."
         )
