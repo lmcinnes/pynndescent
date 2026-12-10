@@ -411,3 +411,15 @@ def test_global_index(blobs, tmp_path, metric):
     sq_idx, _ = GlobalIndex(wd, name="sq8").query(queries, k=10, epsilon=0.2)
     assert recall(sq_idx, truth) >= recall(ref_idx, truth) - 0.03
     np.testing.assert_array_equal(index.query(queries, k=10, epsilon=0.2)[0], idx)
+
+    # The default routes each query to its cluster's sample tree; one tree over
+    # all rows, or one over a larger sample, are about as good.
+    state = index.index
+    assert len(state._search_forest) == state._route_centroids.shape[0] <= 16
+    assert max(t.indices.shape[0] for t in state._search_forest) < data.shape[0] // 4
+    for entry, sample in (("tree", 0.05), ("sample", 0.2)):
+        prepare_global(wd, name=entry, entry=entry, entry_sample=sample)
+        other = GlobalIndex(wd, name=entry)
+        assert getattr(other.index, "_route_centroids", None) is None
+        e_idx, _ = other.query(queries, k=10, epsilon=0.2)
+        assert recall(e_idx, truth) >= recall(ref_idx, truth) - 0.02

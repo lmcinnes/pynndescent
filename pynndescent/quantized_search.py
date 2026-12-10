@@ -67,7 +67,9 @@ from pynndescent.search import (
     _seed_pop,
     _seed_push,
     _tree_leaf,
+    _routed_trees,
     _tree_spill_leaves,
+    route_arrays,
     default_adjacency_lines,
     default_prefetch_lines,
     padded_adjacency,
@@ -303,6 +305,8 @@ _FIELDS = [
     "rerank_prefetch_lines",
     "adjacency_lines",
     "mips_norm2",
+    "route_centroids",
+    "route_bias",
 ]
 structref.define_proxy(QuantizedSearchIndex, QuantizedSearchIndexType, _FIELDS)
 
@@ -315,6 +319,7 @@ def _new_quantized_search_index(
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
     n_neighbors, min_distance, normalize_query, tree_normalize_query,
     prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
+    route_centroids, route_bias,
 ):
     return QuantizedSearchIndex(
         codes, data, rerank16, rerank_scale, rerank_half, projection8,
@@ -323,6 +328,7 @@ def _new_quantized_search_index(
         tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
         n_neighbors, min_distance, normalize_query, tree_normalize_query,
         prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
+        route_centroids, route_bias,
     )
 
 
@@ -775,15 +781,18 @@ def _search_codes(
     state, tree_current_query, heap_priorities, heap_indices, k, epsilon, visited,
     rng_state, codes, adjacency, tree_hyperplanes, tree_offsets, tree_children,
     tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
-    bits, prefetch_lines, adjacency_lines, integer,
+    bits, prefetch_lines, adjacency_lines, integer, route_centroids, route_bias,
 ):
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
     n_seeds = 0
 
+    first_tree, last_tree = _routed_trees(
+        tree_current_query, route_centroids, route_bias, n_search_trees
+    )
     n_initial_points = 0
     if tree_leaf_budget == 1:
-        for tree_num in range(n_search_trees):
+        for tree_num in range(first_tree, last_tree):
             leaf_start, leaf_end = _tree_leaf(
                 tree_current_query, tree_num, tree_hyperplanes, tree_offsets, tree_children,
                 rng_state,
@@ -801,11 +810,11 @@ def _search_codes(
         leaf_bounds = np.empty((tree_leaf_budget, 2), dtype=np.int32)
         leaf_count = _tree_spill_leaves(
             tree_current_query, rng_state, leaf_bounds, tree_hyperplanes, tree_offsets,
-            tree_children, tree_leaf_budget,
+            tree_children, tree_leaf_budget, first_tree,
         )
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
-                candidate = tree_indices[0, j]
+                candidate = tree_indices[first_tree, j]
                 if check_and_mark_visited(visited, candidate) == 0:
                     d = np.float32(_code_distance(kernel, bits, integer, state, codes, candidate))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
@@ -1041,6 +1050,7 @@ def _search_quantized_serial(
             index.tree_indices, index.n_search_trees, index.tree_leaf_budget,
             index.n_neighbors, index.min_distance, kernel, bits,
             index.prefetch_lines, index.adjacency_lines, integer,
+            index.route_centroids, index.route_bias,
         )
         # Keep the best rerank_width candidates (by code distance), then rerank.
         n_valid = 0
@@ -1268,6 +1278,7 @@ def make_quantized_search_function(
     prefetch_lines=None, rerank_prefetch_lines=None, adjacency_lines=None,
     rerank16=None, rerank_scale=1.0, projection8=None, projection_scale=None,
     projection_mean=None, integer_query=False, vertex_order=None, mips_norm2=0.0,
+    route_centroids=None, route_bias=None,
 ):
     """Bind an index's arrays to the cached quantized search function.
 
@@ -1300,6 +1311,7 @@ def make_quantized_search_function(
     hyperplanes, offsets, children, tree_indices = stack_search_forest(
         search_forest, data.shape[0]
     )
+    route_centroids, route_bias = route_arrays(route_centroids, route_bias, search_forest)
     adjacency = padded_adjacency(indptr, indices)
     if adjacency_lines is None:
         adjacency_lines = default_adjacency_lines(adjacency)
@@ -1351,6 +1363,8 @@ def make_quantized_search_function(
         np.int64(rerank_prefetch_lines),
         np.int64(adjacency_lines),
         np.float32(mips_norm2),
+        _readonly(route_centroids, np.float32),
+        _readonly(route_bias, np.float32),
     )
     signature = (
         numba.typeof(index),

@@ -92,6 +92,8 @@ _SEARCH_INDEX_FIELDS = [
     "kernel",
     "prefetch_lines",
     "adjacency_lines",
+    "route_centroids",
+    "route_bias",
 ]
 structref.define_proxy(SearchIndex, SearchIndexType, _SEARCH_INDEX_FIELDS)
 
@@ -120,8 +122,11 @@ def _tree_leaf(point, tree_num, tree_hyperplanes, tree_offsets, tree_children, r
 
 
 @numba.njit(fastmath=True)
-def _tree_spill_leaves(point, rng_state, leaves, tree_hyperplanes, tree_offsets, tree_children, leaf_budget):
-    """Best-first descent of the first tree, collecting up to leaf_budget leaves."""
+def _tree_spill_leaves(
+    point, rng_state, leaves, tree_hyperplanes, tree_offsets, tree_children, leaf_budget,
+    tree_num=0,
+):
+    """Best-first descent of one tree, collecting up to leaf_budget leaves."""
     max_tree_nodes = tree_children.shape[1]
     frontier_priorities = np.empty(max_tree_nodes, dtype=np.float32)
     frontier_nodes = np.empty(max_tree_nodes, dtype=np.int32)
@@ -139,14 +144,14 @@ def _tree_spill_leaves(point, rng_state, leaves, tree_hyperplanes, tree_offsets,
         frontier_size -= 1
         frontier_priorities[best] = frontier_priorities[frontier_size]
         frontier_nodes[best] = frontier_nodes[frontier_size]
-        if tree_children[0, node, 0] <= 0:
-            leaves[leaf_count, 0] = -tree_children[0, node, 0]
-            leaves[leaf_count, 1] = -tree_children[0, node, 1]
+        if tree_children[tree_num, node, 0] <= 0:
+            leaves[leaf_count, 0] = -tree_children[tree_num, node, 0]
+            leaves[leaf_count, 1] = -tree_children[tree_num, node, 1]
             leaf_count += 1
             continue
-        margin = tree_offsets[0, node]
+        margin = tree_offsets[tree_num, node]
         for dimension in range(point.shape[0]):
-            margin += tree_hyperplanes[0, node, dimension] * point[dimension]
+            margin += tree_hyperplanes[tree_num, node, dimension] * point[dimension]
         if abs(margin) < 1.0e-8:
             primary_side = np.abs(tau_rand_int(rng_state)) % 2
         elif margin > 0.0:
@@ -155,12 +160,33 @@ def _tree_spill_leaves(point, rng_state, leaves, tree_hyperplanes, tree_offsets,
             primary_side = 1
         alternate_side = 1 - primary_side
         frontier_priorities[frontier_size] = priority
-        frontier_nodes[frontier_size] = tree_children[0, node, primary_side]
+        frontier_nodes[frontier_size] = tree_children[tree_num, node, primary_side]
         frontier_size += 1
         frontier_priorities[frontier_size] = max(priority, abs(margin))
-        frontier_nodes[frontier_size] = tree_children[0, node, alternate_side]
+        frontier_nodes[frontier_size] = tree_children[tree_num, node, alternate_side]
         frontier_size += 1
     return leaf_count
+
+
+@numba.njit(inline="always", fastmath=True)
+def _routed_trees(point, route_centroids, route_bias, n_search_trees):
+    """The range of trees a search starts from: all of them, or, for a routed
+    forest (one tree per cluster of a partition), the tree of the cluster with
+    the least power distance ``route_bias[c] - 2 point . route_centroids[c]``
+    (``route_bias[c]`` is ``|c|**2`` plus the cluster's offset)."""
+    if route_centroids.shape[0] == 0:
+        return 0, n_search_trees
+    best = 0
+    best_value = np.inf
+    for c in range(route_centroids.shape[0]):
+        dot = np.float32(0.0)
+        for t in range(point.shape[0]):
+            dot += point[t] * route_centroids[c, t]
+        value = route_bias[c] - 2.0 * dot
+        if value < best_value:
+            best_value = value
+            best = c
+    return best, best + 1
 
 
 # The seed (frontier) min-heap is held in a pair of arrays, ordered by
@@ -283,15 +309,21 @@ def _search_one(
     kernel,
     prefetch_lines,
     adjacency_lines,
+    route_centroids,
+    route_bias,
 ):
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
     n_seeds = 0
 
-    # Initialise from all retained trees (or several leaves of the first tree)
+    # Initialise from all retained trees (or several leaves of the first tree),
+    # or from the routed cluster's tree
+    first_tree, last_tree = _routed_trees(
+        tree_current_query, route_centroids, route_bias, n_search_trees
+    )
     n_initial_points = 0
     if tree_leaf_budget == 1:
-        for tree_num in range(n_search_trees):
+        for tree_num in range(first_tree, last_tree):
             leaf_start, leaf_end = _tree_leaf(
                 tree_current_query, tree_num, tree_hyperplanes, tree_offsets,
                 tree_children, rng_state,
@@ -309,11 +341,11 @@ def _search_one(
         leaf_bounds = np.empty((tree_leaf_budget, 2), dtype=np.int32)
         leaf_count = _tree_spill_leaves(
             tree_current_query, rng_state, leaf_bounds, tree_hyperplanes,
-            tree_offsets, tree_children, tree_leaf_budget,
+            tree_offsets, tree_children, tree_leaf_budget, first_tree,
         )
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
-                candidate = tree_indices[0, j]
+                candidate = tree_indices[first_tree, j]
                 if check_and_mark_visited(visited, candidate) == 0:
                     d = np.float32(_distance(kernel, current_query, data[candidate], query_inv_norm))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
@@ -465,7 +497,7 @@ def _search_dense_serial(
             epsilon, visited, internal_rng_state, data, adjacency,
             tree_hyperplanes, tree_offsets, tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
-            prefetch_lines, adjacency_lines,
+            prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
         )
     return result
 
@@ -543,7 +575,7 @@ def search_dense_parallel(
             epsilon, visited_nodes, internal_rng_state, data, adjacency,
             tree_hyperplanes, tree_offsets, tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
-            prefetch_lines, adjacency_lines,
+            prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
         )
     return result
 
@@ -553,7 +585,7 @@ def _new_search_index(
     data, adjacency, tree_hyperplanes, tree_offsets, tree_children,
     tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
     normalize_query, tree_normalize_query, kernel, prefetch_lines,
-    adjacency_lines,
+    adjacency_lines, route_centroids, route_bias,
 ):
     # Constructing the structref in a cached function avoids compiling its
     # constructor in every process.
@@ -561,7 +593,7 @@ def _new_search_index(
         data, adjacency, tree_hyperplanes, tree_offsets, tree_children,
         tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
         normalize_query, tree_normalize_query, kernel, prefetch_lines,
-        adjacency_lines,
+        adjacency_lines, route_centroids, route_bias,
     )
 
 
@@ -572,20 +604,25 @@ def _readonly(array, dtype):
 
 
 def stack_search_forest(search_forest, n_points):
-    """Stack the search trees into (tree, ...) arrays, padding smaller trees."""
+    """Stack the search trees into (tree, ...) arrays, padding smaller trees.
+
+    A tree may hold a subset of the points (a tree over a sample, or one tree of
+    a routed forest); its row of indices is then padded with -1.
+    """
     n_trees = len(search_forest)
     max_nodes = max(tree.children.shape[0] for tree in search_forest)
+    max_points = max(tree.indices.shape[0] for tree in search_forest)
     dim = search_forest[0].hyperplanes.shape[1]
     hyperplanes = np.zeros((n_trees, max_nodes, dim), dtype=np.float32)
     offsets = np.zeros((n_trees, max_nodes), dtype=np.float32)
     children = np.full((n_trees, max_nodes, 2), -1, dtype=np.int32)
-    indices = np.empty((n_trees, n_points), dtype=np.int32)
+    indices = np.full((n_trees, max_points), -1, dtype=np.int32)
     for tree_num, tree in enumerate(search_forest):
         n_nodes = tree.children.shape[0]
         hyperplanes[tree_num, :n_nodes] = tree.hyperplanes
         offsets[tree_num, :n_nodes] = tree.offsets
         children[tree_num, :n_nodes] = tree.children
-        indices[tree_num] = tree.indices
+        indices[tree_num, : tree.indices.shape[0]] = tree.indices
     return hyperplanes, offsets, children, indices
 
 
@@ -633,18 +670,41 @@ def default_prefetch_lines(data):
     return lines if lines <= 16 else 8
 
 
+def route_arrays(route_centroids, route_bias, search_forest):
+    """Checked routing arrays for a search index: empty (no routing) if None."""
+    dim = search_forest[0].hyperplanes.shape[1]
+    if route_centroids is None:
+        return np.zeros((0, dim), dtype=np.float32), np.zeros(0, dtype=np.float32)
+    route_centroids = np.asarray(route_centroids, dtype=np.float32)
+    route_bias = np.asarray(route_bias, dtype=np.float32)
+    if route_centroids.shape != (len(search_forest), dim) or route_bias.shape != (
+        len(search_forest),
+    ):
+        raise ValueError("a routed forest needs one centroid and bias per tree")
+    return route_centroids, route_bias
+
+
 def make_cached_search_function(
     data, indptr, indices, search_forest, tree_leaf_budget, n_neighbors,
     min_distance, normalize_query, tree_normalize_query, kernel, parallel,
     prefetch_lines=None,
     adjacency_lines=None,
+    route_centroids=None,
+    route_bias=None,
 ):
     """Bind an index's arrays to the cached search function.
 
     Returns a callable with the dense search closure's interface,
     ``search(query_points, tree_query_points, query_inv_norms, result, k,
     epsilon, visited, query_is_normalized, rng_state) -> result``.
+
+    With ``route_centroids`` (one row per tree) and ``route_bias``, the forest
+    is routed: a search starts from the tree of the centroid nearest the query
+    (see ``_routed_trees``) instead of from every tree.
     """
+    route_centroids, route_bias = route_arrays(
+        route_centroids, route_bias, search_forest
+    )
     if parallel:
         dispatcher = search_dense_parallel
     elif kernel == KERNEL_SQEUCLIDEAN:
@@ -675,6 +735,8 @@ def make_cached_search_function(
         np.int64(kernel),
         np.int64(default_prefetch_lines(data) if prefetch_lines is None else prefetch_lines),
         np.int64(adjacency_lines),
+        _readonly(route_centroids, np.float32),
+        _readonly(route_bias, np.float32),
     )
     signature = (
         numba.typeof(index),  # index arrays and settings

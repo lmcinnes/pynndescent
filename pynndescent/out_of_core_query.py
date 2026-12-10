@@ -6,10 +6,12 @@ run:
 * *The global graph* (:func:`prepare_global`, :class:`GlobalIndex`): one search
   index over all rows, made from the build's final k-NN graph, with the rows
   memory-mapped from disk. One graph walk per query, and recall is not capped by
-  routing. This is the better choice on one machine: on MSMARCO (8.8M x 1024,
-  rows cached) it answered single queries 5-7 times faster than the partition at
-  the same recall, with a third of the memory, and its rows take a third of the
-  disk (the partition stores each row once per cluster it was assigned to). With
+  routing. Searches start from the tree of the query's nearest cluster: the
+  partition still routes, but only to pick a starting point. This is the better
+  choice on one machine: on MSMARCO (8.8M x 1024, rows cached) it answered
+  single queries 5-7 times faster than the partition at the same recall, in
+  2.2 GB against 30, and its rows take a third of the disk (the partition stores
+  each row once per cluster it was assigned to). With
   ``index_kwds={"quantization": "sq8"}`` the search runs on 8-bit codes held in
   memory and only the rerank reads rows, so it stays fast with the rows uncached.
 * *The partition* (:func:`query_partitions`, :class:`PartitionIndex`): each
@@ -353,20 +355,77 @@ def _global_paths(wd, name):
     return wd.sub("global", "rows.npy"), wd.sub("global", f"{name}.pkl")
 
 
-def _init_global_search_graph(index, verbose=False):
-    """The search graph and hub search tree of ``index``, as ``prepare()``
-    builds them, but with the rows left where they are: ``prepare()`` would
-    reorder them in memory, and the rows of a global index are on disk, already
-    in cluster order (which serves the same purpose)."""
+ENTRIES = ("routed", "sample", "tree")
+
+
+def _entry_forest(index, entry, degrees, bounds, entry_sample, seed, verbose=False):
+    """The search trees a global index's searches start from.
+
+    * ``"tree"``: one hub tree over all rows, as ``prepare()`` builds it.
+    * ``"routed"``: one small hub tree per cluster, over a sample of the rows
+      whose first cluster it is, the hubs ranked by their in-degree in the whole
+      graph. A search starts from the tree of the cluster nearest the query by
+      power distance, the rule that assigned the rows (see
+      :func:`pynndescent.search.make_cached_search_function`). Returns the
+      nonempty clusters, one per tree.
+    * ``"sample"``: one hub tree over the union of those samples.
+    """
+    from pynndescent.hub_tree import make_hub_search_tree
+    from pynndescent.pynndescent_ import DEFAULT_SEARCH_TREE_LEAF_SIZE
+
+    data = index._raw_data
+    leaf_size = index.search_tree_leaf_size or DEFAULT_SEARCH_TREE_LEAF_SIZE
+    depth = index.max_search_tree_depth or index.max_rptree_depth
+    angular = index._angular_trees
+
+    def tree_over(positions, tree_seed):
+        tree = make_hub_search_tree(
+            np.ascontiguousarray(data[positions]), None, leaf_size=leaf_size,
+            max_depth=depth, angular=angular, seed=tree_seed,
+            degrees=degrees[positions],
+        )
+        return tree._replace(indices=positions[tree.indices].astype(np.int32))
+
+    if entry == "tree":
+        return (
+            make_hub_search_tree(
+                data, None, leaf_size=leaf_size, max_depth=depth, angular=angular,
+                seed=seed, degrees=degrees,
+            ),
+        ), None
+    rng = np.random.default_rng(seed)
+    samples = []
+    clusters = []
+    for j in range(bounds.shape[0] - 1):
+        size = int(bounds[j + 1] - bounds[j])
+        if size == 0:
+            continue
+        m = min(size, max(4 * leaf_size, int(round(entry_sample * size))))
+        positions = bounds[j] + np.sort(rng.choice(size, m, replace=False))
+        samples.append(positions.astype(np.int64))
+        clusters.append(j)
+    if entry == "sample":
+        return (tree_over(np.concatenate(samples), seed),), None
+    forest = tuple(tree_over(pos, seed + t) for t, pos in enumerate(samples))
+    if verbose:
+        n_nodes = sum(t.children.shape[0] for t in forest)
+        print(ts(), f"global index: {len(forest)} routed trees, {n_nodes} nodes")
+    return forest, np.array(clusters)
+
+
+def _init_global_search_graph(
+    index, entry="routed", bounds=None, entry_sample=0.05, verbose=False
+):
+    """The search graph and search trees of ``index``, as ``prepare()`` builds
+    them, but with the rows left where they are: ``prepare()`` would reorder
+    them in memory, and the rows of a global index are on disk, already in
+    cluster order (which serves the same purpose). Returns the clusters of a
+    routed forest's trees (see :func:`_entry_forest`)."""
     import numba
     from scipy.sparse import csr_array
 
-    from pynndescent.hub_tree import make_hub_search_tree
-    from pynndescent.pynndescent_ import (
-        DEFAULT_SEARCH_TREE_LEAF_SIZE,
-        FLOAT32_EPS,
-        diversify_squared_euclidean,
-    )
+    from pynndescent.pynndescent_ import FLOAT32_EPS, diversify_squared_euclidean
+    from pynndescent.rp_trees import compute_global_degrees
     from pynndescent.search_graph import build_search_graph
 
     n_threads = numba.get_num_threads()
@@ -376,19 +435,11 @@ def _init_global_search_graph(index, verbose=False):
         data = index._raw_data
         rows, dists = index._neighbor_graph
         del index._neighbor_graph
-        leaf_size = index.search_tree_leaf_size or DEFAULT_SEARCH_TREE_LEAF_SIZE
-        depth = index.max_search_tree_depth or index.max_rptree_depth
         if verbose:
-            print(ts(), "global index: hub search tree")
-        index._search_forest = (
-            make_hub_search_tree(
-                data,
-                rows,
-                leaf_size=leaf_size,
-                max_depth=depth,
-                angular=index._angular_trees,
-                seed=int(index.rng_state[0]),
-            ),
+            print(ts(), f"global index: search trees ({entry})")
+        index._search_forest, clusters = _entry_forest(
+            index, entry, compute_global_degrees(rows), bounds, entry_sample,
+            int(index.rng_state[0]), verbose,
         )
         if verbose:
             print(ts(), "global index: diversify")
@@ -410,24 +461,40 @@ def _init_global_search_graph(index, verbose=False):
         index._visited = np.zeros(n // 8 + 1, dtype=np.uint8)
     finally:
         numba.set_num_threads(n_threads)
+    return clusters
 
 
-def prepare_global(work_dir, name="index", n_jobs=-1, index_kwds=None, verbose=False):
+def prepare_global(
+    work_dir,
+    name="index",
+    entry="routed",
+    entry_sample=0.05,
+    n_jobs=-1,
+    index_kwds=None,
+    verbose=False,
+):
     """Prepare one search index over all rows of a build, from its final graph.
 
     Searching one graph costs one graph walk per query, where searching the
     partition costs one walk per probed cluster, and recall is not capped by
-    routing. The index is an ordinary :class:`NNDescent` search index (hub search
-    tree, diversified and symmetrised search graph) whose rows stay on disk:
+    routing. The index is an ordinary :class:`NNDescent` search index (search
+    trees, diversified and symmetrised search graph) whose rows stay on disk:
 
     * the rows are written once to ``work_dir/global/rows.npy``, each from its
       first cluster's shard (so cosine rows are already normalized), ordered by
       that cluster, so graph neighbours sit close together on disk;
     * the build's final k-NN graph is renumbered to that order, and the search
-      graph and tree are built from it with the rows memory-mapped;
+      graph and trees are built from it with the rows memory-mapped;
     * the index is pickled without its rows to ``work_dir/global/{name}.pkl``.
 
-    Memory is the graph and tree (and quantized codes, with
+    Searches start from the leaf of a search tree nearest the query. By default
+    (``entry="routed"``) the partition routes: each query goes to its nearest
+    cluster by power distance, and that cluster's tree, a small hub tree over a
+    sample of its rows, gives the starting points. One hub tree over all rows
+    (``entry="tree"``, as an in-memory index has) takes several GB for millions
+    of rows, as each of its nodes holds a dense hyperplane.
+
+    Memory is the graph and trees (and quantized codes, with
     ``index_kwds={"quantization": "sq8"}``, which then answer the search and
     leave only a rerank to the rows), plus whatever of the rows the operating
     system keeps cached. Load the index with :class:`GlobalIndex`.
@@ -437,8 +504,14 @@ def prepare_global(work_dir, name="index", n_jobs=-1, index_kwds=None, verbose=F
     work_dir: str
         Work directory of a completed :func:`build_knn_graph` run.
     name: str (default "index")
-        Name of the index, so that indexes prepared with different
-        ``index_kwds`` can be kept side by side; they share the rows.
+        Name of the index, so that indexes prepared with different settings
+        can be kept side by side; they share the rows.
+    entry: "routed", "sample" or "tree" (default "routed")
+        Where searches start: the routed cluster's sample tree, one hub tree over
+        the union of the clusters' samples, or one hub tree over all rows.
+    entry_sample: float (default 0.05)
+        Fraction of each cluster's rows in its sample tree (``"routed"`` and
+        ``"sample"``); at least four leaves' worth.
     index_kwds: dict, optional
         Extra keyword arguments for the :class:`NNDescent` index, for instance
         ``pruning_degree_multiplier``, ``search_tree_leaf_size`` or
@@ -452,7 +525,14 @@ def prepare_global(work_dir, name="index", n_jobs=-1, index_kwds=None, verbose=F
     config = wd.read_json("config.json")
     graph_name = wd.read_json("final.json")["graph"]
     os.makedirs(wd.sub("global"), exist_ok=True)
-    spec = {"index_kwds": index_kwds or {}, "graph": graph_name}
+    if entry not in ENTRIES:
+        raise ValueError(f"entry must be one of {ENTRIES}")
+    spec = {
+        "index_kwds": index_kwds or {},
+        "graph": graph_name,
+        "entry": entry,
+        "entry_sample": float(entry_sample),
+    }
     marker = f"global/{name}"
     spec_path = wd.sub("global", f"{name}.spec.json")
     if os.path.exists(spec_path):
@@ -513,7 +593,20 @@ def prepare_global(work_dir, name="index", n_jobs=-1, index_kwds=None, verbose=F
     del g_idx, g_dist
     index.tree_init = True
     index._rp_forest = None
-    _init_global_search_graph(index, verbose=verbose)
+    clusters = _init_global_search_graph(
+        index, entry=entry, bounds=bounds, entry_sample=entry_sample, verbose=verbose
+    )
+    if clusters is not None:
+        centroids = np.load(wd.sub("centroids.npy")).astype(np.float32)
+        offsets = (
+            np.load(wd.sub("offsets.npy"))
+            if os.path.exists(wd.sub("offsets.npy"))
+            else np.zeros(centroids.shape[0])
+        )
+        index._route_centroids = np.ascontiguousarray(centroids[clusters])
+        index._route_bias = (
+            np.einsum("ij,ij->i", centroids, centroids) + offsets
+        )[clusters].astype(np.float32)
     # Results are reported through _vertex_order: row i is build row order[i].
     index._vertex_order = order
     if verbose:
