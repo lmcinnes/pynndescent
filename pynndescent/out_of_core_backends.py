@@ -26,6 +26,13 @@ refs (``np.concatenate(ray.get(refs))`` assembles them).
 
 There are ``n_blocks * n_clusters`` shuffle pieces and as many cluster-output
 pieces, so keep input blocks large (tens of thousands of rows or more).
+
+Every task's numba kernels already use all of a machine's cores, and tasks that
+share a process take turns running them. Give dask workers one or two threads:
+more threads only run more tasks' inputs and outputs in memory at once. A 7M-row,
+256-dimensional build with one 12-thread worker and an 8 GB limit overran the
+limit in the assignment pass, while the same worker with 2 threads peaked at
+6.6 GB and spilled 18 GB to disk.
 """
 
 import os
