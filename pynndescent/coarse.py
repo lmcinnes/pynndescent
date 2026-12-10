@@ -230,6 +230,7 @@ def emeans(
     revival_share=0.1,
     init="random",
     finalize="last_epoch",
+    chunk_rows=None,
     random_state=None,
     verbose=False,
 ):
@@ -248,8 +249,11 @@ def emeans(
 
     Parameters
     ----------
-    X: array of shape (n_samples, n_features)
-        Training rows (typically a sample of the full dataset).
+    X: array of shape (n_samples, n_features), or a row source
+        Training rows (typically a sample of the full dataset). A row source is
+        any object with a ``shape`` attribute and a ``rows(idx)`` method returning
+        the float32 rows at positions ``idx``, in that order; it lets the sample
+        stay on disk.
     n_clusters: int
     n_epochs: int (default 2)
     batch_size, peak_step: optional
@@ -259,14 +263,21 @@ def emeans(
         ``revival_share / n_clusters`` by splitting the cluster with the largest
         moving-average error, every ``revival_every`` batches. Note that mass-based
         revival can hurt on low intrinsic dimension data (arXiv 2611.22065).
+    chunk_rows: int or None
+        Each epoch reads its shuffled rows in chunks of about this many rows, so at
+        most one chunk is in memory at a time. Defaults to the whole sample. Every
+        batch is still a uniform draw from the sample.
     random_state: int, RandomState or None
 
     Returns
     -------
     centroids: array of shape (n_clusters, n_features), float32
     """
-    X = np.ascontiguousarray(X, dtype=np.float32)
-    n, d = X.shape
+    if hasattr(X, "rows"):
+        source = X
+    else:
+        source = _ArrayRows(np.ascontiguousarray(X, dtype=np.float32))
+    n, d = source.shape
     k = int(n_clusters)
     if k < 1 or k > n:
         raise ValueError(f"n_clusters must be in [1, {n}], got {k}")
@@ -281,11 +292,15 @@ def emeans(
         peak_step = emeans_peak_step(n, k, batch_size, n_epochs)
     n_batches = n // batch_size
     total = max(1, n_epochs * n_batches)
+    if chunk_rows is None:
+        chunk_batches = n_batches
+    else:
+        chunk_batches = max(1, int(chunk_rows) // batch_size)
 
     if init == "k-means++":
-        seeds = _kmeanspp(X, k, rng)
+        seeds = _kmeanspp(source, k, rng)
     elif init == "random":
-        seeds = X[rng.choice(n, k, replace=False)]
+        seeds = source.rows(rng.choice(n, k, replace=False))
     else:
         raise ValueError("init must be 'random' or 'k-means++'")
     counts = np.full(k, 1e-10, dtype=np.float64)
@@ -300,8 +315,11 @@ def emeans(
         order = rng.permutation(n)
         is_last = epoch == n_epochs - 1
         for b in range(n_batches):
-            rows = order[b * batch_size : (b + 1) * batch_size]
-            batch = X[rows]
+            if b % chunk_batches == 0:
+                stop = min(b + chunk_batches, n_batches) * batch_size
+                chunk = source.rows(order[b * batch_size : stop])
+            lo = (b % chunk_batches) * batch_size
+            batch = chunk[lo : lo + batch_size]
             centroids = (sums / counts[:, None]).astype(np.float32)
             vals = power_values(batch, centroids)
             labels = np.argmin(vals, axis=1)
@@ -357,8 +375,9 @@ def emeans(
     if finalize == "lloyd_step":
         last_sums[:] = 0.0
         last_counts[:] = 0
-        for a in range(0, n, max(batch_size, 65536)):
-            batch = X[a : a + max(batch_size, 65536)]
+        step_rows = max(batch_size, min(65536, chunk_batches * batch_size))
+        for a in range(0, n, step_rows):
+            batch = source.rows(np.arange(a, min(a + step_rows, n)))
             labels = np.argmin(power_values(batch, centroids), axis=1)
             last_counts += np.bincount(labels, minlength=k)
             last_sums += _cluster_sums(batch, labels, k)
@@ -369,12 +388,25 @@ def emeans(
     return centroids
 
 
+class _ArrayRows:
+    """Row source over an in-memory array (see ``emeans``)."""
+
+    def __init__(self, X):
+        self.X = X
+        self.shape = X.shape
+
+    def rows(self, idx):
+        return self.X[idx]
+
+
 def _kmeanspp(X, k, rng, max_rows=None):
     """Greedy-free k-means++ seeding on a subsample of at most ``max_rows`` rows
-    (default ``64 * k``)."""
+    (default ``64 * k``). X is an array or a row source."""
+    if not hasattr(X, "rows"):
+        X = _ArrayRows(np.ascontiguousarray(X, dtype=np.float32))
     n = X.shape[0]
     m = min(n, max_rows or 64 * k)
-    sub = X[rng.choice(n, m, replace=False)] if m < n else X
+    sub = X.rows(rng.choice(n, m, replace=False) if m < n else np.arange(n))
     centers = np.empty((k, X.shape[1]), dtype=np.float32)
     centers[0] = sub[rng.randint(m)]
     d2 = power_values(sub, centers[:1])[:, 0].astype(np.float64)

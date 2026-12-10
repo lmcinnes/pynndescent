@@ -14,6 +14,7 @@ from pynndescent.coarse import (
     power_values,
 )
 from pynndescent.out_of_core import (
+    _SampleRows,
     BlockStore,
     _merge_sources,
     _Source,
@@ -58,6 +59,17 @@ def test_emeans_matches_lloyd(init):
 def test_emeans_without_revival(blobs):
     c = emeans(blobs, 16, revival="none", random_state=1)
     assert np.all(np.isfinite(c))
+
+
+def test_emeans_chunked_source_matches_in_memory(blobs, tmp_path):
+    # Reading the sample in chunks from disk replays exactly the same batches.
+    path = str(tmp_path / "x.npy")
+    np.save(path, blobs)
+    ids = np.sort(np.random.RandomState(3).choice(blobs.shape[0], 4000, replace=False))
+    expected = emeans(blobs[ids], 16, random_state=1)
+    got = emeans(_SampleRows(BlockStore(path, block_size=999), ids), 16,
+                 chunk_rows=700, random_state=1)
+    np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
 
 def test_balance_offsets_respects_cap(blobs):

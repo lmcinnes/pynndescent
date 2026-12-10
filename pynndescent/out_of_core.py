@@ -176,6 +176,22 @@ class BlockStore:
         return out
 
 
+class _SampleRows:
+    """Row source for ``emeans``: rows ``ids[idx]`` of a store, read from disk."""
+
+    def __init__(self, store, ids):
+        self.store = store
+        self.ids = np.asarray(ids, dtype=np.int64)
+        self.shape = (self.ids.shape[0], store.n_features)
+
+    def rows(self, idx):
+        gids = self.ids[np.asarray(idx)]
+        order = np.argsort(gids, kind="stable")
+        out = np.empty((gids.shape[0], self.shape[1]), dtype=np.float32)
+        out[order] = self.store.take(gids[order])
+        return out
+
+
 # ---------------------------------------------------------------------------
 # executor
 # ---------------------------------------------------------------------------
@@ -607,7 +623,9 @@ def build_knn_graph(
         Threads for each cluster build.
     random_state: int, optional
     sample_size: int (default 1e6)
-        Rows sampled to fit centroids and offsets.
+        Rows sampled to fit the centroids. e-means reads them from the data in
+        chunks of at most ``memory_budget_rows`` rows, so the sample can be larger
+        than the budget. The offsets are fitted on at most 200,000 of them.
     emeans_epochs: int (default 2)
     revival: "mass" or "none"
         Dead-cluster revival in e-means.
@@ -685,8 +703,9 @@ def build_knn_graph(
         else int(np.random.randint(0, INT32_MAX))
     )
     build_width = int(max(build_width or 2 * n_neighbors, n_neighbors))
-    # The sample is held in memory, so it must respect the memory budget too.
-    sample_size = int(min(sample_size, N, cap_rows))
+    # e-means streams the sample from the store in chunks of at most cap_rows
+    # rows, so the sample size is not limited by the memory budget.
+    sample_size = int(min(sample_size, N))
     preflight_queries = int(min(preflight_queries, N))
 
     config = dict(
@@ -814,10 +833,10 @@ def _run(
     if not wd.is_done("phase1"):
         t0 = time.time()
         log("phase 1: e-means,", C, "clusters on", sample_ids.shape[0], "rows")
-        sample = store.take(sample_ids)
         centroids = emeans(
-            sample,
+            _SampleRows(store, sample_ids),
             C,
+            chunk_rows=config["cap_rows"],
             n_epochs=config["emeans_epochs"],
             revival=config["revival"],
             random_state=config["random_state"],
