@@ -31,10 +31,16 @@ FLOAT32_EPS = np.finfo(np.float32).eps
 # ---------------------------------------------------------------------------
 
 
-@numba.njit(parallel=True, cache=True)
+@numba.njit(cache=True)
 def _row_top_s(values, s):
     """Indices and values of the ``s`` smallest entries of each row (sorted), plus
     the ``(s+1)``-th smallest value (``inf`` when there are only ``s`` columns)."""
+    return _row_top_s_offset(values, np.zeros(values.shape[1], dtype=np.float32), s)
+
+
+@numba.njit(parallel=True, cache=True)
+def _row_top_s_offset(values, offsets, s):
+    """``_row_top_s`` of ``values + offsets[None, :]``, without forming the sum."""
     n, c = values.shape
     out_idx = np.empty((n, s), dtype=np.int32)
     out_val = np.empty((n, s), dtype=np.float32)
@@ -44,7 +50,7 @@ def _row_top_s(values, s):
         bi = np.full(w, -1, dtype=np.int32)
         bv = np.full(w, np.inf, dtype=np.float32)
         for j in range(c):
-            v = values[i, j]
+            v = values[i, j] + offsets[j]
             if v < bv[w - 1]:
                 pos = w - 1
                 while pos > 0 and bv[pos - 1] > v:
@@ -477,7 +483,7 @@ def balance_offsets(
         lam = np.maximum(lam + (eta * g * ratio).astype(np.float32), 0.0).astype(
             np.float32
         )
-        idx, _, _ = _row_top_s(base + lam[None, :], spill)
+        idx, _, _ = _row_top_s_offset(base, lam, spill)
         counts = _bincount_2d(idx, k)
         if verbose and it % 50 == 0:
             print(f"balance_offsets: iter {it}, max share {counts.max() / n:.4f}")
