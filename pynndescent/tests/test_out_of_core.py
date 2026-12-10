@@ -1,0 +1,254 @@
+import os
+
+import numpy as np
+import pytest
+from sklearn.cluster import KMeans
+from sklearn.datasets import make_blobs
+
+from pynndescent import NNDescent
+from pynndescent.coarse import (
+    assign_top_s,
+    balance_offsets,
+    certify,
+    emeans,
+    power_values,
+)
+from pynndescent.out_of_core import (
+    BlockStore,
+    _merge_sources,
+    _Source,
+    build_knn_graph,
+)
+
+
+@pytest.fixture(scope="module")
+def blobs():
+    X, _ = make_blobs(
+        12000, n_features=16, centers=30, cluster_std=3.0, random_state=42
+    )
+    return X.astype(np.float32)
+
+
+def exact_knn(X, rows, k):
+    d2 = power_values(X[rows], X)
+    d2[np.arange(rows.shape[0]), rows] = np.inf
+    order = np.argsort(d2, axis=1)[:, :k]
+    return order, np.take_along_axis(d2, order, axis=1)
+
+
+def recall(found, truth):
+    return np.mean([len(set(f) & set(t)) / len(t) for f, t in zip(found, truth)])
+
+
+@pytest.mark.parametrize("init", ["random", "k-means++"])
+def test_emeans_matches_lloyd(init):
+    # Unstructured anisotropic data: few local minima, so held-out loss compares
+    # the optimisers rather than the luck of the initialisation.
+    rng = np.random.RandomState(0)
+    X = (rng.standard_normal((12000, 16)) * np.linspace(0.5, 3, 16)).astype(np.float32)
+    train, test = X[:9000], X[9000:]
+    c = emeans(train, 32, n_epochs=3, init=init, random_state=0)
+    lloyd = KMeans(32, init="random", n_init=1, max_iter=25, random_state=0).fit(train)
+    mse_e = power_values(test, c).min(axis=1).mean()
+    mse_l = power_values(test, lloyd.cluster_centers_.astype(np.float32)).min(axis=1).mean()
+    assert c.shape == (32, 16)
+    assert mse_e <= 1.02 * mse_l
+
+
+def test_emeans_without_revival(blobs):
+    c = emeans(blobs, 16, revival="none", random_state=1)
+    assert np.all(np.isfinite(c))
+
+
+def test_balance_offsets_respects_cap(blobs):
+    rng = np.random.RandomState(0)
+    order = rng.permutation(blobs.shape[0])
+    fit, fresh = blobs[order[:6000]], blobs[order[6000:]]
+    c = emeans(fit, 16, random_state=0)
+    spill, cap = 3, 0.25
+    unbalanced, _ = assign_top_s(fresh, c, spill)
+    assert np.bincount(unbalanced.ravel(), minlength=16).max() / fresh.shape[0] > cap
+    lam, share = balance_offsets(fit, c, spill, cap)
+    assert np.all(lam >= 0)
+    assert share <= cap + 1e-6
+    labels, _ = assign_top_s(fresh, c, spill, lam)
+    fresh_share = np.bincount(labels.ravel(), minlength=16).max() / fresh.shape[0]
+    assert fresh_share <= cap * 1.1
+    # every row gets distinct clusters
+    assert np.all(labels[:, 0] != labels[:, 1])
+
+
+def test_merge_matches_naive_union(tmp_path):
+    rng = np.random.RandomState(0)
+    n, k = 500, 6
+    sources, cands = [], [dict() for _ in range(n)]
+    for s in range(3):
+        ids = np.sort(rng.choice(n, 300, replace=False)).astype(np.int64)
+        idx = rng.randint(0, n, size=(300, k)).astype(np.int32)
+        # a pair's distance must not depend on the source, as in real graphs
+        dist = (((ids[:, None] * 7919 + idx * 104729) % 1000) / 1000.0).astype(
+            np.float32
+        )
+        idx[:, -1] = -1
+        for r, i in enumerate(ids):
+            for j, dd in zip(idx[r], dist[r]):
+                if j >= 0:
+                    cands[i][j] = min(cands[i].get(j, np.inf), dd)
+        base = str(tmp_path / f"s{s}")
+        np.save(base + ".ids.npy", ids)
+        np.save(base + ".idx.npy", idx)
+        np.save(base + ".dist.npy", dist)
+        sources.append(_Source(base + ".ids.npy", base + ".idx.npy", base + ".dist.npy"))
+    out_i = np.lib.format.open_memmap(str(tmp_path / "i.npy"), "w+", np.int32, (n, k))
+    out_d = np.lib.format.open_memmap(str(tmp_path / "d.npy"), "w+", np.float32, (n, k))
+    _merge_sources(sources, n, k, out_i, out_d, range_rows=128)
+    for i in range(n):
+        expect = sorted(cands[i].items(), key=lambda t: t[1])[:k]
+        got = [(j, d) for j, d in zip(out_i[i], out_d[i]) if j >= 0]
+        assert len(set(j for j, _ in got)) == len(got)
+        assert [j for j, _ in got] == [j for j, _ in expect] or np.allclose(
+            [d for _, d in got], [d for _, d in expect]
+        )
+
+
+def test_end_to_end_recall_and_conventions(blobs, tmp_path):
+    k = 10
+    idx, dist, rep = build_knn_graph(
+        blobs,
+        n_neighbors=k,
+        memory_budget_rows=3000,
+        spill=3,
+        work_dir=str(tmp_path / "wd"),
+        random_state=0,
+        return_report=True,
+    )
+    assert idx.shape == (blobs.shape[0], k) and dist.shape == idx.shape
+    assert rep["cluster_size_max"] <= 3000
+    assert rep["coassignment_ceiling"] > 0.9
+    # self first, no duplicates or other self entries
+    assert np.all(idx[:, 0] == np.arange(blobs.shape[0]))
+    assert np.all(dist[:, 0] == 0)
+    assert not np.any(idx[:, 1:] == np.arange(blobs.shape[0])[:, None])
+    assert all(len(set(r)) == k for r in idx[:200])
+    # distances are euclidean and sorted
+    rows = np.arange(0, blobs.shape[0], 97)
+    true_d = np.sqrt(((blobs[rows, None, :] - blobs[idx[rows]]) ** 2).sum(-1))
+    np.testing.assert_allclose(dist[rows], true_d, rtol=1e-3, atol=1e-3)
+    assert np.all(np.diff(dist[rows], axis=1) >= -1e-5)
+
+    truth, _ = exact_knn(blobs, rows, k - 1)
+    ooc = recall(idx[rows, 1:], truth)
+    ii, _ = NNDescent(blobs, n_neighbors=k, random_state=0).neighbor_graph
+    mem = recall(ii[rows, 1:], truth)
+    assert ooc >= 0.97 * mem
+
+
+def test_cosine_and_inputs(blobs, tmp_path):
+    k = 8
+    X = blobs + 20.0  # keep away from the origin so cosine is meaningful
+    a, b = str(tmp_path / "a.npy"), str(tmp_path / "b.npy")
+    np.save(a, X[:5000])
+    np.save(b, X[5000:])
+    kw = dict(n_neighbors=k, metric="cosine", n_clusters=8, spill=2, random_state=3)
+    i1, d1 = build_knn_graph(X, **kw)
+    i2, d2 = build_knn_graph([a, b], **kw)
+    np.testing.assert_array_equal(i1, i2)
+    Xn = X / np.linalg.norm(X, axis=1, keepdims=True)
+    rows = np.arange(0, X.shape[0], 113)
+    cos_d = 1.0 - np.einsum("rd,rkd->rk", Xn[rows], Xn[i1[rows]])
+    np.testing.assert_allclose(d1[rows], cos_d, atol=1e-4)
+
+
+def test_resume_and_config_guard(blobs, tmp_path):
+    wd = str(tmp_path / "wd")
+    kw = dict(n_neighbors=8, n_clusters=8, spill=2, random_state=5, work_dir=wd)
+    i1, d1 = build_knn_graph(blobs, **kw)
+    i1, d1 = np.array(i1), np.array(d1)
+    # interrupt: forget the merge and one cluster build
+    os.remove(os.path.join(wd, "phase4.done"))
+    os.remove(os.path.join(wd, "phase3.done"))
+    os.remove(os.path.join(wd, "graphs", "c00000.done"))
+    i2, d2 = build_knn_graph(blobs, **kw)
+    np.testing.assert_array_equal(i1, i2)
+    np.testing.assert_allclose(d1, d2)
+    with pytest.raises(ValueError, match="different settings"):
+        build_knn_graph(blobs, **dict(kw, spill=3))
+
+
+def test_certified_rows_are_exact(blobs, tmp_path):
+    """With exact cluster builds, a row whose k-th distance rules out every
+    unassigned cluster must have its exact k-NN list."""
+    wd = str(tmp_path / "wd")
+    k = 6
+    build_knn_graph(
+        blobs,
+        n_neighbors=k,
+        n_clusters=16,
+        spill=2,
+        random_state=0,
+        work_dir=wd,
+        brute_force_threshold=10**9,
+        include_self=False,
+    )
+    m_idx = np.load(os.path.join(wd, "merged_idx.npy"))
+    m_dist = np.load(os.path.join(wd, "merged_dist.npy"))
+    labels = np.load(os.path.join(wd, "labels.npy"))
+    c = np.load(os.path.join(wd, "centroids.npy"))
+    lam = np.load(os.path.join(wd, "offsets.npy"))
+    n_bad, _ = certify(blobs, labels, np.sqrt(m_dist[:, -1]), c, lam)
+    certified = np.flatnonzero(n_bad == 0)
+    assert certified.shape[0] > 0
+    rows = certified[:: max(1, certified.shape[0] // 300)]
+    _, true_d = exact_knn(blobs, rows, k)
+    np.testing.assert_allclose(m_dist[rows], true_d, rtol=1e-4, atol=1e-4)
+
+
+def test_refinement_does_not_hurt(blobs):
+    k = 10
+    kw = dict(n_neighbors=k, n_clusters=16, spill=2, random_state=0)
+    i0, _ = build_knn_graph(blobs, **kw)
+    i1, _, rep = build_knn_graph(blobs, refine_probes=2, return_report=True, **kw)
+    rows = np.arange(0, blobs.shape[0], 61)
+    truth, _ = exact_knn(blobs, rows, k - 1)
+    assert rep["refine_queries"] > 0
+    assert recall(i1[rows, 1:], truth) >= recall(i0[rows, 1:], truth) - 1e-9
+
+
+def test_block_store_take_and_blocks(blobs):
+    store = BlockStore([blobs[:1000], blobs[1000:2500]], block_size=700)
+    assert store.n_rows == 2500 and store.n_blocks == 4
+    got = np.vstack([b for _, b in store.iter_blocks()])
+    np.testing.assert_array_equal(got, blobs[:2500])
+    ids = np.array([3, 999, 1000, 2499])
+    np.testing.assert_array_equal(store.take(ids), blobs[ids])
+
+
+def test_invalid_arguments(blobs):
+    with pytest.raises(ValueError):
+        build_knn_graph(blobs, metric="manhattan", n_clusters=8)
+    with pytest.raises(ValueError):
+        build_knn_graph(blobs)
+    with pytest.raises(ValueError):
+        build_knn_graph(blobs, n_clusters=4, spill=4)
+
+
+def test_block_store_pickles_paths_not_data(blobs, tmp_path):
+    import pickle
+
+    path = str(tmp_path / "x.npy")
+    np.save(path, blobs)
+    store = BlockStore(path, block_size=1000, normalize=True)
+    payload = pickle.dumps(store)
+    assert len(payload) < 10_000
+    clone = pickle.loads(payload)
+    np.testing.assert_array_equal(clone.read_block(3)[1], store.read_block(3)[1])
+
+
+def test_wider_cluster_builds(blobs):
+    kw = dict(n_neighbors=8, n_clusters=8, spill=2, random_state=0,
+              brute_force_threshold=0)
+    i0, d0 = build_knn_graph(blobs, build_width=8, **kw)
+    i1, d1 = build_knn_graph(blobs, **kw)  # default: 2 * n_neighbors
+    assert i1.shape == i0.shape
+    # wider builds should find neighbours at least as close on average
+    assert d1[:, -1].mean() <= d0[:, -1].mean() * 1.001
