@@ -33,6 +33,13 @@ more threads only run more tasks' inputs and outputs in memory at once. A 7M-row
 256-dimensional build with one 12-thread worker and an 8 GB limit overran the
 limit in the assignment pass, while the same worker with 2 threads peaked at
 6.6 GB and spilled 18 GB to disk.
+
+Ray tasks each run in their own worker process, so concurrency is set by CPU
+reservations instead: every task reserves ``task_cpus`` CPUs (default: half a
+node, so two at a time) and runs numba on that many threads, and cluster builds
+reserve a whole node. With one CPU per task, a 12-CPU node ran twelve
+assignment tasks at once (14 GB), and their imports and freed memory stayed in
+Ray's idle worker processes afterwards.
 """
 
 import os
@@ -94,10 +101,21 @@ def _raw(block):
 
 
 def _rows(X, normalize):
-    X = np.array(X, dtype=np.float32, order="C", copy=True)
+    """Rows as C-contiguous float32, copied only when they must change. Blocks
+    from Ray's object store are read-only views and stay zero-copy."""
     if normalize:
-        _normalize_rows(X)
-    return X
+        X = np.array(X, dtype=np.float32, order="C", copy=True)
+        return _normalize_rows(X)
+    return np.ascontiguousarray(X, dtype=np.float32)
+
+
+def _t_threaded(threads, fn, *args):
+    """Run ``fn`` with numba limited to the CPUs the task reserved, so tasks in
+    separate processes (Ray) do not oversubscribe the cores."""
+    import numba
+
+    numba.set_num_threads(max(1, min(int(threads), numba.config.NUMBA_NUM_THREADS)))
+    return fn(*args)
 
 
 def _ret(out):
@@ -197,7 +215,7 @@ def _t_merge(start, n_rows, k, metric, include_self, *pieces):
 class _DaskOps:
     name = "dask"
 
-    def __init__(self, x, cluster_task_cpus=None):
+    def __init__(self, x, cluster_task_cpus=None, task_cpus=None):
         import dask
 
         self.dask = dask
@@ -257,7 +275,7 @@ class _DaskOps:
 class _RayOps:
     name = "ray"
 
-    def __init__(self, data, cluster_task_cpus=None):
+    def __init__(self, data, cluster_task_cpus=None, task_cpus=None):
         import ray
 
         self.ray = ray
@@ -268,20 +286,22 @@ class _RayOps:
         else:
             self.blocks = list(data.to_numpy_refs())
         self._remote = {}
-        shapes = ray.get([self._fn(_t_shape).remote(b) for b in self.blocks])
+        cpus = [
+            n["Resources"].get("CPU", 0)
+            for n in ray.nodes()
+            if n.get("Alive") and n["Resources"].get("CPU", 0) > 0
+        ]
+        node_cpus = int(min(cpus)) if cpus else 1
+        self.cluster_task_cpus = int(cluster_task_cpus or node_cpus)
+        self.task_cpus = int(task_cpus or max(1, node_cpus // 2))
+        shapes = self.get(
+            [h for b in self.blocks for h in self.submit(_t_shape, b)]
+        )
         widths = {s[1] for s in shapes}
         if len(widths) != 1:
             raise ValueError("All input blocks must have the same number of columns")
         self.sizes = [int(s[0]) for s in shapes]
         self.n_features = int(widths.pop())
-        if cluster_task_cpus is None:
-            cpus = [
-                n["Resources"].get("CPU", 0)
-                for n in ray.nodes()
-                if n.get("Alive") and n["Resources"].get("CPU", 0) > 0
-            ]
-            cluster_task_cpus = int(min(cpus)) if cpus else 1
-        self.cluster_task_cpus = int(cluster_task_cpus)
 
     def _fn(self, fn):
         if fn not in self._remote:
@@ -292,10 +312,21 @@ class _RayOps:
         return self.ray.put(obj)
 
     def submit(self, fn, *args, nout=1, priority=0, kind=None):
-        opts = {"num_returns": nout}
+        # Every task reserves several CPUs. That bounds how many run per node, and
+        # so the memory held at once; it matches numba's threads to the
+        # reservation; and it keeps the number of worker processes that ever
+        # import pynndescent small. Ray keeps idle workers alive (up to one per
+        # CPU) and each holds what it last used, so tasks spread over every worker
+        # cost several hundred MB per CPU even when few run at once.
         if kind == "cluster":
-            opts["num_cpus"] = self.cluster_task_cpus
-        out = self._fn(fn).options(**opts).remote(*args)
+            cpus = self.cluster_task_cpus
+        else:
+            cpus = self.task_cpus
+        out = (
+            self._fn(_t_threaded)
+            .options(num_returns=nout, num_cpus=cpus)
+            .remote(cpus, fn, *args)
+        )
         return [out] if nout == 1 else list(out)
 
     def get(self, handles):
@@ -344,6 +375,7 @@ def build(
     return_report,
     verbose,
     cluster_task_cpus=None,
+    task_cpus=None,
     sample_dir=None,
 ):
     """Run :func:`~pynndescent.out_of_core.build_knn_graph` on a dask array or Ray
@@ -353,12 +385,17 @@ def build(
         Threads (and, for Ray, CPUs reserved) per cluster build. Ray defaults to
         the CPU count of the smallest node, so each node builds one cluster at a
         time with all of its cores; dask defaults to ``n_jobs``.
+    task_cpus: int, optional
+        Ray only: CPUs reserved (and numba threads used) by each assignment,
+        pre-flight and merge task. Defaults to half the smallest node's CPUs, so
+        at most two run per node. Each holds several times its block's size in
+        memory at its peak, so lower concurrency (a larger value) for large blocks.
     sample_dir: str, optional
         Local directory for the driver's e-means sample (default: a temporary
         directory, removed afterwards).
     """
     ops = (_DaskOps if framework == "dask" else _RayOps)(
-        data, cluster_task_cpus=cluster_task_cpus
+        data, cluster_task_cpus=cluster_task_cpus, task_cpus=task_cpus
     )
     normalize = kind == "cosine"
     sizes = np.asarray(ops.sizes, dtype=np.int64)
