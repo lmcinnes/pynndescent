@@ -264,3 +264,71 @@ def test_wider_cluster_builds(blobs):
     assert i1.shape == i0.shape
     # wider builds should find neighbours at least as close on average
     assert d1[:, -1].mean() <= d0[:, -1].mean() * 1.001
+
+
+# ---------------------------------------------------------------------------
+# dask and Ray inputs
+# ---------------------------------------------------------------------------
+
+# Brute-force cluster builds make every path deterministic, so the framework
+# backends must reproduce the file-based result exactly.
+_EXACT = dict(
+    n_neighbors=10, n_clusters=16, spill=3, random_state=1,
+    brute_force_threshold=100_000, preflight_queries=200,
+)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
+def test_dask_matches_local(blobs, metric):
+    da = pytest.importorskip("dask.array")
+    ref_i, ref_d = build_knn_graph(blobs, metric=metric, **_EXACT)
+    # Column chunks are merged; uneven row chunks are fine.
+    x = da.from_array(blobs, chunks=(2500, 8))
+    idx, dist, report = build_knn_graph(x, metric=metric, return_report=True, **_EXACT)
+    assert isinstance(idx, da.Array) and idx.chunks[0] == x.chunks[0]
+    np.testing.assert_array_equal(idx.compute(), ref_i)
+    np.testing.assert_allclose(dist.compute(), ref_d, rtol=1e-5, atol=1e-6)
+    assert report["framework"] == "dask" and report["n_blocks"] == 5
+
+
+def test_dask_distributed_nndescent_builds(blobs):
+    da = pytest.importorskip("dask.array")
+    distributed = pytest.importorskip("distributed")
+    rows = np.arange(0, blobs.shape[0], 37)
+    truth, _ = exact_knn(blobs, rows, 10)
+    kw = dict(n_neighbors=10, n_clusters=8, spill=3, random_state=2,
+              brute_force_threshold=0, preflight_queries=0)
+    local_i, _ = build_knn_graph(blobs, include_self=False, **kw)
+    with distributed.Client(
+        n_workers=2, threads_per_worker=2, processes=False, dashboard_address=None
+    ):
+        idx, _ = build_knn_graph(
+            da.from_array(blobs, chunks=3000), include_self=False, **kw
+        )
+        idx = idx.compute()
+    assert recall(idx[rows], truth) >= 0.98 * recall(local_i[rows], truth)
+
+
+def test_ray_matches_local(blobs):
+    ray = pytest.importorskip("ray")
+    pytest.importorskip("ray.data")
+    ref_i, ref_d = build_knn_graph(blobs, **_EXACT)
+    started = not ray.is_initialized()
+    if started:
+        ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False)
+    try:
+        refs = [ray.put(blobs[a : a + 2500]) for a in range(0, blobs.shape[0], 2500)]
+        ri, rd = build_knn_graph(refs, **_EXACT)
+        assert len(ri) == len(refs)
+        np.testing.assert_array_equal(np.concatenate(ray.get(ri)), ref_i)
+        np.testing.assert_allclose(np.concatenate(ray.get(rd)), ref_d, rtol=1e-5, atol=1e-6)
+
+        ds = ray.data.from_numpy(blobs).repartition(3)
+        ri, _ = build_knn_graph(ds, **_EXACT)
+        np.testing.assert_array_equal(np.concatenate(ray.get(ri)), ref_i)
+
+        with pytest.raises(ValueError, match="work_dir"):
+            build_knn_graph(refs, work_dir="unused", **_EXACT)
+    finally:
+        if started:
+            ray.shutdown()

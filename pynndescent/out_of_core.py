@@ -176,6 +176,33 @@ class BlockStore:
         return out
 
 
+def _framework_of(data):
+    """``"dask"`` for a dask array, ``"ray"`` for a Ray Dataset or a list of Ray
+    object refs, else None. Neither library is imported unless already loaded."""
+    import sys
+
+    if "dask" in sys.modules:
+        import dask.array as da
+
+        if isinstance(data, da.Array):
+            return "dask"
+    if "ray" in sys.modules:
+        import ray
+
+        if "ray.data" in sys.modules:
+            import ray.data
+
+            if isinstance(data, ray.data.Dataset):
+                return "ray"
+        if (
+            isinstance(data, (list, tuple))
+            and len(data) > 0
+            and all(isinstance(r, ray.ObjectRef) for r in data)
+        ):
+            return "ray"
+    return None
+
+
 class _SampleRows:
     """Row source for ``emeans``: rows ``ids[idx]`` of a store, read from disk."""
 
@@ -330,6 +357,66 @@ def _group_by_label(labels):
 
 
 # ---------------------------------------------------------------------------
+# pre-flight and diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _block_topk(Q, query_ids, X, start, k):
+    """Exact top-k of queries ``Q`` (global ids ``query_ids``) among block ``X``
+    starting at row ``start``: ``(global ids int64, squared distances)``."""
+    vals = power_values(Q, X)
+    hit = (query_ids >= start) & (query_ids < start + X.shape[0])
+    vals[np.flatnonzero(hit), query_ids[hit] - start] = np.inf
+    kk = min(k, X.shape[0])
+    ti, tv, _ = _row_top_s(vals, kk)
+    return ti.astype(np.int64) + start, tv
+
+
+def _topk_update(best_i, best_v, ti, tv, k):
+    cand_i = np.concatenate([best_i, ti], axis=1)
+    cand_v = np.concatenate([best_v, tv], axis=1)
+    order = np.argsort(cand_v, axis=1, kind="stable")[:, :k]
+    return (
+        np.take_along_axis(cand_i, order, axis=1),
+        np.take_along_axis(cand_v, order, axis=1),
+    )
+
+
+def _coassignment_ceiling(take, query_ids, pf_idx, centroids, s, offsets, c_sq,
+                          c_dists, trim):
+    """Share of the query rows' true neighbours that share a cluster with them.
+    ``take(sorted_ids)`` returns rows."""
+    q_lab, _ = assign_top_s(take(query_ids), centroids, s, offsets, c_sq, c_dists, trim)
+    uniq, inv = np.unique(pf_idx.reshape(-1), return_inverse=True)
+    n_lab, _ = assign_top_s(take(uniq), centroids, s, offsets, c_sq, c_dists, trim)
+    nb_lab = n_lab[inv].reshape(pf_idx.shape[0], pf_idx.shape[1], s)
+    q_l = q_lab[:, None, :, None]
+    shared = (nb_lab[:, :, None, :] == q_l) & (q_l >= 0)
+    ceiling = float(shared.any(axis=(2, 3)).mean())
+    if ceiling < 0.9:
+        warnings.warn(
+            f"Only {ceiling:.1%} of sampled true neighbour pairs share a cluster; "
+            "recall will be limited. Consider a larger spill or fewer clusters."
+        )
+    return ceiling
+
+
+def _finalize_rows(ii, dd, start, metric, include_self):
+    """Convert squared distances to the public metric and insert self entries,
+    for rows ``start, start+1, ...``."""
+    if metric == "euclidean":
+        dd = np.sqrt(dd)
+    elif metric == "cosine":
+        dd = dd / 2.0
+    if include_self:
+        ii[:, 1:] = ii[:, :-1]
+        dd[:, 1:] = dd[:, :-1]
+        ii[:, 0] = np.arange(start, start + ii.shape[0], dtype=np.int32)
+        dd[:, 0] = 0.0
+    return ii, dd
+
+
+# ---------------------------------------------------------------------------
 # merging
 # ---------------------------------------------------------------------------
 
@@ -445,27 +532,15 @@ def _exact_knn(vecs, n_neighbors, block=2048):
     return idx, dist
 
 
-def _build_cluster_task(
-    j,
-    work_dir,
-    n_features,
-    n_neighbors,
-    build_width,
-    seed,
-    n_jobs,
-    brute_force_threshold,
+def _cluster_graph(
+    ids, vecs, j, n_neighbors, build_width, seed, n_jobs, brute_force_threshold,
     nndescent_kwds,
-    verbose,
 ):
+    """k-NN graph of one cluster's rows, as global ids and squared euclidean
+    distances (self excluded, -1 padded)."""
     from pynndescent import NNDescent
 
-    wd = _WorkDir(work_dir)
-    name = f"graphs/c{j:05d}"
-    if wd.is_done(name):
-        return j
-    ids, vecs = _load_shard(wd, j, n_features)
     n = ids.shape[0]
-    t0 = time.time()
     if n <= max(brute_force_threshold, build_width + 1):
         idx, dist = _exact_knn(vecs, n_neighbors)
     else:
@@ -487,6 +562,32 @@ def _build_cluster_task(
         dist = np.array(dist[:, :n_neighbors], dtype=np.float32)
         del index
     gidx = np.where(idx >= 0, ids[np.maximum(idx, 0)], -1).astype(np.int32)
+    return gidx, dist
+
+
+def _build_cluster_task(
+    j,
+    work_dir,
+    n_features,
+    n_neighbors,
+    build_width,
+    seed,
+    n_jobs,
+    brute_force_threshold,
+    nndescent_kwds,
+    verbose,
+):
+    wd = _WorkDir(work_dir)
+    name = f"graphs/c{j:05d}"
+    if wd.is_done(name):
+        return j
+    ids, vecs = _load_shard(wd, j, n_features)
+    n = ids.shape[0]
+    t0 = time.time()
+    gidx, dist = _cluster_graph(
+        ids, vecs, j, n_neighbors, build_width, seed, n_jobs,
+        brute_force_threshold, nndescent_kwds,
+    )
     np.save(wd.graph(j, "idx"), gidx)
     np.save(wd.graph(j, "dist"), dist)
     wd.mark_done(name)
@@ -564,6 +665,67 @@ def _choose_n_clusters(n_rows, spill, memory_budget_rows):
     return int(max(c, 2 * spill))
 
 
+def _make_config(
+    N, d, kind, n_neighbors, memory_budget_rows, n_clusters, spill, cap_headroom,
+    random_state, sample_size, emeans_epochs, revival, spill_tau, preflight_queries,
+    brute_force_threshold, build_width,
+):
+    """Validate the arguments and return ``(config, cap_fraction)``."""
+    if N >= INT32_MAX:
+        raise ValueError("At most 2**31 - 1 rows are supported")
+    if n_neighbors >= N:
+        raise ValueError("n_neighbors must be smaller than the number of rows")
+
+    if n_clusters is None:
+        if memory_budget_rows is None:
+            raise ValueError("Give memory_budget_rows or n_clusters")
+        n_clusters = _choose_n_clusters(N, spill, memory_budget_rows)
+    n_clusters = int(min(n_clusters, N))
+    if spill >= n_clusters:
+        raise ValueError("spill must be smaller than the number of clusters")
+    cap_rows = (
+        int(memory_budget_rows)
+        if memory_budget_rows is not None
+        else int(np.ceil(1.25 * spill * N / n_clusters))
+    )
+    cap_fraction = cap_rows * (1.0 - cap_headroom) / N
+    if cap_fraction * n_clusters < spill:
+        raise ValueError(
+            "memory_budget_rows is too small for this many clusters: "
+            f"{n_clusters} clusters of at most {cap_rows} rows cannot hold "
+            f"{spill} copies of {N} rows"
+        )
+    seed = (
+        int(random_state)
+        if random_state is not None
+        else int(np.random.randint(0, INT32_MAX))
+    )
+    build_width = int(max(build_width or 2 * n_neighbors, n_neighbors))
+    # e-means streams the sample from the store in chunks of at most cap_rows
+    # rows, so the sample size is not limited by the memory budget.
+    sample_size = int(min(sample_size, N))
+    preflight_queries = int(min(preflight_queries, N))
+
+    config = dict(
+        n_rows=N,
+        n_features=d,
+        n_neighbors=int(n_neighbors),
+        metric=kind,
+        n_clusters=n_clusters,
+        spill=int(spill),
+        cap_rows=cap_rows,
+        random_state=seed,
+        sample_size=sample_size,
+        emeans_epochs=int(emeans_epochs),
+        revival=revival,
+        spill_tau=spill_tau,
+        preflight_queries=preflight_queries,
+        brute_force_threshold=int(brute_force_threshold),
+        build_width=build_width,
+    )
+    return config, cap_fraction
+
+
 def build_knn_graph(
     data,
     n_neighbors=15,
@@ -591,13 +753,20 @@ def build_knn_graph(
     overwrite=False,
     return_report=False,
     verbose=False,
+    framework_kwds=None,
 ):
     """Build an approximate k-NN graph of data that need not fit in memory.
 
     Parameters
     ----------
-    data: array-like, np.memmap, path to a .npy file, or a list of these
-        The rows, read block by block (see :class:`BlockStore`).
+    data: array-like, np.memmap, path to a .npy file, a list of these, a dask array, a Ray Dataset, or a list of Ray object refs
+        The rows. Arrays and files are read block by block (see
+        :class:`BlockStore`) and intermediate data go to ``work_dir``. A dask
+        array (chunked along rows), a Ray Dataset or a list of refs to 2D numpy
+        blocks instead runs the shuffle, cluster builds and merge as dask or Ray
+        tasks, with intermediate data in that framework's memory, which spills to
+        disk (see :mod:`pynndescent.out_of_core_backends`). The result then comes
+        back in the same form, one output block per input block.
     n_neighbors: int (default 15)
         Neighbours per row, with the same meaning as for :class:`NNDescent`.
     metric: "euclidean", "l2", "sqeuclidean" or "cosine"
@@ -652,6 +821,9 @@ def build_knn_graph(
         Clear an existing ``work_dir`` built with different settings.
     return_report: bool (default False)
         Also return a dict of diagnostics.
+    framework_kwds: dict, optional
+        Options for dask and Ray inputs; see
+        :func:`pynndescent.out_of_core_backends.build`.
 
     Returns
     -------
@@ -671,59 +843,34 @@ def build_knn_graph(
     if spill < 1:
         raise ValueError("spill must be at least 1")
 
+    framework = _framework_of(data)
+    if framework is not None:
+        if work_dir is not None or refine_probes:
+            raise ValueError(
+                f"work_dir and refine_probes apply to array and file inputs, not "
+                f"{framework} inputs, which use {framework}'s own storage and "
+                "recovery"
+            )
+        from pynndescent import out_of_core_backends
+
+        return out_of_core_backends.build(
+            framework, data, kind=kind, n_neighbors=n_neighbors,
+            memory_budget_rows=memory_budget_rows, n_clusters=n_clusters,
+            spill=spill, cap_headroom=cap_headroom, n_jobs=n_jobs,
+            random_state=random_state, sample_size=sample_size,
+            emeans_epochs=emeans_epochs, revival=revival,
+            preflight_queries=preflight_queries, spill_tau=spill_tau,
+            include_self=include_self, brute_force_threshold=brute_force_threshold,
+            build_width=build_width, nndescent_kwds=nndescent_kwds,
+            return_report=return_report, verbose=verbose, **(framework_kwds or {}),
+        )
+
     store = BlockStore(data, block_size=block_size, normalize=(kind == "cosine"))
     N, d = store.n_rows, store.n_features
-    if N >= INT32_MAX:
-        raise ValueError("At most 2**31 - 1 rows are supported")
-    if n_neighbors >= N:
-        raise ValueError("n_neighbors must be smaller than the number of rows")
-
-    if n_clusters is None:
-        if memory_budget_rows is None:
-            raise ValueError("Give memory_budget_rows or n_clusters")
-        n_clusters = _choose_n_clusters(N, spill, memory_budget_rows)
-    n_clusters = int(min(n_clusters, N))
-    if spill >= n_clusters:
-        raise ValueError("spill must be smaller than the number of clusters")
-    cap_rows = (
-        int(memory_budget_rows)
-        if memory_budget_rows is not None
-        else int(np.ceil(1.25 * spill * N / n_clusters))
-    )
-    cap_fraction = cap_rows * (1.0 - cap_headroom) / N
-    if cap_fraction * n_clusters < spill:
-        raise ValueError(
-            "memory_budget_rows is too small for this many clusters: "
-            f"{n_clusters} clusters of at most {cap_rows} rows cannot hold "
-            f"{spill} copies of {N} rows"
-        )
-    seed = (
-        int(random_state)
-        if random_state is not None
-        else int(np.random.randint(0, INT32_MAX))
-    )
-    build_width = int(max(build_width or 2 * n_neighbors, n_neighbors))
-    # e-means streams the sample from the store in chunks of at most cap_rows
-    # rows, so the sample size is not limited by the memory budget.
-    sample_size = int(min(sample_size, N))
-    preflight_queries = int(min(preflight_queries, N))
-
-    config = dict(
-        n_rows=N,
-        n_features=d,
-        n_neighbors=int(n_neighbors),
-        metric=kind,
-        n_clusters=n_clusters,
-        spill=int(spill),
-        cap_rows=cap_rows,
-        random_state=seed,
-        sample_size=sample_size,
-        emeans_epochs=int(emeans_epochs),
-        revival=revival,
-        spill_tau=spill_tau,
-        preflight_queries=preflight_queries,
-        brute_force_threshold=int(brute_force_threshold),
-        build_width=build_width,
+    config, cap_fraction = _make_config(
+        N, d, kind, n_neighbors, memory_budget_rows, n_clusters, spill,
+        cap_headroom, random_state, sample_size, emeans_epochs, revival,
+        spill_tau, preflight_queries, brute_force_threshold, build_width,
     )
 
     temp_dir = None
@@ -805,16 +952,8 @@ def _run(
         best_i = np.full((Q.shape[0], k), -1, dtype=np.int64)
         best_v = np.full((Q.shape[0], k), np.inf, dtype=np.float32)
         for start, X in store.iter_blocks():
-            vals = power_values(Q, X)
-            hit = (query_ids >= start) & (query_ids < start + X.shape[0])
-            vals[np.flatnonzero(hit), query_ids[hit] - start] = np.inf
-            kk = min(k, X.shape[0])
-            ti, tv, _ = _row_top_s(vals, kk)
-            cand_i = np.concatenate([best_i, ti.astype(np.int64) + start], axis=1)
-            cand_v = np.concatenate([best_v, tv], axis=1)
-            order = np.argsort(cand_v, axis=1, kind="stable")[:, :k]
-            best_i = np.take_along_axis(cand_i, order, axis=1)
-            best_v = np.take_along_axis(cand_v, order, axis=1)
+            ti, tv = _block_topk(Q, query_ids, X, start, k)
+            best_i, best_v = _topk_update(best_i, best_v, ti, tv, k)
         np.save(wd.sub("preflight_ids.npy"), query_ids)
         np.save(wd.sub("preflight_knn_idx.npy"), best_i)
         np.save(wd.sub("preflight_knn_dist.npy"), best_v)
@@ -871,22 +1010,11 @@ def _run(
     # a cluster with them.
     if config["preflight_queries"] > 0 and "coassignment_ceiling" not in report:
         pf_idx = np.load(wd.sub("preflight_knn_idx.npy"))
-        q_lab, _ = assign_top_s(
-            store.take(query_ids), centroids, s, offsets, c_sq, c_dists, trim
+        ceiling = _coassignment_ceiling(
+            store.take, query_ids, pf_idx, centroids, s, offsets, c_sq, c_dists, trim
         )
-        uniq, inv = np.unique(pf_idx.reshape(-1), return_inverse=True)
-        n_lab, _ = assign_top_s(store.take(uniq), centroids, s, offsets, c_sq, c_dists, trim)
-        nb_lab = n_lab[inv].reshape(pf_idx.shape[0], pf_idx.shape[1], s)
-        q_l = q_lab[:, None, :, None]
-        shared = (nb_lab[:, :, None, :] == q_l) & (q_l >= 0)
-        ceiling = float(shared.any(axis=(2, 3)).mean())
         report["coassignment_ceiling"] = ceiling
         log(f"co-assignment ceiling {ceiling:.4f}")
-        if ceiling < 0.9:
-            warnings.warn(
-                f"Only {ceiling:.1%} of sampled true neighbour pairs share a cluster; "
-                "recall will be limited. Consider a larger spill or fewer clusters."
-            )
 
     # ---- phase 2b: assignment and shard writing ----------------------------
     if not wd.is_done("phase2b"):
@@ -1069,17 +1197,10 @@ def _run(
         )
         for a in range(0, N, merge_range_rows):
             b = min(N, a + merge_range_rows)
-            ii = np.array(g_idx[a:b])
-            dd = np.array(g_dist[a:b])
-            if config["metric"] == "euclidean":
-                dd = np.sqrt(dd)
-            elif config["metric"] == "cosine":
-                dd = dd / 2.0
-            if include_self:
-                ii[:, 1:] = ii[:, :-1]
-                dd[:, 1:] = dd[:, :-1]
-                ii[:, 0] = np.arange(a, b, dtype=np.int32)
-                dd[:, 0] = 0.0
+            ii, dd = _finalize_rows(
+                np.array(g_idx[a:b]), np.array(g_dist[a:b]), a,
+                config["metric"], include_self,
+            )
             o_idx[a:b] = ii
             o_dist[a:b] = dd
         o_idx.flush()

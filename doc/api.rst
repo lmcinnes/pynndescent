@@ -27,6 +27,12 @@ by splitting the data into overlapping clusters, building each with
 .. automodule:: pynndescent.coarse
    :members: emeans, balance_offsets, assign_top_s, certify
 
+Passing a dask array, a Ray Dataset or a list of Ray object refs runs the build
+as dask or Ray tasks, with intermediate data held (and spilled) by the framework:
+
+.. automodule:: pynndescent.out_of_core_backends
+   :members: build
+
 A number of internal functions can also be accessed separately for more fine tuned work.
 
 Distance Functions
