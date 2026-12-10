@@ -33,6 +33,11 @@ as dask or Ray tasks, with intermediate data held (and spilled) by the framework
 .. automodule:: pynndescent.out_of_core_backends
    :members: build
 
+The partition of a build (``work_dir``) also answers batches of queries:
+
+.. automodule:: pynndescent.out_of_core_query
+   :members: query_partitions, prepare_partitions, merge_probes
+
 A number of internal functions can also be accessed separately for more fine tuned work.
 
 Distance Functions

@@ -332,3 +332,37 @@ def test_ray_matches_local(blobs):
     finally:
         if started:
             ray.shutdown()
+
+
+def test_query_partitions(blobs, tmp_path):
+    from pynndescent.out_of_core_query import merge_probes, query_partitions
+
+    data, queries = blobs[:-300], blobs[-300:]
+    truth = np.argsort(power_values(queries, data), axis=1)[:, :10]
+    wd = str(tmp_path / "wd")
+    build_knn_graph(data, n_neighbors=15, n_clusters=16, spill=3, random_state=0,
+                    work_dir=wd)
+    idx, dist, (pi, pd) = query_partitions(
+        wd, queries, k=10, n_probes=6, return_probe_results=True
+    )
+    assert idx.shape == (300, 10) and dist.shape == (300, 10)
+    assert all(len(set(r[r >= 0])) == (r >= 0).sum() for r in idx)  # no duplicates
+    assert np.all(np.diff(dist, axis=1) >= -1e-6)
+    recalls = [recall(merge_probes(pi, pd, 10, n_probes=m)[0], truth) for m in (1, 3, 6)]
+    assert recalls[0] <= recalls[1] <= recalls[2] and recalls[2] >= 0.95
+    # Merging all probes reproduces the returned result.
+    np.testing.assert_array_equal(merge_probes(pi, pd, 10)[0], idx)
+    with pytest.raises(ValueError, match="k must be"):
+        query_partitions(wd, queries, k=20)
+
+    # Saved indexes give the same answers as indexes prepared on the fly.
+    from pynndescent.out_of_core_query import prepare_partitions
+
+    prepare_partitions(wd)
+    idx2, dist2 = query_partitions(wd, queries, k=10, n_probes=6)
+    np.testing.assert_array_equal(idx2, idx)
+    np.testing.assert_allclose(dist2, dist, rtol=1e-5)
+    # Memory-mapped rows (few queries per cluster) give the same answers too.
+    idx3, _ = query_partitions(wd, queries, k=10, n_probes=6, read_rows_from=10**9)
+    np.testing.assert_array_equal(idx3, idx)
+    prepare_partitions(wd)  # already done: a no-op
