@@ -47,6 +47,7 @@ from pynndescent.utils import (
     check_and_mark_visited,
     make_heap,
     mark_visited,
+    advise_rows,
     prefetch_item,
     prefetch_row,
     simple_heap_push,
@@ -97,6 +98,8 @@ _SEARCH_INDEX_FIELDS = [
     "adjacency_lines",
     "route_centroids",
     "route_bias",
+    "hints",
+    "page_size",
 ]
 structref.define_proxy(SearchIndex, SearchIndexType, _SEARCH_INDEX_FIELDS)
 
@@ -198,6 +201,33 @@ def _prefetch_neighbours(adjacency, graph_indptr, graph_indices, vertex, n_lines
         if end > start:
             prefetch_item(graph_indices, start)
             prefetch_item(graph_indices, end - 1)
+
+
+# What a search asks the system to read ahead (madvise MADV_WILLNEED) before it
+# reads it, so that reads from memory-mapped files overlap instead of faulting
+# one at a time: ``hints[HINT_ROWS]`` the rows (vectors) it is about to score or
+# rerank, ``hints[HINT_CODES]`` the codes, ``hints[HINT_GRAPH]`` the neighbour
+# list it expands next (CSR graphs only). Hints cost a system call each, which
+# is wasted on what is in memory already, so they are off unless switched on.
+HINT_ROWS, HINT_CODES, HINT_GRAPH = 0, 1, 2
+N_HINTS = 3
+
+
+def default_hints():
+    """No read-ahead hints, and the page size, for a new search index."""
+    import mmap
+
+    return np.zeros(N_HINTS, dtype=np.uint8), np.int64(mmap.PAGESIZE)
+
+
+@numba.njit(inline="always")
+def _advise_neighbours(adjacency, graph_indptr, graph_indices, vertex, page_size):
+    """Read ahead the CSR neighbour list of ``vertex``."""
+    if adjacency.shape[0] == 0:
+        start = graph_indptr[vertex]
+        end = graph_indptr[vertex + 1]
+        if end > start:
+            advise_rows(graph_indices, start, end - start, page_size)
 
 
 @numba.njit(inline="always", fastmath=True)
@@ -345,6 +375,8 @@ def _search_one(
     adjacency_lines,
     route_centroids,
     route_bias,
+    hints,
+    page_size,
 ):
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
@@ -362,6 +394,9 @@ def _search_one(
                 tree_current_query, tree_num, tree_hyperplanes, tree_offsets,
                 tree_children, rng_state,
             )
+            if hints[HINT_ROWS]:
+                for j in range(leaf_start, leaf_end):
+                    advise_rows(data, tree_indices[tree_num, j], 1, page_size)
             for j in range(leaf_start, leaf_end):
                 candidate = tree_indices[tree_num, j]
                 if check_and_mark_visited(visited, candidate) == 0:
@@ -377,6 +412,10 @@ def _search_one(
             tree_current_query, rng_state, leaf_bounds, tree_hyperplanes,
             tree_offsets, tree_children, tree_leaf_budget, first_tree,
         )
+        if hints[HINT_ROWS]:
+            for leaf_num in range(leaf_count):
+                for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
+                    advise_rows(data, tree_indices[first_tree, j], 1, page_size)
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
                 candidate = tree_indices[first_tree, j]
@@ -422,6 +461,8 @@ def _search_one(
             _prefetch_neighbours(
                 adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
             )
+        if hints[HINT_GRAPH] and n_seeds > 0:
+            _advise_neighbours(adjacency, graph_indptr, graph_indices, seed_i[0], page_size)
         # Gather the unvisited neighbours first, prefetching their vectors, then
         # compare them four at a time. They are considered in their original
         # order, so the search path is unchanged.
@@ -438,6 +479,8 @@ def _search_one(
                 n_pending += 1
                 if prefetch_lines > 0:
                     prefetch_row(data, candidate, prefetch_lines)
+                if hints[HINT_ROWS]:
+                    advise_rows(data, candidate, 1, page_size)
 
         r = 0
         if kernel != KERNEL_PROXY_IP_QUERY:
@@ -536,6 +579,7 @@ def _search_dense_serial(
             tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
             prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
+            index.hints, index.page_size,
         )
     return result
 
@@ -615,6 +659,7 @@ def search_dense_parallel(
             tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
             prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
+            index.hints, index.page_size,
         )
     return result
 
@@ -624,7 +669,7 @@ def _new_search_index(
     data, adjacency, graph_indptr, graph_indices, tree_hyperplanes, tree_offsets,
     tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
     normalize_query, tree_normalize_query, kernel, prefetch_lines,
-    adjacency_lines, route_centroids, route_bias,
+    adjacency_lines, route_centroids, route_bias, hints, page_size,
 ):
     # Constructing the structref in a cached function avoids compiling its
     # constructor in every process.
@@ -632,7 +677,7 @@ def _new_search_index(
         data, adjacency, graph_indptr, graph_indices, tree_hyperplanes, tree_offsets,
         tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
         normalize_query, tree_normalize_query, kernel, prefetch_lines,
-        adjacency_lines, route_centroids, route_bias,
+        adjacency_lines, route_centroids, route_bias, hints, page_size,
     )
 
 
@@ -777,7 +822,8 @@ def make_cached_search_function(
 
     Returns a callable with the dense search closure's interface,
     ``search(query_points, tree_query_points, query_inv_norms, result, k,
-    epsilon, visited, query_is_normalized, rng_state) -> result``.
+    epsilon, visited, query_is_normalized, rng_state) -> result``. Its
+    ``hints`` attribute (see ``HINT_ROWS``) switches read-ahead hints on and off.
 
     With ``route_centroids`` (one row per tree) and ``route_bias``, the forest
     is routed: a search starts from the tree of the centroid nearest the query
@@ -802,6 +848,7 @@ def make_cached_search_function(
     adjacency, graph_indptr, graph_indices, adjacency_lines = graph_arrays(
         indptr, indices, graph_layout, adjacency_lines
     )
+    hints, page_size = default_hints()
     index = _new_search_index(
         _readonly(data, np.float32),
         _readonly(adjacency, np.int32),
@@ -822,6 +869,8 @@ def make_cached_search_function(
         np.int64(adjacency_lines),
         _readonly(route_centroids, np.float32),
         _readonly(route_bias, np.float32),
+        hints,
+        page_size,
     )
     signature = (
         numba.typeof(index),  # index arrays and settings
@@ -850,7 +899,9 @@ def make_cached_search_function(
         # callers must pass C-contiguous 2-D float32 queries and a result heap
         # from make_heap, as query() does; the visited set and rng state belong
         # to the index.
-        return functools.partial(entry_point, index)
+        search = functools.partial(entry_point, index)
+        search.hints = hints
+        return search
 
     float32 = np.float32
 
@@ -866,6 +917,7 @@ def make_cached_search_function(
             result, k, epsilon, visited, bool(query_is_normalized), rng_state,
         )
 
+    search.hints = hints
     return search
 
 

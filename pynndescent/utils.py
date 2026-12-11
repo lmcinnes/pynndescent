@@ -2,6 +2,7 @@
 #
 # License: BSD 2 clause
 
+import sys
 import time
 
 import numba
@@ -101,6 +102,54 @@ def prefetch_element(typingctx, data, row, col):
         return context.get_dummy_value()
 
     return _nb_types.void(data, row, col), codegen
+
+
+MADV_WILLNEED = 3  # the same on Linux and macOS
+_HAS_MADVISE = not sys.platform.startswith("win")
+
+
+@_nb_intrinsic
+def madvise_willneed(typingctx, address, length):
+    """Ask the system to start reading ``length`` bytes from the page-aligned
+    ``address`` of a memory-mapped file (``madvise(MADV_WILLNEED)``), without
+    waiting for them. Does nothing on Windows."""
+    if not isinstance(address, _nb_types.Integer) or not isinstance(
+        length, _nb_types.Integer
+    ):
+        return None
+
+    def codegen(context, builder, sig, args):
+        from numba.core import cgutils
+
+        if _HAS_MADVISE:
+            int8_pointer = _llvm_ir.IntType(8).as_pointer()
+            size_type = context.get_value_type(_nb_types.uintp)
+            int32 = _llvm_ir.IntType(32)
+            function_type = _llvm_ir.FunctionType(
+                int32, [int8_pointer, size_type, int32]
+            )
+            madvise = cgutils.get_or_insert_function(
+                builder.module, function_type, "madvise"
+            )
+            pointer = builder.inttoptr(
+                context.cast(builder, args[0], sig.args[0], _nb_types.uintp),
+                int8_pointer,
+            )
+            size = context.cast(builder, args[1], sig.args[1], _nb_types.uintp)
+            builder.call(madvise, [pointer, size, int32(MADV_WILLNEED)])
+        return context.get_dummy_value()
+
+    return _nb_types.void(address, length), codegen
+
+
+@numba.njit(inline="always")
+def advise_rows(array, row, n_rows, page_size):
+    """``madvise_willneed`` the pages of ``array[row:row + n_rows]`` (a C array
+    whose rows are ``array.strides[0]`` bytes apart)."""
+    row_bytes = array.strides[0]
+    start = array.ctypes.data + row * row_bytes
+    page = start - start % page_size
+    madvise_willneed(page, start + n_rows * row_bytes - page)
 
 
 @_nb_intrinsic

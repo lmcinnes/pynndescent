@@ -71,6 +71,11 @@ from pynndescent.search import (
     _tree_spill_leaves,
     _neighbour_range,
     _prefetch_neighbours,
+    _advise_neighbours,
+    HINT_CODES,
+    HINT_GRAPH,
+    HINT_ROWS,
+    default_hints,
     graph_arrays,
     route_arrays,
     default_prefetch_lines,
@@ -78,6 +83,7 @@ from pynndescent.search import (
 )
 from pynndescent.utils import (
     _deheap_rows_inplace,
+    advise_rows,
     check_and_mark_visited,
     float16_bits_as_float32,
     prefetch_element,
@@ -316,6 +322,8 @@ _FIELDS = [
     "mips_norm2",
     "route_centroids",
     "route_bias",
+    "hints",
+    "page_size",
 ]
 structref.define_proxy(QuantizedSearchIndex, QuantizedSearchIndexType, _FIELDS)
 
@@ -328,7 +336,7 @@ def _new_quantized_search_index(
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
     n_neighbors, min_distance, normalize_query, tree_normalize_query,
     prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
-    route_centroids, route_bias,
+    route_centroids, route_bias, hints, page_size,
 ):
     return QuantizedSearchIndex(
         codes, data, rerank16, rerank_scale, rerank_half, projection8,
@@ -337,7 +345,7 @@ def _new_quantized_search_index(
         tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
         n_neighbors, min_distance, normalize_query, tree_normalize_query,
         prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
-        route_centroids, route_bias,
+        route_centroids, route_bias, hints, page_size,
     )
 
 
@@ -800,6 +808,7 @@ def _search_codes(
     rng_state, codes, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
     bits, prefetch_lines, adjacency_lines, integer, route_centroids, route_bias,
+    hints, page_size,
 ):
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
@@ -815,6 +824,9 @@ def _search_codes(
                 tree_current_query, tree_num, tree_hyperplanes, tree_offsets, tree_children,
                 rng_state,
             )
+            if hints[HINT_CODES]:
+                for j in range(leaf_start, leaf_end):
+                    advise_rows(codes, tree_indices[tree_num, j], 1, page_size)
             for j in range(leaf_start, leaf_end):
                 candidate = tree_indices[tree_num, j]
                 if check_and_mark_visited(visited, candidate) == 0:
@@ -830,6 +842,10 @@ def _search_codes(
             tree_current_query, rng_state, leaf_bounds, tree_hyperplanes, tree_offsets,
             tree_children, tree_leaf_budget, first_tree,
         )
+        if hints[HINT_CODES]:
+            for leaf_num in range(leaf_count):
+                for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
+                    advise_rows(codes, tree_indices[first_tree, j], 1, page_size)
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
                 candidate = tree_indices[first_tree, j]
@@ -862,6 +878,8 @@ def _search_codes(
             _prefetch_neighbours(
                 adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
             )
+        if hints[HINT_GRAPH] and n_seeds > 0:
+            _advise_neighbours(adjacency, graph_indptr, graph_indices, seed_i[0], page_size)
         n_pending = 0
         row, row_start, row_end = _neighbour_range(
             adjacency, graph_indptr, graph_indices, vertex
@@ -875,6 +893,8 @@ def _search_codes(
                 n_pending += 1
                 if prefetch_lines > 0:
                     _prefetch_code(integer, state, codes, candidate, prefetch_lines)
+                if hints[HINT_CODES]:
+                    advise_rows(codes, candidate, 1, page_size)
 
         r = 0
         while r + 4 <= n_pending:
@@ -1072,7 +1092,7 @@ def _search_quantized_serial(
             index.tree_indices, index.n_search_trees, index.tree_leaf_budget,
             index.n_neighbors, index.min_distance, kernel, bits,
             index.prefetch_lines, index.adjacency_lines, integer,
-            index.route_centroids, index.route_bias,
+            index.route_centroids, index.route_bias, index.hints, index.page_size,
         )
         # Keep the best rerank_width candidates (by code distance), then rerank.
         n_valid = 0
@@ -1087,6 +1107,12 @@ def _search_quantized_serial(
             best = cand_indices[:n_valid][order[:rerank_width]].copy()
             cand_indices[:rerank_width] = best
             n_rerank = rerank_width
+        if index.hints[HINT_ROWS]:
+            for j in range(n_rerank):
+                if index.rerank_half:
+                    advise_rows(index.rerank16, cand_indices[j], 1, index.page_size)
+                else:
+                    advise_rows(data, cand_indices[j], 1, index.page_size)
         if index.rerank_half:
             _rerank_half(
                 current_query, cand_indices, n_rerank, index.rerank16, index.rerank_scale,
@@ -1338,6 +1364,7 @@ def make_quantized_search_function(
     adjacency, graph_indptr, graph_indices, adjacency_lines = graph_arrays(
         indptr, indices, graph_layout, adjacency_lines
     )
+    hints, page_size = default_hints()
     if prefetch_lines is None:
         prefetch_lines = default_code_prefetch_lines(codes)
     if vertex_order is None:
@@ -1390,6 +1417,8 @@ def make_quantized_search_function(
         np.float32(mips_norm2),
         _readonly(route_centroids, np.float32),
         _readonly(route_bias, np.float32),
+        hints,
+        page_size,
     )
     signature = (
         numba.typeof(index),
@@ -1405,7 +1434,9 @@ def make_quantized_search_function(
     try:
         dispatcher.compile(signature)
         entry_point = dispatcher.overloads[signature].entry_point
-        return functools.partial(entry_point, index)
+        search = functools.partial(entry_point, index)
+        search.hints = hints
+        return search
     except (AttributeError, KeyError, TypeError):
         pass
 
@@ -1420,4 +1451,5 @@ def make_quantized_search_function(
             bool(query_is_normalized), rng_state,
         )
 
+    search.hints = hints
     return search

@@ -418,12 +418,31 @@ def test_global_index(blobs, tmp_path, metric):
         "vertex_order": "memory", "rows": "mapped",
     }
     # Whatever the budget puts in memory, the answers are the same.
-    for budget, rows_place, graph_place in ((0, "mapped", "mapped"), (10**12, "memory", "memory")):
+    for budget, rows_place, graph_place in (
+        (0, "mapped", "mapped"), (10**12, "memory", "memory")
+    ):
         other = GlobalIndex(wd, memory_budget=budget)
         assert other.placement["rows"] == rows_place
         assert other.placement["graph_indices"] == graph_place
         np.testing.assert_array_equal(other.query(queries, k=10, epsilon=0.2)[0], idx)
     assert GlobalIndex(wd, memory_budget=0).memory_bytes < index.memory_bytes
+    # Read-ahead hints for what is memory-mapped change nothing but speed; with
+    # "auto" they stay off while it is all cached, as these small files are.
+    assert index.prefetching == {"rows": False}
+    for prefetch in (True, False, "auto"):
+        other = GlobalIndex(wd, memory_budget=0, prefetch=prefetch, prefetch_check=100)
+        assert set(other.prefetching) == {"rows", "graph_indices"}
+        assert all(on == (prefetch is True) for on in other.prefetching.values())
+        np.testing.assert_array_equal(other.query(queries, k=10, epsilon=0.2)[0], idx)
+    single_hinted = GlobalIndex(
+        wd, memory_budget=0, prefetch=True, parallel_batch_queries=False
+    )
+    np.testing.assert_array_equal(
+        np.vstack([single_hinted.query(q, k=10, epsilon=0.2)[0] for q in queries[:50]]),
+        idx[:50],
+    )
+    with pytest.raises(ValueError, match="prefetch"):
+        GlobalIndex(wd, prefetch="always")
 
     # Further indexes on the same rows, searching codes.
     prepare_global(wd, name="sq8", index_kwds={"quantization": "sq8"})
@@ -431,8 +450,9 @@ def test_global_index(blobs, tmp_path, metric):
     assert sq8.placement["codes"] == "memory" and sq8.placement["rows"] == "mapped"
     sq_idx, _ = sq8.query(queries, k=10, epsilon=0.2)
     assert recall(sq_idx, truth) >= recall(ref_idx, truth) - 0.03
-    mapped = GlobalIndex(wd, name="sq8", memory_budget=0)
+    mapped = GlobalIndex(wd, name="sq8", memory_budget=0, prefetch=True)
     assert mapped.placement["codes"] == "mapped"
+    assert mapped.prefetching == {"rows": True, "codes": True, "graph_indices": True}
     np.testing.assert_array_equal(mapped.query(queries, k=10, epsilon=0.2)[0], sq_idx)
     # Codes of a projection (lossy on 16 features: compare like with like).
     sq4_kwds = {"quantization": "sq4", "quantization_dims": 8}
