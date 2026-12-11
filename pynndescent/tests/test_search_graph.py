@@ -269,7 +269,7 @@ def test_searches_leave_visited_clear(kwds, parallel):
     index.prepare()
     first = index.query(Q, k=10, epsilon=0.1)
     assert not index._visited.any()
-    n_sets = numba.get_num_threads() if parallel and not kwds else 1
+    n_sets = numba.get_num_threads() if parallel else 1
     assert index._visited.shape[0] == n_sets * (X.shape[0] // 8 + 1)
     # A wide search marks more vertices than the record holds.
     wide = index.query(Q[:3], k=10, epsilon=3.0)
@@ -280,3 +280,29 @@ def test_searches_leave_visited_clear(kwds, parallel):
     np.testing.assert_array_equal(singles, first[0])
     np.testing.assert_array_equal(index.query(Q, k=10, epsilon=0.1)[0], first[0])
     assert MARKED_CAPACITY < X.shape[0]
+
+
+@pytest.mark.parametrize(
+    "kwds",
+    [{"quantization": "sq8"}, {"quantization": "sq4"},
+     {"quantization": "sq8", "metric": "cosine"},
+     {"quantization": "sq8", "quantization_dims": 4},
+     {"quantization": "sq8", "metric": "dot"},
+     {"quantization": "sq4", "metric": "mips"}],
+)
+def test_parallel_quantized_batch_matches_serial(kwds):
+    from sklearn.datasets import make_blobs
+
+    from pynndescent import NNDescent
+
+    X, _ = make_blobs(6000, 12, centers=20, random_state=0)
+    X = X.astype(np.float32)
+    Q = X[:400] + 0.05
+    results = {}
+    for parallel in (False, True):
+        index = NNDescent(X, n_neighbors=10, random_state=1,
+                          parallel_batch_queries=parallel, **kwds)
+        results[parallel] = index.query(Q, k=10, epsilon=0.1)
+        assert not index._visited.any()
+    np.testing.assert_array_equal(results[True][0], results[False][0])
+    np.testing.assert_array_equal(results[True][1], results[False][1])

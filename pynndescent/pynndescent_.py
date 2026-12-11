@@ -3515,9 +3515,13 @@ class NNDescent:
             route_bias=getattr(self, "_route_bias", None),
             graph_layout=getattr(self, "_graph_layout", "padded"),
             code_statistics=getattr(self, "_sq_code_statistics", None),
+            parallel=self.parallel_batch_queries,
         )
         self._uses_cached_search = True
-        self._visited[:] = 0  # see _init_cached_search_function
+        # See _init_cached_search_function
+        self._visited = parallel_visited(
+            data.shape[0], numba.get_num_threads() if self.parallel_batch_queries else 1
+        )
         self._deheap_function = deheap_sort_serial
         self._fast_plan = None
         # Per-index decisions for _sq_query, made once: the search function, the
