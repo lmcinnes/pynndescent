@@ -209,8 +209,17 @@ def _prefetch_neighbours(adjacency, graph_indptr, graph_indices, vertex, n_lines
 # rerank, ``hints[HINT_CODES]`` the codes, ``hints[HINT_GRAPH]`` the neighbour
 # list it expands next (CSR graphs only). Hints cost a system call each, which
 # is wasted on what is in memory already, so they are off unless switched on.
-HINT_ROWS, HINT_CODES, HINT_GRAPH = 0, 1, 2
-N_HINTS = 3
+#
+# ``hints[HINT_BEAM]`` is not a hint but a setting of the search, kept with the
+# hints so that it too can be changed between calls: how many frontier vertices
+# it expands together (0 or 1: one, a best-first search). Expanding the best
+# few vertices still within the distance bound together, it gathers all their
+# unvisited neighbours, reads ahead for all of them at once and only then
+# scores them, so a search reading from disk waits once per group instead of
+# once per vertex. It expands vertices a best-first search might not, so
+# results change, usually towards higher recall for more work.
+HINT_ROWS, HINT_CODES, HINT_GRAPH, HINT_BEAM = 0, 1, 2, 3
+N_HINTS = 4
 
 
 def default_hints():
@@ -483,40 +492,59 @@ def _search_one(
     d_vertex = seed_d[0]
     vertex = seed_i[0]
     n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
-    pending = np.empty(adjacency.shape[1] + 4, dtype=np.int32)
+    beam = max(np.int64(1), np.int64(hints[HINT_BEAM]))
+    width = adjacency.shape[1]
+    pending = np.empty(beam * width + 4, dtype=np.int32)
     pending_d = np.empty(4, dtype=np.float32)
+    batch = np.empty(beam, dtype=np.int32)
 
     while d_vertex < distance_bound:
-        if n_seeds + adjacency.shape[1] > seed_d.shape[0]:
+        if n_seeds + beam * width > seed_d.shape[0]:
             seed_d, seed_i = _grow_seeds(
-                seed_d, seed_i, n_seeds, n_seeds + adjacency.shape[1]
+                seed_d, seed_i, n_seeds, n_seeds + beam * width
             )
+        # The vertices expanded together (see HINT_BEAM): this one, and the
+        # next best still within the bound.
+        batch[0] = vertex
+        n_batch = 1
+        while n_batch < beam and n_seeds > 0 and seed_d[0] < distance_bound:
+            batch[n_batch] = seed_i[0]
+            n_batch += 1
+            n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
         if adjacency_lines > 0 and n_seeds > 0:
             # The closest remaining candidate is likely expanded next: fetch its
             # neighbour list while this vertex is processed.
             _prefetch_neighbours(
                 adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
             )
-        if hints[HINT_GRAPH] and n_seeds > 0:
-            _advise_neighbours(adjacency, graph_indptr, graph_indices, seed_i[0], page_size)
+        if hints[HINT_GRAPH]:
+            if n_seeds > 0:
+                _advise_neighbours(
+                    adjacency, graph_indptr, graph_indices, seed_i[0], page_size
+                )
+            for b in range(1, n_batch):
+                _advise_neighbours(
+                    adjacency, graph_indptr, graph_indices, batch[b], page_size
+                )
         # Gather the unvisited neighbours first, prefetching their vectors, then
         # compare them four at a time. They are considered in their original
         # order, so the search path is unchanged.
         n_pending = 0
-        row, row_start, row_end = _neighbour_range(
-            adjacency, graph_indptr, graph_indices, vertex
-        )
-        for j in range(row_start, row_end):
-            candidate = row[j]
-            if candidate < 0:
-                break
-            if _visit(visited, candidate, marked):
-                pending[n_pending] = candidate
-                n_pending += 1
-                if prefetch_lines > 0:
-                    prefetch_row(data, candidate, prefetch_lines)
-                if hints[HINT_ROWS]:
-                    advise_rows(data, candidate, 1, page_size)
+        for b in range(n_batch):
+            row, row_start, row_end = _neighbour_range(
+                adjacency, graph_indptr, graph_indices, batch[b]
+            )
+            for j in range(row_start, row_end):
+                candidate = row[j]
+                if candidate < 0:
+                    break
+                if _visit(visited, candidate, marked):
+                    pending[n_pending] = candidate
+                    n_pending += 1
+                    if prefetch_lines > 0:
+                        prefetch_row(data, candidate, prefetch_lines)
+                    if hints[HINT_ROWS]:
+                        advise_rows(data, candidate, 1, page_size)
 
         r = 0
         if kernel != KERNEL_PROXY_IP_QUERY:

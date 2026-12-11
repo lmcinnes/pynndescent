@@ -918,6 +918,12 @@ class GlobalIndex:
         Queries between trials, with ``prefetch="auto"``.
     prefetch_trial: int (default 64)
         Queries in a trial, half with hints and half without.
+    beam_width: int (default 1)
+        Frontier vertices a search expands together (see
+        ``pynndescent.search.HINT_BEAM``): their reads from disk then overlap,
+        so a search waits once per group of vertices instead of once per
+        vertex. Changes the answers (a best-first search is 1), and costs some
+        extra work when what is read is cached.
 
     Attributes
     ----------
@@ -942,6 +948,7 @@ class GlobalIndex:
         prefetch="auto",
         prefetch_check=1000,
         prefetch_trial=64,
+        beam_width=1,
     ):
         from pynndescent import NNDescent
 
@@ -1033,7 +1040,7 @@ class GlobalIndex:
         self.index = NNDescent.__new__(NNDescent)
         self.index.__setstate__(state)
 
-        from pynndescent.search import HINT_CODES, HINT_GRAPH, HINT_ROWS
+        from pynndescent.search import HINT_BEAM, HINT_CODES, HINT_GRAPH, HINT_ROWS
 
         self.prefetch = prefetch
         self.prefetch_check = int(prefetch_check)
@@ -1052,6 +1059,8 @@ class GlobalIndex:
             self._start_trial()
         else:
             self._set_hints(list(self._hinted), bool(prefetch))
+        self.beam_width = int(min(max(beam_width, 1), 255))
+        self.index._search_function.hints[HINT_BEAM] = self.beam_width
 
     def _set_hints(self, parts, on):
         hints = self.index._search_function.hints

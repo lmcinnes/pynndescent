@@ -75,6 +75,7 @@ from pynndescent.search import (
     _clear_visited,
     MARKED_CAPACITY,
     _advise_neighbours,
+    HINT_BEAM,
     HINT_CODES,
     HINT_GRAPH,
     HINT_ROWS,
@@ -871,37 +872,55 @@ def _search_codes(
     d_vertex = seed_d[0]
     vertex = seed_i[0]
     n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
-    pending = np.empty(adjacency.shape[1] + 4, dtype=np.int32)
+    beam = max(np.int64(1), np.int64(hints[HINT_BEAM]))
+    width = adjacency.shape[1]
+    pending = np.empty(beam * width + 4, dtype=np.int32)
     pending_d = np.empty(4, dtype=np.float32)
+    batch = np.empty(beam, dtype=np.int32)
 
     while d_vertex < distance_bound:
-        if n_seeds + adjacency.shape[1] > seed_d.shape[0]:
+        if n_seeds + beam * width > seed_d.shape[0]:
             seed_d, seed_i = _grow_seeds(
-                seed_d, seed_i, n_seeds, n_seeds + adjacency.shape[1]
+                seed_d, seed_i, n_seeds, n_seeds + beam * width
             )
+        # The vertices expanded together (see search.HINT_BEAM).
+        batch[0] = vertex
+        n_batch = 1
+        while n_batch < beam and n_seeds > 0 and seed_d[0] < distance_bound:
+            batch[n_batch] = seed_i[0]
+            n_batch += 1
+            n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
         if adjacency_lines > 0 and n_seeds > 0:
             # The closest remaining candidate is likely expanded next: fetch its
             # neighbour list while this vertex is processed.
             _prefetch_neighbours(
                 adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
             )
-        if hints[HINT_GRAPH] and n_seeds > 0:
-            _advise_neighbours(adjacency, graph_indptr, graph_indices, seed_i[0], page_size)
+        if hints[HINT_GRAPH]:
+            if n_seeds > 0:
+                _advise_neighbours(
+                    adjacency, graph_indptr, graph_indices, seed_i[0], page_size
+                )
+            for b in range(1, n_batch):
+                _advise_neighbours(
+                    adjacency, graph_indptr, graph_indices, batch[b], page_size
+                )
         n_pending = 0
-        row, row_start, row_end = _neighbour_range(
-            adjacency, graph_indptr, graph_indices, vertex
-        )
-        for j in range(row_start, row_end):
-            candidate = row[j]
-            if candidate < 0:
-                break
-            if _visit(visited, candidate, marked):
-                pending[n_pending] = candidate
-                n_pending += 1
-                if prefetch_lines > 0:
-                    _prefetch_code(integer, state, codes, candidate, prefetch_lines)
-                if hints[HINT_CODES]:
-                    advise_rows(codes, candidate, 1, page_size)
+        for b in range(n_batch):
+            row, row_start, row_end = _neighbour_range(
+                adjacency, graph_indptr, graph_indices, batch[b]
+            )
+            for j in range(row_start, row_end):
+                candidate = row[j]
+                if candidate < 0:
+                    break
+                if _visit(visited, candidate, marked):
+                    pending[n_pending] = candidate
+                    n_pending += 1
+                    if prefetch_lines > 0:
+                        _prefetch_code(integer, state, codes, candidate, prefetch_lines)
+                    if hints[HINT_CODES]:
+                        advise_rows(codes, candidate, 1, page_size)
 
         r = 0
         while r + 4 <= n_pending:

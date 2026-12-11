@@ -443,6 +443,19 @@ def test_global_index(blobs, tmp_path, metric):
     )
     with pytest.raises(ValueError, match="prefetch"):
         GlobalIndex(wd, prefetch="always")
+    # Expanding several frontier vertices together changes the walk but finds
+    # at least as much, and does not depend on read-ahead or batching.
+    for budget in (None, 0):
+        wide = GlobalIndex(wd, memory_budget=budget, beam_width=4, prefetch=True)
+        assert wide.index._search_function.hints[3] == 4
+        w_idx, w_dist = wide.query(queries, k=10, epsilon=0.2)
+        assert recall(w_idx, truth) >= recall(idx, truth) - 0.01
+        w_single = GlobalIndex(wd, memory_budget=budget, beam_width=4,
+                               parallel_batch_queries=False)
+        np.testing.assert_array_equal(
+            np.vstack([w_single.query(q, k=10, epsilon=0.2)[0] for q in queries[:50]]),
+            w_idx[:50],
+        )
 
 
     # Further indexes on the same rows, searching codes.
@@ -451,6 +464,8 @@ def test_global_index(blobs, tmp_path, metric):
     assert sq8.placement["codes"] == "memory" and sq8.placement["rows"] == "mapped"
     sq_idx, _ = sq8.query(queries, k=10, epsilon=0.2)
     assert recall(sq_idx, truth) >= recall(ref_idx, truth) - 0.03
+    sq_wide, _ = GlobalIndex(wd, name="sq8", beam_width=4).query(queries, k=10, epsilon=0.2)
+    assert recall(sq_wide, truth) >= recall(sq_idx, truth) - 0.01
     mapped = GlobalIndex(wd, name="sq8", memory_budget=0, prefetch=True)
     assert mapped.placement["codes"] == "mapped"
     assert mapped.prefetching == {"rows": True, "codes": True, "graph_indices": True}
