@@ -680,11 +680,12 @@ def test_proxy_inner_product_query_orders_by_inner_product():
     )
 
 
-def test_nan_euclidean(spatial_data):
+def test_nan_euclidean():
     from sklearn.metrics.pairwise import nan_euclidean_distances
 
     rng = np.random.default_rng(42)
-    data = spatial_data.copy()
+    data = np.zeros((12, 20), dtype=np.float32)
+    data[:10] = rng.standard_normal(size=(10, 20), dtype=np.float32)
     mask = rng.random(data.shape) < 0.25
     data[mask] = np.nan
     # Ensure a pair with zero overlapping present coordinates
