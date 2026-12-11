@@ -841,9 +841,11 @@ def _npy_nbytes(path):
     return int(np.load(path, mmap_mode="r").nbytes)
 
 
-def _resident_fraction(array):
+def _resident_fraction(array, sample=1024, seed=None):
     """Fraction of the pages of a memory-mapped ``array`` that are in memory
-    (``mincore``), or None where that cannot be asked (Windows)."""
+    (``mincore`` of ``sample`` pages drawn at random: asking about every page of
+    a large file takes a long time), or None where that cannot be asked
+    (Windows)."""
     import ctypes
     import mmap
     import sys
@@ -853,12 +855,18 @@ def _resident_fraction(array):
     libc = ctypes.CDLL(None, use_errno=True)
     page = mmap.PAGESIZE
     start = array.ctypes.data - array.ctypes.data % page
-    length = array.ctypes.data + array.nbytes - start
-    n_pages = -(-length // page)
-    vec = ctypes.create_string_buffer(n_pages)
-    if libc.mincore(ctypes.c_void_p(start), ctypes.c_size_t(length), vec) != 0:
-        return None
-    return float(np.count_nonzero(np.frombuffer(vec.raw, dtype=np.uint8) & 1)) / n_pages
+    n_pages = -(-(array.ctypes.data + array.nbytes - start) // page)
+    rng = np.random.default_rng(seed)
+    pages = rng.choice(n_pages, sample, replace=False) if n_pages > sample else range(n_pages)
+    vec = ctypes.create_string_buffer(1)
+    resident = 0
+    count = 0
+    for p in pages:
+        if libc.mincore(ctypes.c_void_p(start + int(p) * page), ctypes.c_size_t(page), vec):
+            return None
+        resident += vec.raw[0] & 1
+        count += 1
+    return resident / count
 
 
 class GlobalIndex:
@@ -897,13 +905,19 @@ class GlobalIndex:
         Whether searches ask the system to read ahead (``madvise``) the rows,
         codes and graph rows they are about to use from memory-mapped parts, so
         that those reads overlap instead of following one another: on MSMARCO
-        this made searches whose rows were not cached about three times
-        faster. Each hint costs a system call, which slows searches by up to a
-        third when what they read is cached anyway, so with ``"auto"`` a part
-        gets hints only while less than 99% of it is in memory, checked every
-        ``prefetch_check`` queries. No effect on Windows.
+        this made searches whose rows were not cached two to three times
+        faster. But each hint costs a system call, which halves the speed of
+        searches whose reads are cached anyway, and which of the two a stream
+        of queries meets depends on the queries (similar queries reuse cached
+        rows) as much as on how much of the file is cached. With ``"auto"``,
+        parts at least 99% in memory get no hints; for the others, every
+        ``prefetch_check`` queries the next ``prefetch_trial`` queries alternate
+        between hints and none, and the faster per query is kept. No effect on
+        Windows.
     prefetch_check: int (default 1000)
-        Queries between checks of what is in memory, with ``prefetch="auto"``.
+        Queries between trials, with ``prefetch="auto"``.
+    prefetch_trial: int (default 64)
+        Queries in a trial, half with hints and half without.
 
     Attributes
     ----------
@@ -914,8 +928,8 @@ class GlobalIndex:
     memory_bytes: int
         Bytes of the index loaded into memory.
     prefetching: dict
-        The memory-mapped parts searches read ahead in ("rows", "codes",
-        "graph_indices"), each True or False.
+        For each memory-mapped part searched ("rows", "codes",
+        "graph_indices"), whether searches read ahead in it now.
     """
 
     def __init__(
@@ -927,6 +941,7 @@ class GlobalIndex:
         parallel_batch_queries=True,
         prefetch="auto",
         prefetch_check=1000,
+        prefetch_trial=64,
     ):
         from pynndescent import NNDescent
 
@@ -1022,6 +1037,7 @@ class GlobalIndex:
 
         self.prefetch = prefetch
         self.prefetch_check = int(prefetch_check)
+        self.prefetch_trial = max(2, int(prefetch_trial))
         self._hinted = {
             part: (hint, arrays[part])
             for part, hint in (
@@ -1029,23 +1045,57 @@ class GlobalIndex:
             )
             if self.placement.get(part) == "mapped"
         }
-        self._since_check = 0
-        self._update_prefetching()
+        self._candidates = []
+        self._trial = None
+        self.prefetching = {part: False for part in self._hinted}
+        if prefetch == "auto":
+            self._start_trial()
+        else:
+            self._set_hints(list(self._hinted), bool(prefetch))
 
-    def _update_prefetching(self):
-        """Switch the search's read-ahead hints on for the memory-mapped parts
-        that need them (see ``prefetch``)."""
+    def _set_hints(self, parts, on):
         hints = self.index._search_function.hints
-        self.prefetching = {}
-        for part, (hint, array) in self._hinted.items():
-            if self.prefetch == "auto":
-                resident = _resident_fraction(array)
-                on = resident is not None and resident < 0.99
-            else:
-                on = bool(self.prefetch)
-            hints[hint] = on
-            self.prefetching[part] = on
+        for part in self._hinted:
+            value = bool(on) and part in parts
+            hints[self._hinted[part][0]] = value
+            self.prefetching[part] = value
+
+    def _start_trial(self):
+        """With ``prefetch="auto"``: the parts that may need hints (those not
+        almost all in memory), and a trial of hints on them, if any."""
         self._since_check = 0
+        self._candidates = []
+        for part, (_, array) in self._hinted.items():
+            resident = _resident_fraction(array)
+            if resident is not None and resident < 0.99:
+                self._candidates.append(part)
+        self._trial = {True: [0.0, 0], False: [0.0, 0]} if self._candidates else None
+        self._set_hints(self._candidates, False)
+
+    def _search(self, Q, k, epsilon):
+        if self.prefetch != "auto" or not self._hinted:
+            return self.index.query(Q, k=k, epsilon=epsilon)
+        if self._trial is None:
+            self._since_check += Q.shape[0]
+            if self._since_check >= self.prefetch_check:
+                self._start_trial()
+            if self._trial is None:
+                return self.index.query(Q, k=k, epsilon=epsilon)
+        trial = self._trial
+        # Alternate, so that both settings meet the same conditions.
+        on = trial[True][1] <= trial[False][1]
+        self._set_hints(self._candidates, on)
+        t0 = time.perf_counter()
+        result = self.index.query(Q, k=k, epsilon=epsilon)
+        trial[on][0] += time.perf_counter() - t0
+        trial[on][1] += Q.shape[0]
+        half = self.prefetch_trial // 2
+        if trial[True][1] >= half and trial[False][1] >= half:
+            faster = trial[True][0] / trial[True][1] < trial[False][0] / trial[False][1]
+            self._set_hints(self._candidates, faster)
+            self._trial = None
+            self._since_check = 0
+        return result
 
     def query(self, queries, k=10, epsilon=0.1):
         """``(indices, distances)`` of the ``k`` approximate nearest rows of each
@@ -1057,11 +1107,7 @@ class GlobalIndex:
             raise ValueError(f"queries must have shape (n, {self.n_features})")
         if self.metric == "cosine":
             _normalize_rows(Q)
-        if self.prefetch == "auto" and self._hinted:
-            self._since_check += Q.shape[0]
-            if self._since_check >= self.prefetch_check:
-                self._update_prefetching()
-        idx, dist = self.index.query(Q, k=k, epsilon=epsilon)
+        idx, dist = self._search(Q, k, epsilon)
         dist = np.asarray(dist, dtype=np.float32)
         if self.metric == "cosine":
             dist = dist**2 / 2.0

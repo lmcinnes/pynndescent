@@ -444,6 +444,7 @@ def test_global_index(blobs, tmp_path, metric):
     with pytest.raises(ValueError, match="prefetch"):
         GlobalIndex(wd, prefetch="always")
 
+
     # Further indexes on the same rows, searching codes.
     prepare_global(wd, name="sq8", index_kwds={"quantization": "sq8"})
     sq8 = GlobalIndex(wd, name="sq8")
@@ -492,3 +493,30 @@ def test_global_index(blobs, tmp_path, metric):
         GlobalIndex(wd)
     with pytest.raises(ValueError, match="row_order"):
         prepare_global(wd, row_order="random")
+
+
+def test_global_index_prefetch_trials(blobs, tmp_path, monkeypatch):
+    """With prefetch="auto", parts not all in memory get a trial of hints on
+    and off, and keep the faster; the answers never change."""
+    import pynndescent.out_of_core_query as ooq
+
+    data, queries = blobs[:-300], blobs[-300:]
+    wd = str(tmp_path / "wd")
+    build_knn_graph(data, n_neighbors=15, n_clusters=16, spill=3, random_state=0,
+                    work_dir=wd)
+    ooq.prepare_global(wd)
+    ref, _ = ooq.GlobalIndex(wd).query(queries, k=10, epsilon=0.2)
+    monkeypatch.setattr(ooq, "_resident_fraction", lambda array: 0.0)
+    index = ooq.GlobalIndex(wd, memory_budget=0, parallel_batch_queries=False,
+                            prefetch_check=20, prefetch_trial=6)
+    assert set(index._candidates) == {"graph_indices", "rows"}
+    seen = []
+    out = []
+    for q in queries[:60]:
+        out.append(index.query(q, k=10, epsilon=0.2)[0])
+        seen.append(index._trial is None)
+    np.testing.assert_array_equal(np.vstack(out), ref[:60])
+    # A trial of 6 queries, then 20 without, then the next trial.
+    assert seen[:5] == [False] * 5 and seen[5] and all(seen[5:25]) and not seen[26]
+    settled = index.prefetching
+    assert settled["rows"] == settled["graph_indices"]
