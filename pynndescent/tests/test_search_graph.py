@@ -248,3 +248,35 @@ def test_seed_heap_pops_in_heapq_order():
         expected.append(heapq.heappop(reference))
     assert seed_d.shape[0] >= 256
     assert popped == expected
+
+
+@pytest.mark.parametrize("kwds", [{}, {"quantization": "sq8"}])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_searches_leave_visited_clear(kwds, parallel):
+    """Searches clear only what they marked (or everything, past the record's
+    capacity): the visited set is clear after every query, and answers do not
+    depend on what was searched before."""
+    from sklearn.datasets import make_blobs
+
+    from pynndescent import NNDescent
+    from pynndescent.search import MARKED_CAPACITY
+
+    X, _ = make_blobs(20000, 8, centers=20, random_state=0)
+    X = X.astype(np.float32)
+    Q = X[:100] + 0.05
+    index = NNDescent(X, n_neighbors=10, random_state=1,
+                      parallel_batch_queries=parallel, **kwds)
+    index.prepare()
+    first = index.query(Q, k=10, epsilon=0.1)
+    assert not index._visited.any()
+    n_sets = numba.get_num_threads() if parallel and not kwds else 1
+    assert index._visited.shape[0] == n_sets * (X.shape[0] // 8 + 1)
+    # A wide search marks more vertices than the record holds.
+    wide = index.query(Q[:3], k=10, epsilon=3.0)
+    assert not index._visited.any()
+    exact = np.argsort(((X[None, :, :] - Q[:3, None, :]) ** 2).sum(-1), axis=1)[:, :10]
+    assert np.mean([len(np.intersect1d(a, b)) for a, b in zip(wide[0], exact)]) > 9.5
+    singles = np.vstack([index.query(q[None], k=10, epsilon=0.1)[0] for q in Q])
+    np.testing.assert_array_equal(singles, first[0])
+    np.testing.assert_array_equal(index.query(Q, k=10, epsilon=0.1)[0], first[0])
+    assert MARKED_CAPACITY < X.shape[0]

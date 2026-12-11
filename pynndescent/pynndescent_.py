@@ -101,6 +101,7 @@ from pynndescent.query_sample import (
 from pynndescent.search import (
     _distance_bound,
     make_cached_search_function,
+    parallel_visited,
     deheap_sort_serial,
     deheap_sort_parallel,
 )
@@ -2187,6 +2188,12 @@ class NNDescent:
             graph_layout=getattr(self, "_graph_layout", "padded"),
         )
         self._uses_cached_search = True
+        # The cached search leaves the visited set clear after each query, and
+        # so needs it clear before the first (another search may have left it
+        # marked). A parallel batch search has one per thread.
+        self._visited = parallel_visited(
+            data.shape[0], numba.get_num_threads() if self.parallel_batch_queries else 1
+        )
         self._deheap_function = (
             deheap_sort_parallel if self.parallel_batch_queries else deheap_sort_serial
         )
@@ -3510,6 +3517,7 @@ class NNDescent:
             code_statistics=getattr(self, "_sq_code_statistics", None),
         )
         self._uses_cached_search = True
+        self._visited[:] = 0  # see _init_cached_search_function
         self._deheap_function = deheap_sort_serial
         self._fast_plan = None
         # Per-index decisions for _sq_query, made once: the search function, the

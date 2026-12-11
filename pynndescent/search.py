@@ -251,6 +251,39 @@ def _routed_trees(point, route_centroids, route_bias, n_search_trees):
     return best, best + 1
 
 
+# A search marks the vertices it has scored in a visited bitset (n / 8 bytes)
+# and leaves it clear when it returns, by clearing the bytes of the vertices it
+# marked, which it records (up to MARKED_CAPACITY of them; past that it clears
+# the whole bitset). Zeroing the bitset for every query instead costs n / 8
+# bytes of writes per query: 1 MB for 9 million rows, 125 MB for a billion.
+MARKED_CAPACITY = 8192
+
+
+@numba.njit(inline="always")
+def _visit(visited, candidate, marked):
+    """Mark ``candidate`` visited; True if it was not already. Newly marked
+    candidates are recorded in ``marked[1:]``, their count in ``marked[0]``."""
+    if check_and_mark_visited(visited, candidate) != 0:
+        return False
+    n = marked[0] + 1
+    if n < marked.shape[0]:
+        marked[n] = candidate
+    marked[0] = n
+    return True
+
+
+@numba.njit(inline="always")
+def _clear_visited(visited, marked):
+    """Clear what ``_visit`` marked, leaving ``visited`` all zero."""
+    n = marked[0]
+    if n >= marked.shape[0]:
+        visited[:] = 0
+    else:
+        for j in range(1, n + 1):
+            visited[marked[j] >> 3] = 0
+    marked[0] = 0
+
+
 # The seed (frontier) min-heap is held in a pair of arrays, ordered by
 # (distance, index) as heapq orders tuples, so the search visits vertices in
 # the same order heapq would; it avoids the reflected list's per-item overhead.
@@ -378,6 +411,8 @@ def _search_one(
     hints,
     page_size,
 ):
+    marked = np.empty(MARKED_CAPACITY, dtype=np.int32)
+    marked[0] = 0
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
     n_seeds = 0
@@ -399,7 +434,7 @@ def _search_one(
                     advise_rows(data, tree_indices[tree_num, j], 1, page_size)
             for j in range(leaf_start, leaf_end):
                 candidate = tree_indices[tree_num, j]
-                if check_and_mark_visited(visited, candidate) == 0:
+                if _visit(visited, candidate, marked):
                     d = np.float32(_distance(kernel, current_query, data[candidate], query_inv_norm))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     if n_seeds == seed_d.shape[0]:
@@ -419,7 +454,7 @@ def _search_one(
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
                 candidate = tree_indices[first_tree, j]
-                if check_and_mark_visited(visited, candidate) == 0:
+                if _visit(visited, candidate, marked):
                     d = np.float32(_distance(kernel, current_query, data[candidate], query_inv_norm))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     if n_seeds == seed_d.shape[0]:
@@ -432,7 +467,7 @@ def _search_one(
     if n_random_samples > 0:
         for j in range(n_random_samples):
             candidate = np.int32(np.abs(tau_rand_int(rng_state)) % data.shape[0])
-            if check_and_mark_visited(visited, candidate) == 0:
+            if _visit(visited, candidate, marked):
                 d = np.float32(_distance(kernel, current_query, data[candidate], query_inv_norm))
                 simple_heap_push(heap_priorities, heap_indices, d, candidate)
                 if n_seeds == seed_d.shape[0]:
@@ -440,6 +475,7 @@ def _search_one(
                 n_seeds = _seed_push(seed_d, seed_i, n_seeds, d, candidate)
 
     if n_seeds == 0:
+        _clear_visited(visited, marked)
         return
 
     # Graph search
@@ -474,7 +510,7 @@ def _search_one(
             candidate = row[j]
             if candidate < 0:
                 break
-            if check_and_mark_visited(visited, candidate) == 0:
+            if _visit(visited, candidate, marked):
                 pending[n_pending] = candidate
                 n_pending += 1
                 if prefetch_lines > 0:
@@ -512,6 +548,9 @@ def _search_one(
         d_vertex = seed_d[0]
         vertex = seed_i[0]
         n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
+
+    _clear_visited(visited, marked)
+
 
 
 @numba.njit(inline="always")
@@ -559,8 +598,8 @@ def _search_dense_serial(
     prefetch_lines = index.prefetch_lines
     adjacency_lines = index.adjacency_lines
     internal_rng_state = np.copy(rng_state)
+    # Each search leaves ``visited`` clear (see _clear_visited).
     for i in range(query_points.shape[0]):
-        visited[:] = 0
         heap_priorities = result[1][i]
         heap_indices = result[0][i]
         heap_priorities[:] = np.inf
@@ -638,29 +677,37 @@ def search_dense_parallel(
     adjacency_lines = index.adjacency_lines
     kernel = index.kernel
     internal_rng_state = np.copy(rng_state)
-    for i in numba.prange(query_points.shape[0]):
-        # Each query needs its own visited set when searched in parallel
-        visited_nodes = np.zeros_like(visited)
-        heap_priorities = result[1][i]
-        heap_indices = result[0][i]
-        heap_priorities[:] = np.inf
-        heap_indices[:] = -1
-        ok, current_query, tree_current_query = _prepare_queries(
-            i, query_points, tree_query_points, query_is_normalized,
-            normalize_query, tree_normalize_query,
-        )
-        if not ok:
-            continue
-        _search_one(
-            current_query, query_inv_norms[i], tree_current_query, heap_priorities,
-            heap_indices, k,
-            epsilon, visited_nodes, internal_rng_state, data, adjacency,
-            index.graph_indptr, index.graph_indices, tree_hyperplanes, tree_offsets,
-            tree_children, tree_indices,
-            n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
-            prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
-            index.hints, index.page_size,
-        )
+    # ``visited`` holds one visited set per thread, one after another (see
+    # parallel_visited); the queries are split into as many contiguous chunks,
+    # each searched with its own set, which its searches leave clear. (Asking
+    # numba for the number of threads here would stop the function being
+    # cached.)
+    n_queries = query_points.shape[0]
+    set_size = data.shape[0] // 8 + 1
+    n_chunks = min(n_queries, max(1, visited.shape[0] // set_size))
+    for chunk in numba.prange(n_chunks):
+        visited_nodes = visited[chunk * set_size : (chunk + 1) * set_size]
+        for i in range(chunk * n_queries // n_chunks, (chunk + 1) * n_queries // n_chunks):
+            heap_priorities = result[1][i]
+            heap_indices = result[0][i]
+            heap_priorities[:] = np.inf
+            heap_indices[:] = -1
+            ok, current_query, tree_current_query = _prepare_queries(
+                i, query_points, tree_query_points, query_is_normalized,
+                normalize_query, tree_normalize_query,
+            )
+            if not ok:
+                continue
+            _search_one(
+                current_query, query_inv_norms[i], tree_current_query, heap_priorities,
+                heap_indices, k,
+                epsilon, visited_nodes, internal_rng_state, data, adjacency,
+                index.graph_indptr, index.graph_indices, tree_hyperplanes, tree_offsets,
+                tree_children, tree_indices,
+                n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
+                prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
+                index.hints, index.page_size,
+            )
     return result
 
 
@@ -679,6 +726,12 @@ def _new_search_index(
         normalize_query, tree_normalize_query, kernel, prefetch_lines,
         adjacency_lines, route_centroids, route_bias, hints, page_size,
     )
+
+
+def parallel_visited(n_points, n_threads):
+    """The visited sets a parallel batch search uses: one of ``n_points // 8 +
+    1`` bytes per thread, in one array, all clear."""
+    return np.zeros(max(1, int(n_threads)) * (n_points // 8 + 1), dtype=np.uint8)
 
 
 def _readonly(array, dtype):

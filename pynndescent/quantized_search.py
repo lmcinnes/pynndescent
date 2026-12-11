@@ -71,6 +71,9 @@ from pynndescent.search import (
     _tree_spill_leaves,
     _neighbour_range,
     _prefetch_neighbours,
+    _visit,
+    _clear_visited,
+    MARKED_CAPACITY,
     _advise_neighbours,
     HINT_CODES,
     HINT_GRAPH,
@@ -84,7 +87,6 @@ from pynndescent.search import (
 from pynndescent.utils import (
     _deheap_rows_inplace,
     advise_rows,
-    check_and_mark_visited,
     float16_bits_as_float32,
     prefetch_element,
     prefetch_row,
@@ -810,6 +812,8 @@ def _search_codes(
     bits, prefetch_lines, adjacency_lines, integer, route_centroids, route_bias,
     hints, page_size,
 ):
+    marked = np.empty(MARKED_CAPACITY, dtype=np.int32)
+    marked[0] = 0
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
     n_seeds = 0
@@ -829,7 +833,7 @@ def _search_codes(
                     advise_rows(codes, tree_indices[tree_num, j], 1, page_size)
             for j in range(leaf_start, leaf_end):
                 candidate = tree_indices[tree_num, j]
-                if check_and_mark_visited(visited, candidate) == 0:
+                if _visit(visited, candidate, marked):
                     d = np.float32(_code_distance(kernel, bits, integer, state, codes, candidate))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     if n_seeds == seed_d.shape[0]:
@@ -849,7 +853,7 @@ def _search_codes(
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
                 candidate = tree_indices[first_tree, j]
-                if check_and_mark_visited(visited, candidate) == 0:
+                if _visit(visited, candidate, marked):
                     d = np.float32(_code_distance(kernel, bits, integer, state, codes, candidate))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     if n_seeds == seed_d.shape[0]:
@@ -858,6 +862,7 @@ def _search_codes(
                     n_initial_points += 1
 
     if n_seeds == 0:
+        _clear_visited(visited, marked)
         return
 
     distance_bound = _distance_bound(heap_priorities, heap_indices, epsilon, min_distance)
@@ -888,7 +893,7 @@ def _search_codes(
             candidate = row[j]
             if candidate < 0:
                 break
-            if check_and_mark_visited(visited, candidate) == 0:
+            if _visit(visited, candidate, marked):
                 pending[n_pending] = candidate
                 n_pending += 1
                 if prefetch_lines > 0:
@@ -925,6 +930,9 @@ def _search_codes(
         d_vertex = seed_d[0]
         vertex = seed_i[0]
         n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
+
+    _clear_visited(visited, marked)
+
 
 
 @numba.njit(inline="always", fastmath=True)
@@ -1052,8 +1060,8 @@ def _search_quantized_serial(
     data = index.data
     internal_rng_state = np.copy(rng_state)
     n_candidates = candidates[0].shape[1]
+    # Each search leaves ``visited`` clear (see search._clear_visited).
     for i in range(query_points.shape[0]):
-        visited[:] = 0
         cand_priorities = candidates[1][i]
         cand_indices = candidates[0][i]
         cand_priorities[:] = np.inf
