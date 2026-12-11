@@ -4,16 +4,18 @@ Two ways to search the rows of a :func:`~pynndescent.out_of_core.build_knn_graph
 run:
 
 * *The global graph* (:func:`prepare_global`, :class:`GlobalIndex`): one search
-  index over all rows, made from the build's final k-NN graph, with the rows
-  memory-mapped from disk. One graph walk per query, and recall is not capped by
-  routing. Searches start from the tree of the query's nearest cluster: the
+  index over all rows, made from the build's final k-NN graph and saved as
+  files (rows, graph, trees, and codes with ``quantization``), which a
+  :class:`GlobalIndex` loads into memory as far as its memory budget allows
+  and memory-maps beyond it. One graph walk per query, and recall is not capped
+  by routing. Searches start from the tree of the query's nearest cluster: the
   partition still routes, but only to pick a starting point. This is the better
   choice on one machine: on MSMARCO (8.8M x 1024, rows cached) it answered
-  single queries 5-7 times faster than the partition at the same recall, in
-  2.2 GB against 30, and its rows take a third of the disk (the partition stores
-  each row once per cluster it was assigned to). With
-  ``index_kwds={"quantization": "sq8"}`` the search runs on 8-bit codes held in
-  memory and only the rerank reads rows, so it stays fast with the rows uncached.
+  single queries 5-7 times faster than the partition at the same recall, in a
+  small fraction of the memory, and its rows take a third of the disk (the
+  partition stores each row once per cluster it was assigned to). With
+  ``index_kwds={"quantization": "sq8"}`` (or ``"sq4"``) the search runs on codes
+  and only the rerank reads rows, so it stays fast with the rows uncached.
 * *The partition* (:func:`query_partitions`, :class:`PartitionIndex`): each
   cluster searched on its own, as when clusters live on different machines.
 
@@ -351,11 +353,39 @@ def query_partitions(
     return idx, dist
 
 
-def _global_paths(wd, name):
-    return wd.sub("global", "rows.npy"), wd.sub("global", f"{name}.pkl")
+class _CSRGraph:
+    """A search graph as CSR arrays, int64 ``indptr`` and int32 ``indices``,
+    either of them possibly memory-mapped. A global index searches these arrays
+    as they are (``graph_layout="csr"``); a scipy sparse array would copy them
+    and widen the indices to int64."""
+
+    def __init__(self, indptr, indices):
+        self.indptr = indptr
+        self.indices = indices
+        n = indptr.shape[0] - 1
+        self.shape = (n, n)
 
 
 ENTRIES = ("routed", "sample", "tree")
+ROW_ORDERS = ("rcm", "cluster")
+
+_TREE_FILES = ("hyperplanes", "offsets", "children", "indices")
+
+
+def _global_dir(wd, name):
+    return wd.sub("global", name)
+
+
+def _read_spec(path):
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def _write_spec(path, spec):
+    with open(path, "w") as f:
+        json.dump(spec, f)
 
 
 def _entry_forest(index, entry, degrees, bounds, entry_sample, seed, verbose=False):
@@ -418,11 +448,11 @@ def _init_global_search_graph(
 ):
     """The search graph and search trees of ``index``, as ``prepare()`` builds
     them, but with the rows left where they are: ``prepare()`` would reorder
-    them in memory, and the rows of a global index are on disk, already in
-    cluster order (which serves the same purpose). Returns the clusters of a
-    routed forest's trees (see :func:`_entry_forest`)."""
+    them in memory, and the rows of a global index are on disk, already ordered
+    so that graph neighbours sit close together (which serves the same purpose).
+    The graph is kept as CSR arrays (see :class:`_CSRGraph`). Returns the
+    clusters of a routed forest's trees (see :func:`_entry_forest`)."""
     import numba
-    from scipy.sparse import csr_array
 
     from pynndescent.pynndescent_ import FLOAT32_EPS, diversify_squared_euclidean
     from pynndescent.rp_trees import compute_global_degrees
@@ -453,15 +483,206 @@ def _init_global_search_graph(
             print(ts(), "global index: search graph")
         indptr, indices, index._min_distance = build_search_graph(rows, dists, max_degree)
         del rows, dists
-        n = data.shape[0]
-        index._search_graph = csr_array(
-            (np.ones(indices.shape[0], dtype=np.uint8), indices, indptr), shape=(n, n)
+        index._search_graph = _CSRGraph(
+            np.ascontiguousarray(indptr, dtype=np.int64),
+            np.ascontiguousarray(indices, dtype=np.int32),
         )
-        index._search_graph.has_sorted_indices = True
-        index._visited = np.zeros(n // 8 + 1, dtype=np.uint8)
+        index._visited = np.zeros(data.shape[0] // 8 + 1, dtype=np.uint8)
     finally:
         numba.set_num_threads(n_threads)
     return clusters
+
+
+def _cluster_rcm_order(order, bounds, g_idx, verbose=False):
+    """``order`` with each cluster's rows (``order[bounds[j]:bounds[j+1]]``)
+    reordered by reverse Cuthill-McKee on the cluster's part of the k-NN graph
+    ``g_idx`` (rows and neighbours by build row id), so that rows a search reads
+    together tend to share disk blocks."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import reverse_cuthill_mckee
+
+    t0 = time.time()
+    position = np.empty(order.shape[0], dtype=np.int64)
+    position[order] = np.arange(order.shape[0])
+    out = order.copy()
+    for j in range(bounds.shape[0] - 1):
+        a, b = int(bounds[j]), int(bounds[j + 1])
+        m = b - a
+        if m < 3:
+            continue
+        ids = order[a:b]
+        nb = np.asarray(g_idx[np.sort(ids)])[np.argsort(np.argsort(ids))]
+        local = np.where(nb >= 0, position[np.maximum(nb, 0)] - a, -1).ravel()
+        keep = (local >= 0) & (local < m)
+        src = np.repeat(np.arange(m), nb.shape[1])[keep]
+        adj = csr_matrix(
+            (np.ones(src.shape[0], dtype=np.int8), (src, local[keep])), shape=(m, m)
+        )
+        perm = reverse_cuthill_mckee((adj + adj.T).tocsr(), symmetric_mode=True)
+        out[a:b] = ids[perm]
+    if verbose:
+        print(ts(), f"global rows: RCM order within clusters ({time.time() - t0:.1f}s)")
+    return out
+
+
+def _prepare_rows(wd, config, graph_name, row_order, verbose=False):
+    """Write the rows of a global index, once, to ``work_dir/global/rows.npy``
+    and their build row ids to ``global/order.npy``; return ``(order, bounds)``.
+
+    Rows are grouped by their first cluster (``bounds[j]:bounds[j+1]`` are
+    cluster j's), each from that cluster's shard (so cosine rows are already
+    normalized). Within a cluster they are in build id order (``"cluster"``) or
+    in reverse Cuthill-McKee order of the k-NN graph (``"rcm"``)."""
+    if row_order not in ROW_ORDERS:
+        raise ValueError(f"row_order must be one of {ROW_ORDERS}, got {row_order!r}")
+    N, d = config["n_rows"], config["n_features"]
+    primary = np.asarray(np.load(wd.sub("labels.npy"), mmap_mode="r")[:, 0])
+    counts = np.bincount(primary, minlength=config["n_clusters"])
+    bounds = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    order_path = wd.sub("global", "order.npy")
+    spec = {"graph": graph_name, "row_order": row_order}
+    spec_path = wd.sub("global", "rows.spec.json")
+    if wd.is_done("global/rows") and _read_spec(spec_path) == spec:
+        return np.load(order_path), bounds
+    wd.clear("global/rows")
+    t0 = time.time()
+    order = np.argsort(primary, kind="stable").astype(np.int32)
+    if row_order == "rcm":
+        g_idx = np.load(wd.sub(f"{graph_name}_idx.npy"), mmap_mode="r")
+        order = _cluster_rcm_order(order, bounds, g_idx, verbose)
+    position = np.empty(N, dtype=np.int64)
+    position[order] = np.arange(N)
+    rows_path = wd.sub("global", "rows.npy")
+    out = np.lib.format.open_memmap(rows_path, mode="w+", dtype=np.float32, shape=(N, d))
+    for j in range(bounds.shape[0] - 1):
+        a, b = int(bounds[j]), int(bounds[j + 1])
+        if b == a:
+            continue
+        ids, vecs = _load_shard(wd, j, d)
+        mine = primary[ids] == j
+        local = position[ids[mine]] - a
+        covered = np.zeros(b - a, dtype=bool)
+        covered[local] = True
+        if local.shape[0] != b - a or not covered.all():
+            raise RuntimeError(f"shard {j} does not hold each of its first-cluster rows once")
+        block = np.empty((b - a, d), dtype=np.float32)
+        block[local] = vecs[mine]
+        out[a:b] = block
+        del ids, vecs, block
+    out.flush()
+    del out
+    np.save(order_path, order)
+    _write_spec(spec_path, spec)
+    wd.mark_done("global/rows")
+    if verbose:
+        print(ts(), f"global rows written ({time.time() - t0:.1f}s)")
+    return order, bounds
+
+
+def _write_codes(index, rows, path, verbose=False, block=65536):
+    """Fit ``index``'s scalar quantizer (and projection) and write the codes of
+    ``rows``, block by block, to ``path``; set them on the index, memory-mapped.
+
+    The fit is the index's own (``_init_sq_search_function``), made without
+    holding the rows or the codes in memory: the projection and clipped ranges
+    are fitted on a sample, full ranges in a pass over the rows. Rows are padded
+    and aligned as the integer-query search wants them, and their statistics
+    saved, so loading the codes never reads them all."""
+    from pynndescent.integer_dot import CODE_ALIGNMENT
+    from pynndescent.kernels import select_kernel
+    from pynndescent.quantized_search import (
+        compute_code_statistics,
+        encode,
+        fit_pca_projection,
+        fit_scalar_quantizer,
+        project_rows,
+        quantizer_from_ranges,
+    )
+
+    t0 = time.time()
+    bits = 8 if index.quantization == "sq8" else 4
+    seed = int(index.rng_state[0]) & 0x7FFFFFFF
+    N = rows.shape[0]
+    projection = None
+    if index.quantization_dims is not None:
+        projection = fit_pca_projection(rows, index.quantization_dims, random_state=seed)
+
+    def encoded(a, b):
+        x = np.asarray(rows[a:b], dtype=np.float32)
+        return x if projection is None else project_rows(x, *projection)
+
+    clip = getattr(index, "_sq_clip_quantile", index._sq_clip_quantiles[bits])
+    if clip:
+        rng = np.random.default_rng(seed)
+        sample = np.sort(rng.choice(N, min(N, 100_000), replace=False))
+        x = np.asarray(rows[sample], dtype=np.float32)
+        x = x if projection is None else project_rows(x, *projection)
+        offsets, scales = fit_scalar_quantizer(
+            x, bits, sample_size=x.shape[0], clip_quantile=clip, random_state=seed
+        )
+    else:
+        lo = hi = None
+        for a in range(0, N, block):
+            x = encoded(a, a + block)
+            lo = x.min(axis=0) if lo is None else np.minimum(lo, x.min(axis=0))
+            hi = x.max(axis=0) if hi is None else np.maximum(hi, x.max(axis=0))
+        offsets, scales = quantizer_from_ranges(lo, hi, bits)
+    dims = offsets.shape[0]
+    width = dims if bits == 8 else (dims + 1) // 2
+    aligned = getattr(index, "_sq_integer_query", False) or getattr(
+        index, "_sq_align_codes", False
+    )
+    if aligned:
+        width = -(-width // CODE_ALIGNMENT) * CODE_ALIGNMENT
+    codes = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint8, shape=(N, width))
+    for a in range(0, N, block):
+        c = encode(encoded(a, a + block), offsets, scales, bits)
+        codes[a : a + c.shape[0], : c.shape[1]] = c
+        if c.shape[1] < width:
+            codes[a : a + c.shape[0], c.shape[1] :] = 0
+    codes.flush()
+    del codes
+    codes = np.asarray(np.load(path, mmap_mode="r"))
+    index._sq_codes = codes
+    index._sq_offsets, index._sq_scales = offsets, scales
+    index._sq_projection = projection
+    if aligned:
+        kernel = select_kernel(index._distance_func, rows)
+        index._sq_code_statistics = compute_code_statistics(codes, scales, bits, kernel)
+    if verbose:
+        print(ts(), f"global index: {index.quantization} codes written ({time.time() - t0:.1f}s)")
+
+
+def _save_global_index(index, out_dir):
+    """Save a prepared global index to ``out_dir``: its large arrays as ``.npy``
+    files (the graph, the trees concatenated, the codes and their statistics),
+    and the rest of its state, small, as ``state.pkl``. The rows and their
+    order are the work directory's (``global/rows.npy``, ``global/order.npy``)."""
+    state = index.__getstate__()
+    graph = state.pop("_search_graph")
+    np.save(os.path.join(out_dir, "graph_indptr.npy"), graph.indptr)
+    np.save(os.path.join(out_dir, "graph_indices.npy"), graph.indices)
+    forest = state.pop("_search_forest")
+    node_counts = [np.asarray(tree[2]).shape[0] for tree in forest]
+    point_counts = [np.asarray(tree[3]).shape[0] for tree in forest]
+    bounds = np.zeros((len(forest) + 1, 2), dtype=np.int64)
+    bounds[1:, 0] = np.cumsum(node_counts)
+    bounds[1:, 1] = np.cumsum(point_counts)
+    np.save(os.path.join(out_dir, "tree_bounds.npy"), bounds)
+    np.save(os.path.join(out_dir, "tree_leaf_sizes.npy"), np.array([t[4] for t in forest]))
+    for f, name in enumerate(_TREE_FILES):
+        np.save(
+            os.path.join(out_dir, f"tree_{name}.npy"),
+            np.concatenate([np.asarray(tree[f]) for tree in forest]),
+        )
+    stats = state.pop("_sq_code_statistics", None)
+    if stats is not None:
+        np.save(os.path.join(out_dir, "code_means.npy"), stats[0])
+        np.save(os.path.join(out_dir, "code_norms.npy"), stats[1])
+    for key in ("_raw_data", "_vertex_order", "_visited", "_sq_codes", "_neighbor_graph"):
+        state.pop(key, None)
+    with open(os.path.join(out_dir, "state.pkl"), "wb") as f:
+        pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def prepare_global(
@@ -469,6 +690,7 @@ def prepare_global(
     name="index",
     entry="routed",
     entry_sample=0.05,
+    row_order="rcm",
     n_jobs=-1,
     index_kwds=None,
     verbose=False,
@@ -478,14 +700,22 @@ def prepare_global(
     Searching one graph costs one graph walk per query, where searching the
     partition costs one walk per probed cluster, and recall is not capped by
     routing. The index is an ordinary :class:`NNDescent` search index (search
-    trees, diversified and symmetrised search graph) whose rows stay on disk:
+    trees, diversified and symmetrised search graph), saved as files that
+    :class:`GlobalIndex` loads into memory or memory-maps, as its memory budget
+    allows:
 
-    * the rows are written once to ``work_dir/global/rows.npy``, each from its
-      first cluster's shard (so cosine rows are already normalized), ordered by
-      that cluster, so graph neighbours sit close together on disk;
+    * the rows are written once to ``work_dir/global/rows.npy``, grouped by
+      their first cluster and ordered within it so that rows a search reads
+      together sit close together on disk (see ``row_order``); their build row
+      ids are in ``global/order.npy``. Indexes of any name share them;
     * the build's final k-NN graph is renumbered to that order, and the search
       graph and trees are built from it with the rows memory-mapped;
-    * the index is pickled without its rows to ``work_dir/global/{name}.pkl``.
+    * the index goes to ``work_dir/global/{name}/``: the search graph as CSR
+      arrays, the search trees, with ``quantization`` the codes (fitted and
+      written a block of rows at a time), and the rest of the index's state.
+
+    Nothing here holds the rows or the codes in memory; the peak is a few
+    copies of the k-NN graph.
 
     Searches start from the leaf of a search tree nearest the query. By default
     (``entry="routed"``) the partition routes: each query goes to its nearest
@@ -493,11 +723,6 @@ def prepare_global(
     sample of its rows, gives the starting points. One hub tree over all rows
     (``entry="tree"``, as an in-memory index has) takes several GB for millions
     of rows, as each of its nodes holds a dense hyperplane.
-
-    Memory is the graph and trees (and quantized codes, with
-    ``index_kwds={"quantization": "sq8"}``, which then answer the search and
-    leave only a rerank to the rows), plus whatever of the rows the operating
-    system keeps cached. Load the index with :class:`GlobalIndex`.
 
     Parameters
     ----------
@@ -512,10 +737,17 @@ def prepare_global(
     entry_sample: float (default 0.05)
         Fraction of each cluster's rows in its sample tree (``"routed"`` and
         ``"sample"``); at least four leaves' worth.
+    row_order: "rcm" or "cluster" (default "rcm")
+        Order of the rows within a cluster: reverse Cuthill-McKee on the
+        cluster's part of the k-NN graph, which puts graph neighbours in nearby
+        rows, or build id order (``"cluster"``). On MSMARCO a search reads
+        15-35% fewer disk blocks of codes and graph in RCM order. Changing it
+        rewrites the rows, and every index must then be prepared again.
     index_kwds: dict, optional
         Extra keyword arguments for the :class:`NNDescent` index, for instance
-        ``pruning_degree_multiplier``, ``search_tree_leaf_size`` or
-        ``quantization``.
+        ``pruning_degree_multiplier``, ``search_tree_leaf_size``,
+        ``quantization`` ("sq8" or "sq4": searches then run on the codes and
+        only the rerank reads rows) and ``quantization_dims``.
     """
     from pynndescent import NNDescent
 
@@ -527,48 +759,34 @@ def prepare_global(
     os.makedirs(wd.sub("global"), exist_ok=True)
     if entry not in ENTRIES:
         raise ValueError(f"entry must be one of {ENTRIES}")
+    kwds = dict(index_kwds or {})
+    kwds.pop("n_iters", None)
+    if kwds.get("quantization") not in (None, "sq8", "sq4"):
+        raise ValueError("a global index supports quantization None, 'sq8' or 'sq4'")
+    if kwds.get("rerank_precision", "float32") != "float32":
+        raise ValueError("a global index reranks from its float32 rows")
     spec = {
         "index_kwds": index_kwds or {},
         "graph": graph_name,
         "entry": entry,
         "entry_sample": float(entry_sample),
+        "row_order": row_order,
     }
     marker = f"global/{name}"
     spec_path = wd.sub("global", f"{name}.spec.json")
-    if os.path.exists(spec_path):
-        with open(spec_path) as f:
-            if json.load(f) != spec:
-                wd.clear(marker)
-    with open(spec_path, "w") as f:
-        json.dump(spec, f)
-    if wd.is_done(marker):
-        return
-    N, d = config["n_rows"], config["n_features"]
     t0 = time.time()
-
-    # Rows in order of their first cluster, then by id.
-    primary = np.asarray(np.load(wd.sub("labels.npy"), mmap_mode="r")[:, 0])
-    order = np.argsort(primary, kind="stable").astype(np.int32)
-    bounds = np.concatenate([[0], np.cumsum(np.bincount(primary, minlength=config["n_clusters"]))])
-    rows_path, state_path = _global_paths(wd, name)
-    if not wd.is_done("global/rows"):
-        out = np.lib.format.open_memmap(rows_path, mode="w+", dtype=np.float32, shape=(N, d))
-        for j in range(bounds.shape[0] - 1):
-            if bounds[j + 1] == bounds[j]:
-                continue
-            ids, vecs = _load_shard(wd, j, d)
-            mine = primary[ids] == j
-            if not np.array_equal(ids[mine], order[bounds[j] : bounds[j + 1]]):
-                raise RuntimeError(f"shard {j} does not hold its rows in id order")
-            out[bounds[j] : bounds[j + 1]] = vecs[mine]
-            del ids, vecs
-        out.flush()
-        del out
-        wd.mark_done("global/rows")
-        if verbose:
-            print(ts(), f"global index: rows written ({time.time() - t0:.1f}s)")
+    order, bounds = _prepare_rows(wd, config, graph_name, row_order, verbose)
+    if wd.is_done(marker) and _read_spec(spec_path) == spec:
+        return
+    wd.clear(marker)
+    out_dir = _global_dir(wd, name)
+    os.makedirs(out_dir, exist_ok=True)
+    legacy = wd.sub("global", f"{name}.pkl")  # an index saved whole, before
+    if os.path.exists(legacy):
+        os.remove(legacy)
 
     # The final graph, renumbered to the row order.
+    N = config["n_rows"]
     position = np.empty(N, dtype=np.int32)
     position[order] = np.arange(N, dtype=np.int32)
     g_idx = np.load(wd.sub(f"{graph_name}_idx.npy"), mmap_mode="r")[order]
@@ -576,9 +794,7 @@ def prepare_global(
     g_idx = np.where(g_idx >= 0, position[np.maximum(g_idx, 0)], -1).astype(np.int32)
     del position
 
-    rows = np.load(rows_path, mmap_mode="r")
-    kwds = dict(index_kwds or {})
-    kwds.pop("n_iters", None)
+    rows = np.load(wd.sub("global", "rows.npy"), mmap_mode="r")
     index = NNDescent(
         rows,
         metric="euclidean",
@@ -608,22 +824,36 @@ def prepare_global(
             np.einsum("ij,ij->i", centroids, centroids) + offsets
         )[clusters].astype(np.float32)
     # Results are reported through _vertex_order: row i is build row order[i].
-    index._vertex_order = order
-    if verbose:
-        print(ts(), "global index: search function")
-    index.prepare()
-    state = index.__getstate__()
-    state["_raw_data"] = None
-    with open(state_path, "wb") as f:
-        pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+    index._vertex_order = np.asarray(order, dtype=np.int32)
+    index._graph_layout = "csr"
+    index._compile_search = False
+    if index.quantization is not None:
+        _write_codes(index, rows, os.path.join(out_dir, "codes.npy"), verbose)
+    _save_global_index(index, out_dir)
+    _write_spec(spec_path, spec)
     wd.mark_done(marker)
     if verbose:
         print(ts(), f"global index prepared in {time.time() - t0:.1f}s")
 
 
+def _npy_nbytes(path):
+    return int(np.load(path, mmap_mode="r").nbytes)
+
+
 class GlobalIndex:
     """Queries against the global search index of a build (see
-    :func:`prepare_global`), with its rows memory-mapped.
+    :func:`prepare_global`), held in memory as far as ``memory_budget`` allows
+    and memory-mapped beyond it.
+
+    A search reads, per query, the search trees once, the graph row of each
+    vertex it expands (tens to hundreds), and the vector (code, or row for an
+    exact index) of each neighbour it scores (several times as many); an sq8 or
+    sq4 index then reads the rows of its rerank candidates. Within the budget
+    these are loaded into memory, most read per byte first: the trees (always),
+    the graph offsets, the graph, the row order, the codes, and the rows. What
+    does not fit is memory-mapped, so that the system reads it from disk as
+    searches touch it (and caches it while memory allows); queries that read
+    from disk are limited by the latency of those reads.
 
     Parameters
     ----------
@@ -631,22 +861,33 @@ class GlobalIndex:
         Work directory where :func:`prepare_global` has run.
     name: str (default "index")
         The name the index was prepared under.
-    read_rows: bool (default False)
-        Read the rows into memory instead of memory-mapping them.
+    memory_budget: int or None (default None)
+        Bytes of the index to load into memory. None loads everything but the
+        rows, which are memory-mapped (as if the budget were their size short
+        of everything).
     random_access: bool (default True)
-        Ask the system not to read ahead in the memory-mapped rows. Searches
+        Ask the system not to read ahead in what is memory-mapped. Searches
         read scattered rows; read-ahead brings in neighbouring rows they will not
         use, which slows searches whose rows are not cached and evicts rows that
         are.
     parallel_batch_queries: bool (default True)
         Search a batch's queries in parallel. Single queries are faster without.
+
+    Attributes
+    ----------
+    placement: dict
+        For each part of the index ("trees", "graph_indptr", "graph_indices",
+        "vertex_order", "code_norms", "codes", "rows"; the last three only as
+        they apply), "memory" or "mapped".
+    memory_bytes: int
+        Bytes of the index loaded into memory.
     """
 
     def __init__(
         self,
         work_dir,
         name="index",
-        read_rows=False,
+        memory_budget=None,
         random_access=True,
         parallel_batch_queries=True,
     ):
@@ -655,14 +896,85 @@ class GlobalIndex:
         wd = _existing_work_dir(work_dir)
         if not wd.is_done(f"global/{name}"):
             raise ValueError(f"{work_dir} has no global index {name!r}; run prepare_global")
+        spec = _read_spec(wd.sub("global", f"{name}.spec.json")) or {}
+        rows_spec = _read_spec(wd.sub("global", "rows.spec.json"))
+        if not wd.is_done("global/rows") or rows_spec != {
+            "graph": spec.get("graph"), "row_order": spec.get("row_order")
+        }:
+            raise ValueError(
+                f"the rows of {work_dir} have been rewritten since global index "
+                f"{name!r} was prepared; run prepare_global again"
+            )
         config = wd.read_json("config.json")
         self.metric = config["metric"]
         self.n_features = config["n_features"]
-        rows_path, state_path = _global_paths(wd, name)
-        rows = np.load(rows_path) if read_rows else _map_rows(rows_path, random_access)
-        with open(state_path, "rb") as f:
+        d = _global_dir(wd, name)
+        with open(os.path.join(d, "state.pkl"), "rb") as f:
             state = pickle.load(f)
-        state["_raw_data"] = rows
+
+        # The trees are always in memory: the search stacks them into one set of
+        # arrays (padded to the largest tree, but untouched padding takes no
+        # memory), and these are only views of the files.
+        tree_parts = [
+            np.load(os.path.join(d, f"tree_{part}.npy"), mmap_mode="r")
+            for part in _TREE_FILES
+        ]
+        bounds = np.load(os.path.join(d, "tree_bounds.npy"))
+        leaf_sizes = np.load(os.path.join(d, "tree_leaf_sizes.npy"))
+        forest = tuple(
+            (
+                tree_parts[0][bounds[t, 0] : bounds[t + 1, 0]],
+                tree_parts[1][bounds[t, 0] : bounds[t + 1, 0]],
+                tree_parts[2][bounds[t, 0] : bounds[t + 1, 0]],
+                tree_parts[3][bounds[t, 1] : bounds[t + 1, 1]],
+                int(leaf_sizes[t]),
+            )
+            for t in range(bounds.shape[0] - 1)
+        )
+        n_rows = config["n_rows"]
+        fixed = sum(int(p.nbytes) for p in tree_parts) + n_rows // 8 + 1
+
+        parts = [
+            ("graph_indptr", os.path.join(d, "graph_indptr.npy")),
+            ("graph_indices", os.path.join(d, "graph_indices.npy")),
+            ("vertex_order", wd.sub("global", "order.npy")),
+        ]
+        if os.path.exists(os.path.join(d, "code_norms.npy")):
+            parts.append(("code_norms", os.path.join(d, "code_norms.npy")))
+        if os.path.exists(os.path.join(d, "codes.npy")):
+            parts.append(("codes", os.path.join(d, "codes.npy")))
+        parts.append(("rows", wd.sub("global", "rows.npy")))
+        remaining = None if memory_budget is None else float(memory_budget) - fixed
+        self.placement = {"trees": "memory"}
+        self.memory_bytes = fixed
+        arrays = {}
+        for key, path in parts:
+            size = _npy_nbytes(path)
+            if remaining is None:
+                in_memory = key != "rows"
+            else:
+                in_memory = size <= remaining
+            if in_memory:
+                arrays[key] = np.load(path)
+                self.memory_bytes += size
+                if remaining is not None:
+                    remaining -= size
+            else:
+                arrays[key] = np.asarray(_map_rows(path, random_access))
+            self.placement[key] = "memory" if in_memory else "mapped"
+
+        state["_raw_data"] = arrays["rows"]
+        state["_search_graph"] = _CSRGraph(arrays["graph_indptr"], arrays["graph_indices"])
+        state["_search_forest"] = forest
+        state["_vertex_order"] = arrays["vertex_order"]
+        state["_visited"] = np.zeros(n_rows // 8 + 1, dtype=np.uint8)
+        if "codes" in arrays:
+            state["_sq_codes"] = arrays["codes"]
+            if "code_norms" in arrays:
+                state["_sq_code_statistics"] = (
+                    np.load(os.path.join(d, "code_means.npy")),
+                    arrays["code_norms"],
+                )
         state["parallel_batch_queries"] = bool(parallel_batch_queries)
         self.index = NNDescent.__new__(NNDescent)
         self.index.__setstate__(state)

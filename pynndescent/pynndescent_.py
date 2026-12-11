@@ -2184,6 +2184,7 @@ class NNDescent:
             adjacency_lines=getattr(self, "_adjacency_lines", None),
             route_centroids=getattr(self, "_route_centroids", None),
             route_bias=getattr(self, "_route_bias", None),
+            graph_layout=getattr(self, "_graph_layout", "padded"),
         )
         self._uses_cached_search = True
         self._deheap_function = (
@@ -3505,6 +3506,8 @@ class NNDescent:
             mips_norm2=float(self._mips_max_norm) ** 2 if mips else 0.0,
             route_centroids=getattr(self, "_route_centroids", None),
             route_bias=getattr(self, "_route_bias", None),
+            graph_layout=getattr(self, "_graph_layout", "padded"),
+            code_statistics=getattr(self, "_sq_code_statistics", None),
         )
         self._uses_cached_search = True
         self._deheap_function = deheap_sort_serial

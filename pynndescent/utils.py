@@ -103,6 +103,27 @@ def prefetch_element(typingctx, data, row, col):
     return _nb_types.void(data, row, col), codegen
 
 
+@_nb_intrinsic
+def prefetch_item(typingctx, data, index):
+    """Hint the CPU to fetch the cache line holding ``data[index]`` (1-D C array)."""
+    if not isinstance(data, _nb_types.Array) or data.ndim != 1:
+        return None
+
+    def codegen(context, builder, sig, args):
+        from numba.core import cgutils
+
+        array_type = sig.args[0]
+        array = context.make_array(array_type)(context, builder, args[0])
+        i = context.cast(builder, args[1], sig.args[1], _nb_types.intp)
+        pointer = cgutils.get_item_pointer(
+            context, builder, array_type, array, [i], wraparound=False
+        )
+        _emit_prefetch(context, builder, pointer)
+        return context.get_dummy_value()
+
+    return _nb_types.void(data, index), codegen
+
+
 @numba.njit(inline="always")
 def prefetch_row(data, row, n_lines):
     """Prefetch up to ``n_lines`` 64-byte cache lines of ``data[row]``."""

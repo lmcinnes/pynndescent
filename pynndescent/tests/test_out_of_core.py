@@ -404,12 +404,49 @@ def test_global_index(blobs, tmp_path, metric):
     np.testing.assert_array_equal(
         np.vstack([single.query(q, k=10, epsilon=0.2)[0] for q in queries[:50]]), idx[:50]
     )
+    stamp = os.path.getmtime(os.path.join(wd, "global", "index", "state.pkl"))
     prepare_global(wd)  # already done: a no-op
+    assert os.path.getmtime(os.path.join(wd, "global", "index", "state.pkl")) == stamp
 
-    # A second index on the same rows, searching 8-bit codes.
+    # Rows are grouped by first cluster; the index is saved as files.
+    order = np.load(os.path.join(wd, "global", "order.npy"))
+    np.testing.assert_array_equal(np.sort(order), np.arange(data.shape[0]))
+    labels = np.load(os.path.join(wd, "labels.npy"))[:, 0]
+    assert np.all(np.diff(labels[order]) >= 0)
+    assert index.placement == {
+        "trees": "memory", "graph_indptr": "memory", "graph_indices": "memory",
+        "vertex_order": "memory", "rows": "mapped",
+    }
+    # Whatever the budget puts in memory, the answers are the same.
+    for budget, rows_place, graph_place in ((0, "mapped", "mapped"), (10**12, "memory", "memory")):
+        other = GlobalIndex(wd, memory_budget=budget)
+        assert other.placement["rows"] == rows_place
+        assert other.placement["graph_indices"] == graph_place
+        np.testing.assert_array_equal(other.query(queries, k=10, epsilon=0.2)[0], idx)
+    assert GlobalIndex(wd, memory_budget=0).memory_bytes < index.memory_bytes
+
+    # Further indexes on the same rows, searching codes.
     prepare_global(wd, name="sq8", index_kwds={"quantization": "sq8"})
-    sq_idx, _ = GlobalIndex(wd, name="sq8").query(queries, k=10, epsilon=0.2)
+    sq8 = GlobalIndex(wd, name="sq8")
+    assert sq8.placement["codes"] == "memory" and sq8.placement["rows"] == "mapped"
+    sq_idx, _ = sq8.query(queries, k=10, epsilon=0.2)
     assert recall(sq_idx, truth) >= recall(ref_idx, truth) - 0.03
+    mapped = GlobalIndex(wd, name="sq8", memory_budget=0)
+    assert mapped.placement["codes"] == "mapped"
+    np.testing.assert_array_equal(mapped.query(queries, k=10, epsilon=0.2)[0], sq_idx)
+    # Codes of a projection (lossy on 16 features: compare like with like).
+    sq4_kwds = {"quantization": "sq4", "quantization_dims": 8}
+    prepare_global(wd, name="sq4", index_kwds=sq4_kwds)
+    sq4 = GlobalIndex(wd, name="sq4")
+    assert sq4.index._sq_codes.shape[1] % 64 == 0
+    sq4_idx, _ = sq4.query(queries, k=10, epsilon=0.2)
+    sq4_ref = NNDescent(data, metric=metric, n_neighbors=15, random_state=0, **sq4_kwds)
+    sq4_ref_idx, _ = sq4_ref.query(queries, k=10, epsilon=0.2)
+    assert recall(sq4_idx, truth) >= recall(sq4_ref_idx, truth) - 0.03
+    np.testing.assert_array_equal(
+        GlobalIndex(wd, name="sq4", memory_budget=0).query(queries, k=10, epsilon=0.2)[0],
+        sq4_idx,
+    )
     np.testing.assert_array_equal(index.query(queries, k=10, epsilon=0.2)[0], idx)
 
     # The default routes each query to its cluster's sample tree; one tree over
@@ -423,3 +460,15 @@ def test_global_index(blobs, tmp_path, metric):
         assert getattr(other.index, "_route_centroids", None) is None
         e_idx, _ = other.query(queries, k=10, epsilon=0.2)
         assert recall(e_idx, truth) >= recall(ref_idx, truth) - 0.02
+
+    # Rows in build id order within clusters: the rows are rewritten, and an
+    # index prepared for the old order must be prepared again.
+    prepare_global(wd, name="plain", row_order="cluster")
+    order = np.load(os.path.join(wd, "global", "order.npy"))
+    assert np.all(np.diff(order[labels[order] == labels[order][0]]) > 0)
+    p_idx, _ = GlobalIndex(wd, name="plain").query(queries, k=10, epsilon=0.2)
+    assert recall(p_idx, truth) >= recall(ref_idx, truth) - 0.02
+    with pytest.raises(ValueError, match="prepare_global"):
+        GlobalIndex(wd)
+    with pytest.raises(ValueError, match="row_order"):
+        prepare_global(wd, row_order="random")

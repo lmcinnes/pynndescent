@@ -191,6 +191,37 @@ def test_padded_adjacency_rows_are_cache_aligned_and_match_csr():
         assert np.all(row[degrees[i] :] == -1)
 
 
+@pytest.mark.parametrize(
+    "kwds",
+    [{}, {"metric": "cosine"}, {"quantization": "sq8"},
+     {"quantization": "sq4", "quantization_dims": 8}],
+)
+def test_csr_graph_layout_searches_like_padded(kwds):
+    from sklearn.datasets import make_blobs
+
+    from pynndescent import NNDescent
+    from pynndescent.search import graph_arrays
+
+    X, _ = make_blobs(4000, 16, centers=20, random_state=0)
+    X = X.astype(np.float32)
+    Q = X[:200] + 0.05
+    results = {}
+    for layout in ("padded", "csr"):
+        index = NNDescent(X, n_neighbors=10, random_state=1, **kwds)
+        index._graph_layout = layout
+        index.prepare()
+        results[layout] = index.query(Q, k=10, epsilon=0.1)
+    np.testing.assert_array_equal(results["padded"][0], results["csr"][0])
+    np.testing.assert_allclose(results["padded"][1], results["csr"][1])
+
+    g = index._search_graph
+    adjacency, indptr, indices, lines = graph_arrays(g.indptr, g.indices, "csr")
+    assert adjacency.shape == (0, np.diff(g.indptr).max())
+    assert indptr.dtype == np.int64 and indices.dtype == np.int32 and lines == 1
+    with pytest.raises(ValueError, match="graph layout"):
+        graph_arrays(g.indptr, g.indices, "ragged")
+
+
 def test_seed_heap_pops_in_heapq_order():
     import heapq
 

@@ -69,10 +69,11 @@ from pynndescent.search import (
     _tree_leaf,
     _routed_trees,
     _tree_spill_leaves,
+    _neighbour_range,
+    _prefetch_neighbours,
+    graph_arrays,
     route_arrays,
-    default_adjacency_lines,
     default_prefetch_lines,
-    padded_adjacency,
     stack_search_forest,
 )
 from pynndescent.utils import (
@@ -147,7 +148,6 @@ def fit_scalar_quantizer(data, bits, sample_size=100_000, clip_quantile=None, ra
     quantiles of a sample instead of the full min/max, so rare outliers do not
     stretch the code range.
     """
-    levels = (1 << bits) - 1
     if clip_quantile:
         rng = np.random.default_rng(random_state)
         n = data.shape[0]
@@ -157,9 +157,16 @@ def fit_scalar_quantizer(data, bits, sample_size=100_000, clip_quantile=None, ra
         hi = np.quantile(sample, 1.0 - clip_quantile, axis=0).astype(np.float32)
     else:
         lo, hi = _column_ranges(data)
-    scales = (hi - lo) / np.float32(levels)
+    return quantizer_from_ranges(lo, hi, bits)
+
+
+def quantizer_from_ranges(lo, hi, bits):
+    """Per-feature (offset, scale) for ``bits``-bit codes spanning ``[lo, hi]``."""
+    levels = (1 << bits) - 1
+    lo = np.asarray(lo, dtype=np.float32)
+    scales = (np.asarray(hi, dtype=np.float32) - lo) / np.float32(levels)
     scales = np.where(scales > 0, scales, np.float32(1.0)).astype(np.float32)
-    return lo.astype(np.float32), scales
+    return lo, scales
 
 
 def encode(data, offsets, scales, bits):
@@ -291,6 +298,8 @@ _FIELDS = [
     "code_means",
     "code_norms",
     "adjacency",
+    "graph_indptr",
+    "graph_indices",
     "tree_hyperplanes",
     "tree_offsets",
     "tree_children",
@@ -315,7 +324,7 @@ structref.define_proxy(QuantizedSearchIndex, QuantizedSearchIndexType, _FIELDS)
 def _new_quantized_search_index(
     codes, data, rerank16, rerank_scale, rerank_half, projection8,
     projection_scale, projection_mean, vertex_order, q_offsets, q_scales, code_means,
-    code_norms, adjacency, tree_hyperplanes,
+    code_norms, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
     n_neighbors, min_distance, normalize_query, tree_normalize_query,
     prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
@@ -324,12 +333,21 @@ def _new_quantized_search_index(
     return QuantizedSearchIndex(
         codes, data, rerank16, rerank_scale, rerank_half, projection8,
         projection_scale, projection_mean, vertex_order, q_offsets, q_scales, code_means,
-        code_norms, adjacency, tree_hyperplanes,
+        code_norms, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
         tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
         n_neighbors, min_distance, normalize_query, tree_normalize_query,
         prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
         route_centroids, route_bias,
     )
+
+
+def compute_code_statistics(codes, q_scales, bits, kernel):
+    """``(code_means, code_norms)`` of aligned codes, as an integer-query search
+    needs them (norms only for squared euclidean)."""
+    layout_scales = code_layout_scales(
+        np.asarray(q_scales, dtype=np.float32), bits, codes.shape[1]
+    )
+    return _code_statistics(codes, layout_scales, kernel == KERNEL_SQEUCLIDEAN)
 
 
 def code_layout_scales(q_scales, bits, width):
@@ -779,8 +797,8 @@ def _project_query(kernel, query, projection8, projection_scale, mean):
 )
 def _search_codes(
     state, tree_current_query, heap_priorities, heap_indices, k, epsilon, visited,
-    rng_state, codes, adjacency, tree_hyperplanes, tree_offsets, tree_children,
-    tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
+    rng_state, codes, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
+    tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
     bits, prefetch_lines, adjacency_lines, integer, route_centroids, route_bias,
 ):
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
@@ -840,12 +858,15 @@ def _search_codes(
             )
         if adjacency_lines > 0 and n_seeds > 0:
             # The closest remaining candidate is likely expanded next: fetch its
-            # adjacency row (at a fixed, cache-aligned offset) while this vertex
-            # is processed.
-            prefetch_row(adjacency, seed_i[0], adjacency_lines)
+            # neighbour list while this vertex is processed.
+            _prefetch_neighbours(
+                adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
+            )
         n_pending = 0
-        row = adjacency[vertex]
-        for j in range(row.shape[0]):
+        row, row_start, row_end = _neighbour_range(
+            adjacency, graph_indptr, graph_indices, vertex
+        )
+        for j in range(row_start, row_end):
             candidate = row[j]
             if candidate < 0:
                 break
@@ -1046,6 +1067,7 @@ def _search_quantized_serial(
         _search_codes(
             state, tree_current_query, cand_priorities, cand_indices, n_candidates,
             epsilon, visited, internal_rng_state, codes, index.adjacency,
+            index.graph_indptr, index.graph_indices,
             index.tree_hyperplanes, index.tree_offsets, index.tree_children,
             index.tree_indices, index.n_search_trees, index.tree_leaf_budget,
             index.n_neighbors, index.min_distance, kernel, bits,
@@ -1278,7 +1300,7 @@ def make_quantized_search_function(
     prefetch_lines=None, rerank_prefetch_lines=None, adjacency_lines=None,
     rerank16=None, rerank_scale=1.0, projection8=None, projection_scale=None,
     projection_mean=None, integer_query=False, vertex_order=None, mips_norm2=0.0,
-    route_centroids=None, route_bias=None,
+    route_centroids=None, route_bias=None, graph_layout="padded", code_statistics=None,
 ):
     """Bind an index's arrays to the cached quantized search function.
 
@@ -1294,17 +1316,18 @@ def make_quantized_search_function(
     already, see ``aligned_padded_codes``).
     For ``KERNEL_MIPS`` ``data`` (and ``rerank16``) are the augmented data, the
     codes are of its features but the last, and ``mips_norm2`` is ``M**2``.
+    ``graph_layout`` is how the search holds the graph (see
+    :func:`pynndescent.search.graph_arrays`). ``code_statistics`` is
+    ``code_statistics(codes, q_scales, bits, kernel)`` of the (aligned) codes, if
+    already known: an integer-query index otherwise computes it from every code.
     """
     integer_query = bool(integer_query)
     dispatcher = _DISPATCH[(bits, kernel, integer_query)]
     if integer_query:
         codes = aligned_padded_codes(codes)
-        layout_scales = code_layout_scales(
-            np.asarray(q_scales, dtype=np.float32), bits, codes.shape[1]
-        )
-        code_means, code_norms = _code_statistics(
-            codes, layout_scales, kernel == KERNEL_SQEUCLIDEAN
-        )
+        if code_statistics is None:
+            code_statistics = compute_code_statistics(codes, q_scales, bits, kernel)
+        code_means, code_norms = code_statistics
     else:
         code_means = np.zeros((1, 0), dtype=np.float32)
         code_norms = np.zeros((0, 1), dtype=np.float32)
@@ -1312,9 +1335,9 @@ def make_quantized_search_function(
         search_forest, data.shape[0]
     )
     route_centroids, route_bias = route_arrays(route_centroids, route_bias, search_forest)
-    adjacency = padded_adjacency(indptr, indices)
-    if adjacency_lines is None:
-        adjacency_lines = default_adjacency_lines(adjacency)
+    adjacency, graph_indptr, graph_indices, adjacency_lines = graph_arrays(
+        indptr, indices, graph_layout, adjacency_lines
+    )
     if prefetch_lines is None:
         prefetch_lines = default_code_prefetch_lines(codes)
     if vertex_order is None:
@@ -1349,6 +1372,8 @@ def make_quantized_search_function(
         _readonly(code_means, np.float32),
         _readonly(code_norms, np.float32),
         _readonly(adjacency, np.int32),
+        _readonly(graph_indptr, np.int64),
+        _readonly(graph_indices, np.int32),
         _readonly(hyperplanes, np.float32),
         _readonly(offsets, np.float32),
         _readonly(children, np.int32),

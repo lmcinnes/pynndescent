@@ -47,6 +47,7 @@ from pynndescent.utils import (
     check_and_mark_visited,
     make_heap,
     mark_visited,
+    prefetch_item,
     prefetch_row,
     simple_heap_push,
     siftdown,
@@ -79,6 +80,8 @@ class SearchIndex(structref.StructRefProxy):
 _SEARCH_INDEX_FIELDS = [
     "data",
     "adjacency",
+    "graph_indptr",
+    "graph_indices",
     "tree_hyperplanes",
     "tree_offsets",
     "tree_children",
@@ -166,6 +169,35 @@ def _tree_spill_leaves(
         frontier_nodes[frontier_size] = tree_children[tree_num, node, alternate_side]
         frontier_size += 1
     return leaf_count
+
+
+@numba.njit(inline="always")
+def _neighbour_range(adjacency, graph_indptr, graph_indices, vertex):
+    """``(row, start, end)``: the neighbours of ``vertex`` are ``row[start:end]``,
+    up to the first -1 (padded rows end with -1s).
+
+    The graph is either fixed-width rows (``adjacency``, n x max_degree) or, when
+    ``adjacency`` has no rows, CSR (``graph_indptr``, ``graph_indices``); a CSR
+    graph's ``adjacency`` is still (0, max_degree), so its width is the maximum
+    degree in both layouts.
+    """
+    if adjacency.shape[0] > 0:
+        return adjacency[vertex], np.int64(0), np.int64(adjacency.shape[1])
+    return graph_indices, graph_indptr[vertex], graph_indptr[vertex + 1]
+
+
+@numba.njit(inline="always")
+def _prefetch_neighbours(adjacency, graph_indptr, graph_indices, vertex, n_lines):
+    """Prefetch the neighbour list of ``vertex`` (``n_lines`` cache lines of a
+    padded row; the start and end of a CSR row)."""
+    if adjacency.shape[0] > 0:
+        prefetch_row(adjacency, vertex, n_lines)
+    else:
+        start = graph_indptr[vertex]
+        end = graph_indptr[vertex + 1]
+        if end > start:
+            prefetch_item(graph_indices, start)
+            prefetch_item(graph_indices, end - 1)
 
 
 @numba.njit(inline="always", fastmath=True)
@@ -298,6 +330,8 @@ def _search_one(
     rng_state,
     data,
     adjacency,
+    graph_indptr,
+    graph_indices,
     tree_hyperplanes,
     tree_offsets,
     tree_children,
@@ -384,15 +418,18 @@ def _search_one(
             )
         if adjacency_lines > 0 and n_seeds > 0:
             # The closest remaining candidate is likely expanded next: fetch its
-            # adjacency row (at a fixed, cache-aligned offset) while this vertex
-            # is processed.
-            prefetch_row(adjacency, seed_i[0], adjacency_lines)
+            # neighbour list while this vertex is processed.
+            _prefetch_neighbours(
+                adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
+            )
         # Gather the unvisited neighbours first, prefetching their vectors, then
         # compare them four at a time. They are considered in their original
         # order, so the search path is unchanged.
         n_pending = 0
-        row = adjacency[vertex]
-        for j in range(row.shape[0]):
+        row, row_start, row_end = _neighbour_range(
+            adjacency, graph_indptr, graph_indices, vertex
+        )
+        for j in range(row_start, row_end):
             candidate = row[j]
             if candidate < 0:
                 break
@@ -495,7 +532,8 @@ def _search_dense_serial(
             current_query, query_inv_norms[i], tree_current_query, heap_priorities,
             heap_indices, k,
             epsilon, visited, internal_rng_state, data, adjacency,
-            tree_hyperplanes, tree_offsets, tree_children, tree_indices,
+            index.graph_indptr, index.graph_indices, tree_hyperplanes, tree_offsets,
+            tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
             prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
         )
@@ -573,7 +611,8 @@ def search_dense_parallel(
             current_query, query_inv_norms[i], tree_current_query, heap_priorities,
             heap_indices, k,
             epsilon, visited_nodes, internal_rng_state, data, adjacency,
-            tree_hyperplanes, tree_offsets, tree_children, tree_indices,
+            index.graph_indptr, index.graph_indices, tree_hyperplanes, tree_offsets,
+            tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
             prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
         )
@@ -582,16 +621,16 @@ def search_dense_parallel(
 
 @numba.njit(cache=True)
 def _new_search_index(
-    data, adjacency, tree_hyperplanes, tree_offsets, tree_children,
-    tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
+    data, adjacency, graph_indptr, graph_indices, tree_hyperplanes, tree_offsets,
+    tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
     normalize_query, tree_normalize_query, kernel, prefetch_lines,
     adjacency_lines, route_centroids, route_bias,
 ):
     # Constructing the structref in a cached function avoids compiling its
     # constructor in every process.
     return SearchIndex(
-        data, adjacency, tree_hyperplanes, tree_offsets, tree_children,
-        tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
+        data, adjacency, graph_indptr, graph_indices, tree_hyperplanes, tree_offsets,
+        tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance,
         normalize_query, tree_normalize_query, kernel, prefetch_lines,
         adjacency_lines, route_centroids, route_bias,
     )
@@ -659,6 +698,47 @@ def default_adjacency_lines(adjacency):
     return min(2, adjacency.shape[1] * adjacency.itemsize // 64)
 
 
+GRAPH_LAYOUTS = ("padded", "csr")
+
+
+def graph_arrays(indptr, indices, layout="padded", adjacency_lines=None):
+    """The graph arrays of a search index: ``(adjacency, graph_indptr,
+    graph_indices, adjacency_lines)``.
+
+    ``"padded"`` copies the CSR graph into fixed-width, cache-line aligned rows
+    (see :func:`padded_adjacency`), so a vertex's neighbours sit at a fixed
+    offset. ``"csr"`` searches the CSR arrays themselves (int64 ``indptr``,
+    int32 ``indices``; no copy if they already have those types, so they may be
+    memory-mapped), with an empty ``(0, max_degree)`` adjacency. Padded rows
+    are up to a few percent faster to search but, as most vertices have fewer
+    neighbours than the widest, often several times larger.
+    """
+    if layout == "padded":
+        adjacency = padded_adjacency(indptr, indices)
+        if adjacency_lines is None:
+            adjacency_lines = default_adjacency_lines(adjacency)
+        return (
+            adjacency,
+            np.zeros(1, dtype=np.int64),
+            np.zeros(0, dtype=np.int32),
+            adjacency_lines,
+        )
+    if layout != "csr":
+        raise ValueError(f"graph layout must be one of {GRAPH_LAYOUTS}, got {layout!r}")
+    graph_indptr = np.asarray(indptr)
+    if graph_indptr.dtype != np.int64:
+        graph_indptr = graph_indptr.astype(np.int64)
+    graph_indices = np.asarray(indices)
+    if graph_indices.dtype != np.int32:
+        graph_indices = graph_indices.astype(np.int32)
+    n = graph_indptr.shape[0] - 1
+    max_degree = int(np.max(np.diff(graph_indptr))) if n > 0 else 0
+    adjacency = np.empty((0, max(1, max_degree)), dtype=np.int32)
+    if adjacency_lines is None:
+        adjacency_lines = 1
+    return adjacency, graph_indptr, graph_indices, adjacency_lines
+
+
 def default_prefetch_lines(data):
     """Cache lines to prefetch per candidate vector.
 
@@ -691,6 +771,7 @@ def make_cached_search_function(
     adjacency_lines=None,
     route_centroids=None,
     route_bias=None,
+    graph_layout="padded",
 ):
     """Bind an index's arrays to the cached search function.
 
@@ -701,6 +782,8 @@ def make_cached_search_function(
     With ``route_centroids`` (one row per tree) and ``route_bias``, the forest
     is routed: a search starts from the tree of the centroid nearest the query
     (see ``_routed_trees``) instead of from every tree.
+
+    ``graph_layout`` is how the search holds the graph (see :func:`graph_arrays`).
     """
     route_centroids, route_bias = route_arrays(
         route_centroids, route_bias, search_forest
@@ -716,12 +799,14 @@ def make_cached_search_function(
     hyperplanes, offsets, children, tree_indices = stack_search_forest(
         search_forest, data.shape[0]
     )
-    adjacency = padded_adjacency(indptr, indices)
-    if adjacency_lines is None:
-        adjacency_lines = default_adjacency_lines(adjacency)
+    adjacency, graph_indptr, graph_indices, adjacency_lines = graph_arrays(
+        indptr, indices, graph_layout, adjacency_lines
+    )
     index = _new_search_index(
         _readonly(data, np.float32),
         _readonly(adjacency, np.int32),
+        _readonly(graph_indptr, np.int64),
+        _readonly(graph_indices, np.int32),
         _readonly(hyperplanes, np.float32),
         _readonly(offsets, np.float32),
         _readonly(children, np.int32),
