@@ -159,6 +159,17 @@ def _splitmix64(x, v):
 
 
 @numba.njit(inline="always", cache=True)
+def query_rng_state(rng_state, query_index):
+    """Derive a private search state from the index seed and query row."""
+    state = np.empty_like(rng_state)
+    for j in range(state.shape[0]):
+        mixed = _splitmix64(np.uint64(rng_state[j]), query_index)
+        # Keep each Tausworthe component above its minimum starting value.
+        state[j] = 16 + np.int64(mixed % np.uint64(2**32 - 16))
+    return state
+
+
+@numba.njit(inline="always", cache=True)
 def hash_uniform(seed, a, b, c):
     """A stateless uniform float in [0, 1) derived from (seed, a, b, c).
 

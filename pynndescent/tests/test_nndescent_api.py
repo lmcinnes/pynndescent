@@ -559,6 +559,47 @@ def test_parallel_batch_queries_agree_with_serial(data, queries):
 	)
 
 
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "csr"])
+def test_parallel_queries_keep_each_rows_random_state_independent(sparse):
+    n_points = 32
+    angles = np.linspace(0, 2 * np.pi, n_points, endpoint=False)
+    data = np.column_stack((np.cos(angles), np.sin(angles))).astype(np.float32)
+    # With no trees or edges between points, queries exercise random seeding.
+    index = NNDescent(
+        sp.csr_matrix(data) if sparse else data,
+        metric="euclidean" if sparse else "cosine",
+        n_neighbors=1,
+        n_iters=0,
+        tree_init=False,
+        init_graph=np.arange(n_points, dtype=np.int32).reshape(-1, 1),
+        parallel_batch_queries=True,
+        random_state=42,
+        n_jobs=1,
+    )
+    index.prepare()
+    queries = np.array([[0.0, 0.0], [1.0, 0.1]], dtype=np.float32)
+    other_queries = queries.copy()
+    other_queries[0] = [0.25, 1.0]
+    if sparse:
+        queries = sp.csr_matrix(queries)
+        other_queries = sp.csr_matrix(other_queries)
+
+    original_threads = numba.get_num_threads()
+    try:
+        numba.set_num_threads(1)
+        expected_indices, expected_distances = index.query(queries, k=1)
+        for n_threads in range(1, min(2, numba.config.NUMBA_NUM_THREADS) + 1):
+            numba.set_num_threads(n_threads)
+            indices, distances = index.query(queries, k=1)
+            np.testing.assert_array_equal(indices, expected_indices)
+            np.testing.assert_array_equal(distances, expected_distances)
+            indices, distances = index.query(other_queries, k=1)
+            np.testing.assert_array_equal(indices[1], expected_indices[1])
+            np.testing.assert_array_equal(distances[1], expected_distances[1])
+    finally:
+        numba.set_num_threads(original_threads)
+
+
 def test_cosine_pre_normalized_matches_plain_query(data, queries):
 	index = _build(data, metric="cosine")
 	normalized = queries / np.linalg.norm(queries, axis=1, keepdims=True)

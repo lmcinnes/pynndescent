@@ -48,6 +48,7 @@ from pynndescent.utils import (
     make_heap,
     mark_visited,
     prefetch_row,
+    query_rng_state,
     simple_heap_push,
     siftdown,
     tau_rand_int,
@@ -523,10 +524,10 @@ def search_dense_parallel(
     prefetch_lines = index.prefetch_lines
     adjacency_lines = index.adjacency_lines
     kernel = index.kernel
-    internal_rng_state = np.copy(rng_state)
     for i in numba.prange(query_points.shape[0]):
-        # Each query needs its own visited set when searched in parallel
+        # Each parallel query owns its visited set and random state.
         visited_nodes = np.zeros_like(visited)
+        internal_rng_state = query_rng_state(rng_state, i)
         heap_priorities = result[1][i]
         heap_indices = result[0][i]
         heap_priorities[:] = np.inf
