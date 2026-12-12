@@ -37,6 +37,7 @@ from pynndescent.utils import (
     l2_normalize_rows_into,
     rows_are_unit_norm,
     hash_uniform,
+    query_rng_state,
     int32_bits_as_float32,
     float32_bits_as_int32,
     tau_rand_int,
@@ -1214,6 +1215,9 @@ class NNDescent:
         Whether to use parallelism of batched queries. This can be useful for large
         batches of queries on multicore machines, but results in performance degradation
         for single queries, so is poor for streaming use.
+        A fixed ``random_state`` gives repeatable results for parallel searches
+        on the same index and ordered query batch. Approximate neighbors may
+        differ between serial and parallel searches.
 
     verbose: bool (optional, default=False)
         Whether to print status graph_data during the computation.
@@ -2515,15 +2519,16 @@ class NNDescent:
             rng_state,
         ):
 
-            internal_rng_state = np.copy(rng_state)
+            serial_rng_state = np.copy(rng_state)
 
             for i in numba.prange(query_points.shape[0]):
-                # Avoid races on visited if parallel
                 if parallel_search:
                     visited_nodes = np.zeros_like(visited)
+                    internal_rng_state = query_rng_state(rng_state, i)
                 else:
                     visited_nodes = visited
                     visited_nodes[:] = 0
+                    internal_rng_state = serial_rng_state
 
                 heap_priorities = result[1][i]
                 heap_indices = result[0][i]
@@ -2846,15 +2851,16 @@ class NNDescent:
             n_index_points = data_indptr.shape[0] - 1
             result = make_heap(n_query_points, k)
             distance_scale = 1.0 + epsilon
-            internal_rng_state = np.copy(rng_state)
+            serial_rng_state = np.copy(rng_state)
 
             for i in numba.prange(n_query_points):
-                # Avoid races on visited if parallel
                 if parallel_search:
                     visited_nodes = np.zeros_like(visited)
+                    internal_rng_state = query_rng_state(rng_state, i)
                 else:
                     visited_nodes = visited
                     visited_nodes[:] = 0
+                    internal_rng_state = serial_rng_state
 
                 current_query_inds = query_inds[query_indptr[i] : query_indptr[i + 1]]
                 current_query_data = query_data[query_indptr[i] : query_indptr[i + 1]]
@@ -2897,7 +2903,7 @@ class NNDescent:
                     )
                     # indices are guaranteed different
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
-                    heapq.heappush(seed_set, (d, candidate))
+                    heapq.heappush(seed_set, (d, np.int32(candidate)))
                     mark_visited(visited_nodes, candidate)
 
                 if n_random_samples > 0:
@@ -2961,7 +2967,7 @@ class NNDescent:
                                 simple_heap_push(
                                     heap_priorities, heap_indices, d, candidate
                                 )
-                                heapq.heappush(seed_set, (d, candidate))
+                                heapq.heappush(seed_set, (d, np.int32(candidate)))
                                 # Update bound
                                 distance_bound = distance_scale * heap_priorities[0]
 
@@ -4403,6 +4409,9 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         Whether to use parallelism of batched queries. This can be useful for large
         batches of queries on multicore machines, but results in performance degradation
         for single queries, so is poor for streaming use.
+        A fixed ``random_state`` gives repeatable results for parallel searches
+        on the same index and ordered query batch. Approximate neighbors may
+        differ between serial and parallel searches.
 
     verbose: bool (optional, default=False)
         Whether to print status graph_data during the computation.
