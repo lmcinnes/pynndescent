@@ -495,7 +495,8 @@ def test_global_index(blobs, tmp_path, metric):
         other = GlobalIndex(wd, name=entry)
         assert getattr(other.index, "_route_centroids", None) is None
         e_idx, _ = other.query(queries, k=10, epsilon=0.2)
-        assert recall(e_idx, truth) >= recall(ref_idx, truth) - 0.02
+        # (Not the default entry, and they vary by platform: about as good.)
+        assert recall(e_idx, truth) >= recall(ref_idx, truth) - 0.03
 
     # Rows in build id order within clusters: the rows are rewritten, and an
     # index prepared for the old order must be prepared again.

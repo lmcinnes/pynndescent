@@ -305,4 +305,7 @@ def test_parallel_quantized_batch_matches_serial(kwds):
         results[parallel] = index.query(Q, k=10, epsilon=0.1)
         assert not index._visited.any()
     np.testing.assert_array_equal(results[True][0], results[False][0])
-    np.testing.assert_array_equal(results[True][1], results[False][1])
+    # The parallel build of the search may round differently (fastmath
+    # vectorises it differently on some CPUs), so distances may differ in the
+    # last bits.
+    np.testing.assert_allclose(results[True][1], results[False][1], rtol=1e-4, atol=1e-6)
