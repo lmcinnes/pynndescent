@@ -1528,7 +1528,7 @@ def kantorovich(x, y, cost=_dummy_cost, max_iter=100000):
     return result
 
 
-@numba.njit(fastmath=True)
+@numba.njit()
 def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
     r"""Sinkhorn distance (entropy-regularized optimal transport).
 
@@ -1549,6 +1549,12 @@ def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
     -------
     float
         The entropy-regularized optimal transport distance.
+
+    Raises
+    ------
+    ValueError
+        If the scaling becomes non-finite. Increase the regularization or
+        rescale the cost matrix.
     """
     row_mask = x != 0
     col_mask = y != 0

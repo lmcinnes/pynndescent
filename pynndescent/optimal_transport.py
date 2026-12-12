@@ -977,7 +977,7 @@ def transport_plan(K, u, v):
     return result
 
 
-@numba.njit(fastmath=True, locals={"result": numba.float32}, cache=False)
+@numba.njit(locals={"result": numba.float32}, cache=False)
 def relative_change_in_plan(old_u, old_v, new_u, new_v):
     i_dim = old_u.shape[0]
     j_dim = old_v.shape[0]
@@ -985,6 +985,9 @@ def relative_change_in_plan(old_u, old_v, new_u, new_v):
     for i in range(i_dim):
         for j in range(j_dim):
             old_uv = old_u[i] * old_v[j]
+            if old_uv == 0.0 or not np.isfinite(old_uv):
+                # Skip the relative-change stop when the product is unrepresentable.
+                return np.inf
             result += np.float32(np.abs(old_uv - new_u[i] * new_v[j]) / old_uv)
 
     return result / (i_dim * j_dim)
@@ -1019,11 +1022,12 @@ def K_from_cost(cost, regularization):
     return result
 
 
-@numba.njit(fastmath=True, cache=True)
+@numba.njit(cache=True)
 def sinkhorn_iterations(
     x, y, u, v, K, max_iter=1000, error_tolerance=1e-9, change_tolerance=1e-9
 ):
     K_prime = precompute_K_prime(K, x)
+    scaling_error = "Non-finite Sinkhorn scaling. Increase regularization."
 
     prev_u = u
     prev_v = v
@@ -1033,12 +1037,12 @@ def sinkhorn_iterations(
         next_v = y / (K.T @ u)
 
         if np.any(~np.isfinite(next_v)):
-            break
+            raise ValueError(scaling_error)
 
         next_u = 1.0 / (K_prime @ next_v)
 
         if np.any(~np.isfinite(next_u)):
-            break
+            raise ValueError(scaling_error)
 
         u = next_u
         v = next_v
@@ -1089,7 +1093,7 @@ def sinkhorn_iterations_batch(x, y, u, v, K, max_iter=1000, error_tolerance=1e-9
     return u, v
 
 
-@numba.njit(fastmath=True, cache=True)
+@numba.njit(cache=True)
 def sinkhorn_transport_plan(
     x,
     y,
@@ -1119,7 +1123,7 @@ def sinkhorn_transport_plan(
     return transport_plan(K, u, v)
 
 
-@numba.njit(fastmath=True, cache=True)
+@numba.njit(cache=True)
 def sinkhorn_distance(x, y, cost=_dummy_cost, regularization=1.0):
     transport_plan = sinkhorn_transport_plan(
         x, y, cost=cost, regularization=regularization
@@ -1171,7 +1175,7 @@ def make_fixed_cost_sinkhorn_distance(cost, regularization=1.0):
     dim_x = K.shape[0]
     dim_y = K.shape[1]
 
-    @numba.njit(fastmath=True)
+    @numba.njit()
     def closure(x, y):
         u = np.full(dim_x, 1.0 / dim_x, dtype=cost.dtype)
         v = np.full(dim_y, 1.0 / dim_y, dtype=cost.dtype)

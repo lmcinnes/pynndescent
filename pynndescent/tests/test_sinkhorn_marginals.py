@@ -36,6 +36,17 @@ def test_sinkhorn_single_nonzero_bin_uses_masked_cost(dtype):
     assert sinkhorn(x, y, cost, 2.0) == pytest.approx(9.0)
 
 
+def test_sinkhorn_reports_unstable_scaling():
+    x = np.array([0.9, 0.1])
+    y = np.array([0.1, 0.9])
+    cost = np.array([[0.0, 1000.0], [1000.0, 0.0]])
+
+    with pytest.raises(ValueError, match="Increase regularization"):
+        sinkhorn(x, y, cost, 0.1)
+
+    assert sinkhorn(x, x, cost, 0.1) == pytest.approx(0.0)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_sinkhorn_index_with_zero_bins(dtype):
     from pynndescent import NNDescent
