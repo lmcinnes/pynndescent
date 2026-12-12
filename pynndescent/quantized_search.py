@@ -67,15 +67,27 @@ from pynndescent.search import (
     _seed_pop,
     _seed_push,
     _tree_leaf,
+    _routed_trees,
     _tree_spill_leaves,
-    default_adjacency_lines,
+    _neighbour_range,
+    _prefetch_neighbours,
+    _visit,
+    _clear_visited,
+    MARKED_CAPACITY,
+    _advise_neighbours,
+    HINT_BEAM,
+    HINT_CODES,
+    HINT_GRAPH,
+    HINT_ROWS,
+    default_hints,
+    graph_arrays,
+    route_arrays,
     default_prefetch_lines,
-    padded_adjacency,
     stack_search_forest,
 )
 from pynndescent.utils import (
     _deheap_rows_inplace,
-    check_and_mark_visited,
+    advise_rows,
     float16_bits_as_float32,
     prefetch_element,
     prefetch_row,
@@ -145,7 +157,6 @@ def fit_scalar_quantizer(data, bits, sample_size=100_000, clip_quantile=None, ra
     quantiles of a sample instead of the full min/max, so rare outliers do not
     stretch the code range.
     """
-    levels = (1 << bits) - 1
     if clip_quantile:
         rng = np.random.default_rng(random_state)
         n = data.shape[0]
@@ -155,9 +166,16 @@ def fit_scalar_quantizer(data, bits, sample_size=100_000, clip_quantile=None, ra
         hi = np.quantile(sample, 1.0 - clip_quantile, axis=0).astype(np.float32)
     else:
         lo, hi = _column_ranges(data)
-    scales = (hi - lo) / np.float32(levels)
+    return quantizer_from_ranges(lo, hi, bits)
+
+
+def quantizer_from_ranges(lo, hi, bits):
+    """Per-feature (offset, scale) for ``bits``-bit codes spanning ``[lo, hi]``."""
+    levels = (1 << bits) - 1
+    lo = np.asarray(lo, dtype=np.float32)
+    scales = (np.asarray(hi, dtype=np.float32) - lo) / np.float32(levels)
     scales = np.where(scales > 0, scales, np.float32(1.0)).astype(np.float32)
-    return lo.astype(np.float32), scales
+    return lo, scales
 
 
 def encode(data, offsets, scales, bits):
@@ -289,6 +307,8 @@ _FIELDS = [
     "code_means",
     "code_norms",
     "adjacency",
+    "graph_indptr",
+    "graph_indices",
     "tree_hyperplanes",
     "tree_offsets",
     "tree_children",
@@ -303,6 +323,10 @@ _FIELDS = [
     "rerank_prefetch_lines",
     "adjacency_lines",
     "mips_norm2",
+    "route_centroids",
+    "route_bias",
+    "hints",
+    "page_size",
 ]
 structref.define_proxy(QuantizedSearchIndex, QuantizedSearchIndexType, _FIELDS)
 
@@ -311,19 +335,30 @@ structref.define_proxy(QuantizedSearchIndex, QuantizedSearchIndexType, _FIELDS)
 def _new_quantized_search_index(
     codes, data, rerank16, rerank_scale, rerank_half, projection8,
     projection_scale, projection_mean, vertex_order, q_offsets, q_scales, code_means,
-    code_norms, adjacency, tree_hyperplanes,
+    code_norms, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
     n_neighbors, min_distance, normalize_query, tree_normalize_query,
     prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
+    route_centroids, route_bias, hints, page_size,
 ):
     return QuantizedSearchIndex(
         codes, data, rerank16, rerank_scale, rerank_half, projection8,
         projection_scale, projection_mean, vertex_order, q_offsets, q_scales, code_means,
-        code_norms, adjacency, tree_hyperplanes,
+        code_norms, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
         tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
         n_neighbors, min_distance, normalize_query, tree_normalize_query,
         prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
+        route_centroids, route_bias, hints, page_size,
     )
+
+
+def compute_code_statistics(codes, q_scales, bits, kernel):
+    """``(code_means, code_norms)`` of aligned codes, as an integer-query search
+    needs them (norms only for squared euclidean)."""
+    layout_scales = code_layout_scales(
+        np.asarray(q_scales, dtype=np.float32), bits, codes.shape[1]
+    )
+    return _code_statistics(codes, layout_scales, kernel == KERNEL_SQEUCLIDEAN)
 
 
 def code_layout_scales(q_scales, bits, width):
@@ -645,13 +680,15 @@ def _query_state(integer, kernel, bits, query, shift, mips_const, index):
             kernel, bits, query, shift, mips_const, index.q_offsets, index.q_scales,
             index.code_means, index.code_norms,
         )
-        a = np.zeros((1, 0), dtype=np.float32)
-        b = np.zeros((1, 0), dtype=np.float32)
+        # (Built by reshaping: a constant (1, 0) shape is mistyped when this is
+        # inlined into a parallel loop.)
+        a = np.zeros(0, dtype=np.float32).reshape((1, 0))
+        b = np.zeros(0, dtype=np.float32).reshape((1, 0))
         base = np.float32(0.0)
     else:
         a, b, base = _transform_query(kernel, bits, query, index.q_offsets, index.q_scales)
         base += shift
-        weights = np.zeros((1, 0), dtype=np.int8)
+        weights = np.zeros(0, dtype=np.int8).reshape((1, 0))
         # mips: the dot code distance d = 1 - <q, x> becomes 2 d + offset
         offset = mips_const - np.float32(2.0) if kernel == KERNEL_MIPS else np.float32(0.0)
         scale = np.float32(0.0)
@@ -773,24 +810,33 @@ def _project_query(kernel, query, projection8, projection_scale, mean):
 )
 def _search_codes(
     state, tree_current_query, heap_priorities, heap_indices, k, epsilon, visited,
-    rng_state, codes, adjacency, tree_hyperplanes, tree_offsets, tree_children,
-    tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
-    bits, prefetch_lines, adjacency_lines, integer,
+    rng_state, codes, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
+    tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
+    bits, prefetch_lines, adjacency_lines, integer, route_centroids, route_bias,
+    hints, page_size,
 ):
+    marked = np.empty(MARKED_CAPACITY, dtype=np.int32)
+    marked[0] = 0
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
     seed_i = np.empty(SEED_CAPACITY, dtype=np.int32)
     n_seeds = 0
 
+    first_tree, last_tree = _routed_trees(
+        tree_current_query, route_centroids, route_bias, n_search_trees
+    )
     n_initial_points = 0
     if tree_leaf_budget == 1:
-        for tree_num in range(n_search_trees):
+        for tree_num in range(first_tree, last_tree):
             leaf_start, leaf_end = _tree_leaf(
                 tree_current_query, tree_num, tree_hyperplanes, tree_offsets, tree_children,
                 rng_state,
             )
+            if hints[HINT_CODES]:
+                for j in range(leaf_start, leaf_end):
+                    advise_rows(codes, tree_indices[tree_num, j], 1, page_size)
             for j in range(leaf_start, leaf_end):
                 candidate = tree_indices[tree_num, j]
-                if check_and_mark_visited(visited, candidate) == 0:
+                if _visit(visited, candidate, marked):
                     d = np.float32(_code_distance(kernel, bits, integer, state, codes, candidate))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     if n_seeds == seed_d.shape[0]:
@@ -801,12 +847,16 @@ def _search_codes(
         leaf_bounds = np.empty((tree_leaf_budget, 2), dtype=np.int32)
         leaf_count = _tree_spill_leaves(
             tree_current_query, rng_state, leaf_bounds, tree_hyperplanes, tree_offsets,
-            tree_children, tree_leaf_budget,
+            tree_children, tree_leaf_budget, first_tree,
         )
+        if hints[HINT_CODES]:
+            for leaf_num in range(leaf_count):
+                for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
+                    advise_rows(codes, tree_indices[first_tree, j], 1, page_size)
         for leaf_num in range(leaf_count):
             for j in range(leaf_bounds[leaf_num, 0], leaf_bounds[leaf_num, 1]):
-                candidate = tree_indices[0, j]
-                if check_and_mark_visited(visited, candidate) == 0:
+                candidate = tree_indices[first_tree, j]
+                if _visit(visited, candidate, marked):
                     d = np.float32(_code_distance(kernel, bits, integer, state, codes, candidate))
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     if n_seeds == seed_d.shape[0]:
@@ -815,36 +865,62 @@ def _search_codes(
                     n_initial_points += 1
 
     if n_seeds == 0:
+        _clear_visited(visited, marked)
         return
 
     distance_bound = _distance_bound(heap_priorities, heap_indices, epsilon, min_distance)
     d_vertex = seed_d[0]
     vertex = seed_i[0]
     n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
-    pending = np.empty(adjacency.shape[1] + 4, dtype=np.int32)
+    beam = max(np.int64(1), np.int64(hints[HINT_BEAM]))
+    width = adjacency.shape[1]
+    pending = np.empty(beam * width + 4, dtype=np.int32)
     pending_d = np.empty(4, dtype=np.float32)
+    batch = np.empty(beam, dtype=np.int32)
 
     while d_vertex < distance_bound:
-        if n_seeds + adjacency.shape[1] > seed_d.shape[0]:
+        if n_seeds + beam * width > seed_d.shape[0]:
             seed_d, seed_i = _grow_seeds(
-                seed_d, seed_i, n_seeds, n_seeds + adjacency.shape[1]
+                seed_d, seed_i, n_seeds, n_seeds + beam * width
             )
+        # The vertices expanded together (see search.HINT_BEAM).
+        batch[0] = vertex
+        n_batch = 1
+        while n_batch < beam and n_seeds > 0 and seed_d[0] < distance_bound:
+            batch[n_batch] = seed_i[0]
+            n_batch += 1
+            n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
         if adjacency_lines > 0 and n_seeds > 0:
             # The closest remaining candidate is likely expanded next: fetch its
-            # adjacency row (at a fixed, cache-aligned offset) while this vertex
-            # is processed.
-            prefetch_row(adjacency, seed_i[0], adjacency_lines)
+            # neighbour list while this vertex is processed.
+            _prefetch_neighbours(
+                adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
+            )
+        if hints[HINT_GRAPH]:
+            if n_seeds > 0:
+                _advise_neighbours(
+                    adjacency, graph_indptr, graph_indices, seed_i[0], page_size
+                )
+            for b in range(1, n_batch):
+                _advise_neighbours(
+                    adjacency, graph_indptr, graph_indices, batch[b], page_size
+                )
         n_pending = 0
-        row = adjacency[vertex]
-        for j in range(row.shape[0]):
-            candidate = row[j]
-            if candidate < 0:
-                break
-            if check_and_mark_visited(visited, candidate) == 0:
-                pending[n_pending] = candidate
-                n_pending += 1
-                if prefetch_lines > 0:
-                    _prefetch_code(integer, state, codes, candidate, prefetch_lines)
+        for b in range(n_batch):
+            row, row_start, row_end = _neighbour_range(
+                adjacency, graph_indptr, graph_indices, batch[b]
+            )
+            for j in range(row_start, row_end):
+                candidate = row[j]
+                if candidate < 0:
+                    break
+                if _visit(visited, candidate, marked):
+                    pending[n_pending] = candidate
+                    n_pending += 1
+                    if prefetch_lines > 0:
+                        _prefetch_code(integer, state, codes, candidate, prefetch_lines)
+                    if hints[HINT_CODES]:
+                        advise_rows(codes, candidate, 1, page_size)
 
         r = 0
         while r + 4 <= n_pending:
@@ -875,6 +951,9 @@ def _search_codes(
         d_vertex = seed_d[0]
         vertex = seed_i[0]
         n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
+
+    _clear_visited(visited, marked)
+
 
 
 @numba.njit(inline="always", fastmath=True)
@@ -994,79 +1073,99 @@ def _rerank_half(
 
 
 @numba.njit(inline="always", fastmath=True)
-def _search_quantized_serial(
+def _search_quantized(
     index, query_points, tree_query_points, candidates, result, k, epsilon, rerank_width,
     visited, query_is_normalized, rng_state, kernel, bits, integer,
 ):
+    """Search each query's codes, then rerank its candidates.
+
+    ``visited`` holds one or more visited sets of ``n // 8 + 1`` bytes, one
+    after another (see search.parallel_visited); the queries are split into as
+    many contiguous chunks, each searched with its own set, which its searches
+    leave clear (see search._clear_visited). Compiled with ``parallel=True``
+    the chunks are searched in parallel, otherwise one after another.
+    """
     codes = index.codes
     data = index.data
-    internal_rng_state = np.copy(rng_state)
     n_candidates = candidates[0].shape[1]
-    for i in range(query_points.shape[0]):
-        visited[:] = 0
-        cand_priorities = candidates[1][i]
-        cand_indices = candidates[0][i]
-        cand_priorities[:] = np.inf
-        cand_indices[:] = -1
-        out_priorities = result[1][i]
-        out_indices = result[0][i]
-        out_priorities[:] = np.inf
-        out_indices[:] = -1
-        ok, current_query, tree_current_query = _prepare_queries(
-            i, query_points, tree_query_points, query_is_normalized, index.normalize_query,
-            index.tree_normalize_query,
-        )
-        if not ok:
-            continue
-        mips_const = np.float32(0.0)
-        if kernel == KERNEL_MIPS:
-            # |q|**2 + M**2, so that distances are squared euclidean on the augmented data
-            for t in range(current_query.shape[0]):
-                mips_const += current_query[t] * current_query[t]
-            mips_const += index.mips_norm2
-        if index.projection8.shape[1] > 0:
-            projected, shift = _project_query(
-                kernel, current_query, index.projection8, index.projection_scale,
-                index.projection_mean,
+    n_queries = query_points.shape[0]
+    set_size = data.shape[0] // 8 + 1
+    n_chunks = min(n_queries, max(1, visited.shape[0] // set_size))
+    for chunk in numba.prange(n_chunks):
+        chunk_visited = visited[chunk * set_size : (chunk + 1) * set_size]
+        internal_rng_state = np.copy(rng_state)
+        for i in range(chunk * n_queries // n_chunks, (chunk + 1) * n_queries // n_chunks):
+            cand_priorities = candidates[1][i]
+            cand_indices = candidates[0][i]
+            cand_priorities[:] = np.inf
+            cand_indices[:] = -1
+            out_priorities = result[1][i]
+            out_indices = result[0][i]
+            out_priorities[:] = np.inf
+            out_indices[:] = -1
+            ok, current_query, tree_current_query = _prepare_queries(
+                i, query_points, tree_query_points, query_is_normalized, index.normalize_query,
+                index.tree_normalize_query,
             )
-            state = _query_state(integer, kernel, bits, projected, shift, mips_const, index)
-        else:
-            state = _query_state(
-                integer, kernel, bits, current_query, np.float32(0.0), mips_const, index
+            if not ok:
+                continue
+            mips_const = np.float32(0.0)
+            if kernel == KERNEL_MIPS:
+                # |q|**2 + M**2, so that distances are squared euclidean on the augmented data
+                for t in range(current_query.shape[0]):
+                    mips_const += current_query[t] * current_query[t]
+                mips_const += index.mips_norm2
+            if index.projection8.shape[1] > 0:
+                projected, shift = _project_query(
+                    kernel, current_query, index.projection8, index.projection_scale,
+                    index.projection_mean,
+                )
+                state = _query_state(integer, kernel, bits, projected, shift, mips_const, index)
+            else:
+                state = _query_state(
+                    integer, kernel, bits, current_query, np.float32(0.0), mips_const, index
+                )
+            _search_codes(
+                state, tree_current_query, cand_priorities, cand_indices, n_candidates,
+                epsilon, chunk_visited, internal_rng_state, codes, index.adjacency,
+                index.graph_indptr, index.graph_indices,
+                index.tree_hyperplanes, index.tree_offsets, index.tree_children,
+                index.tree_indices, index.n_search_trees, index.tree_leaf_budget,
+                index.n_neighbors, index.min_distance, kernel, bits,
+                index.prefetch_lines, index.adjacency_lines, integer,
+                index.route_centroids, index.route_bias, index.hints, index.page_size,
             )
-        _search_codes(
-            state, tree_current_query, cand_priorities, cand_indices, n_candidates,
-            epsilon, visited, internal_rng_state, codes, index.adjacency,
-            index.tree_hyperplanes, index.tree_offsets, index.tree_children,
-            index.tree_indices, index.n_search_trees, index.tree_leaf_budget,
-            index.n_neighbors, index.min_distance, kernel, bits,
-            index.prefetch_lines, index.adjacency_lines, integer,
-        )
-        # Keep the best rerank_width candidates (by code distance), then rerank.
-        n_valid = 0
-        for j in range(n_candidates):
-            if cand_indices[j] >= 0:
-                cand_indices[n_valid] = cand_indices[j]
-                cand_priorities[n_valid] = cand_priorities[j]
-                n_valid += 1
-        n_rerank = n_valid
-        if 0 < rerank_width < n_valid:
-            order = np.argsort(cand_priorities[:n_valid])
-            best = cand_indices[:n_valid][order[:rerank_width]].copy()
-            cand_indices[:rerank_width] = best
-            n_rerank = rerank_width
-        if index.rerank_half:
-            _rerank_half(
-                current_query, cand_indices, n_rerank, index.rerank16, index.rerank_scale,
-                out_priorities, out_indices, kernel, index.rerank_prefetch_lines, mips_const,
-            )
-        else:
-            # mips: exact squared euclidean distances on the augmented data
-            _rerank(
-                current_query, cand_indices, n_rerank, data, out_priorities, out_indices,
-                KERNEL_SQEUCLIDEAN if kernel == KERNEL_MIPS else kernel,
-                index.rerank_prefetch_lines,
-            )
+            # Keep the best rerank_width candidates (by code distance), then rerank.
+            n_valid = 0
+            for j in range(n_candidates):
+                if cand_indices[j] >= 0:
+                    cand_indices[n_valid] = cand_indices[j]
+                    cand_priorities[n_valid] = cand_priorities[j]
+                    n_valid += 1
+            n_rerank = n_valid
+            if 0 < rerank_width < n_valid:
+                order = np.argsort(cand_priorities[:n_valid])
+                best = cand_indices[:n_valid][order[:rerank_width]].copy()
+                cand_indices[:rerank_width] = best
+                n_rerank = rerank_width
+            if index.hints[HINT_ROWS]:
+                for j in range(n_rerank):
+                    if index.rerank_half:
+                        advise_rows(index.rerank16, cand_indices[j], 1, index.page_size)
+                    else:
+                        advise_rows(data, cand_indices[j], 1, index.page_size)
+            if index.rerank_half:
+                _rerank_half(
+                    current_query, cand_indices, n_rerank, index.rerank16, index.rerank_scale,
+                    out_priorities, out_indices, kernel, index.rerank_prefetch_lines, mips_const,
+                )
+            else:
+                # mips: exact squared euclidean distances on the augmented data
+                _rerank(
+                    current_query, cand_indices, n_rerank, data, out_priorities, out_indices,
+                    KERNEL_SQEUCLIDEAN if kernel == KERNEL_MIPS else kernel,
+                    index.rerank_prefetch_lines,
+                )
     return result
 
 
@@ -1091,7 +1190,7 @@ def _search_and_finish(
         np.empty((n_queries, k), dtype=np.int32),
         np.empty((n_queries, k), dtype=np.float32),
     )
-    _search_quantized_serial(
+    _search_quantized(
         index, query_points, query_points, candidates, result, k, epsilon, rerank_width,
         visited, query_is_normalized, rng_state, kernel, bits, integer,
     )
@@ -1253,6 +1352,156 @@ _DISPATCH = {
 }
 
 
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq8_sqeuclidean(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 8, False,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq8_alternative_dot(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_ALT_DOT, 8, False,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq4_sqeuclidean(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 4, False,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq4_alternative_dot(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_ALT_DOT, 4, False,
+    )
+
+
+# The same searches over int8 query weights and integer code dot products
+# (``integer_dot``); these need codes from ``aligned_padded_codes``.
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq8_sqeuclidean_int(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 8, True,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq8_alternative_dot_int(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_ALT_DOT, 8, True,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq4_sqeuclidean_int(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 4, True,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq4_alternative_dot_int(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_ALT_DOT, 4, True,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq8_mips(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_MIPS, 8, False,
+    )
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq8_mips_int(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_MIPS, 8, True,
+    )
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq4_mips(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_MIPS, 4, False,
+    )
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def parallel_search_sq4_mips_int(
+    index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+    query_is_normalized, rng_state,
+):
+    return _search_and_finish(
+        index, query_points, k, candidate_width, epsilon, rerank_width, visited,
+        query_is_normalized, rng_state, KERNEL_MIPS, 4, True,
+    )
+
+
+# The same searches, their batches' queries searched in parallel.
+_PARALLEL_DISPATCH = {
+    (8, KERNEL_SQEUCLIDEAN, False): parallel_search_sq8_sqeuclidean,
+    (8, KERNEL_ALT_DOT, False): parallel_search_sq8_alternative_dot,
+    (4, KERNEL_SQEUCLIDEAN, False): parallel_search_sq4_sqeuclidean,
+    (4, KERNEL_ALT_DOT, False): parallel_search_sq4_alternative_dot,
+    (8, KERNEL_SQEUCLIDEAN, True): parallel_search_sq8_sqeuclidean_int,
+    (8, KERNEL_ALT_DOT, True): parallel_search_sq8_alternative_dot_int,
+    (4, KERNEL_SQEUCLIDEAN, True): parallel_search_sq4_sqeuclidean_int,
+    (4, KERNEL_ALT_DOT, True): parallel_search_sq4_alternative_dot_int,
+    (8, KERNEL_MIPS, False): parallel_search_sq8_mips,
+    (4, KERNEL_MIPS, False): parallel_search_sq4_mips,
+    (8, KERNEL_MIPS, True): parallel_search_sq8_mips_int,
+    (4, KERNEL_MIPS, True): parallel_search_sq4_mips_int,
+}
+
+
 def default_code_prefetch_lines(codes):
     return default_prefetch_lines(codes)
 
@@ -1268,6 +1517,8 @@ def make_quantized_search_function(
     prefetch_lines=None, rerank_prefetch_lines=None, adjacency_lines=None,
     rerank16=None, rerank_scale=1.0, projection8=None, projection_scale=None,
     projection_mean=None, integer_query=False, vertex_order=None, mips_norm2=0.0,
+    route_centroids=None, route_bias=None, graph_layout="padded", code_statistics=None,
+    parallel=False,
 ):
     """Bind an index's arrays to the cached quantized search function.
 
@@ -1283,26 +1534,31 @@ def make_quantized_search_function(
     already, see ``aligned_padded_codes``).
     For ``KERNEL_MIPS`` ``data`` (and ``rerank16``) are the augmented data, the
     codes are of its features but the last, and ``mips_norm2`` is ``M**2``.
+    ``graph_layout`` is how the search holds the graph (see
+    :func:`pynndescent.search.graph_arrays`). ``code_statistics`` is
+    ``code_statistics(codes, q_scales, bits, kernel)`` of the (aligned) codes, if
+    already known: an integer-query index otherwise computes it from every code.
+    With ``parallel`` a batch's queries are searched in parallel, one chunk of
+    them per visited set in ``visited`` (see search.parallel_visited).
     """
     integer_query = bool(integer_query)
-    dispatcher = _DISPATCH[(bits, kernel, integer_query)]
+    dispatcher = (_PARALLEL_DISPATCH if parallel else _DISPATCH)[(bits, kernel, integer_query)]
     if integer_query:
         codes = aligned_padded_codes(codes)
-        layout_scales = code_layout_scales(
-            np.asarray(q_scales, dtype=np.float32), bits, codes.shape[1]
-        )
-        code_means, code_norms = _code_statistics(
-            codes, layout_scales, kernel == KERNEL_SQEUCLIDEAN
-        )
+        if code_statistics is None:
+            code_statistics = compute_code_statistics(codes, q_scales, bits, kernel)
+        code_means, code_norms = code_statistics
     else:
         code_means = np.zeros((1, 0), dtype=np.float32)
         code_norms = np.zeros((0, 1), dtype=np.float32)
     hyperplanes, offsets, children, tree_indices = stack_search_forest(
         search_forest, data.shape[0]
     )
-    adjacency = padded_adjacency(indptr, indices)
-    if adjacency_lines is None:
-        adjacency_lines = default_adjacency_lines(adjacency)
+    route_centroids, route_bias = route_arrays(route_centroids, route_bias, search_forest)
+    adjacency, graph_indptr, graph_indices, adjacency_lines = graph_arrays(
+        indptr, indices, graph_layout, adjacency_lines
+    )
+    hints, page_size = default_hints()
     if prefetch_lines is None:
         prefetch_lines = default_code_prefetch_lines(codes)
     if vertex_order is None:
@@ -1337,6 +1593,8 @@ def make_quantized_search_function(
         _readonly(code_means, np.float32),
         _readonly(code_norms, np.float32),
         _readonly(adjacency, np.int32),
+        _readonly(graph_indptr, np.int64),
+        _readonly(graph_indices, np.int32),
         _readonly(hyperplanes, np.float32),
         _readonly(offsets, np.float32),
         _readonly(children, np.int32),
@@ -1351,6 +1609,10 @@ def make_quantized_search_function(
         np.int64(rerank_prefetch_lines),
         np.int64(adjacency_lines),
         np.float32(mips_norm2),
+        _readonly(route_centroids, np.float32),
+        _readonly(route_bias, np.float32),
+        hints,
+        page_size,
     )
     signature = (
         numba.typeof(index),
@@ -1366,7 +1628,9 @@ def make_quantized_search_function(
     try:
         dispatcher.compile(signature)
         entry_point = dispatcher.overloads[signature].entry_point
-        return functools.partial(entry_point, index)
+        search = functools.partial(entry_point, index)
+        search.hints = hints
+        return search
     except (AttributeError, KeyError, TypeError):
         pass
 
@@ -1381,4 +1645,5 @@ def make_quantized_search_function(
             bool(query_is_normalized), rng_state,
         )
 
+    search.hints = hints
     return search

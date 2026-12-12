@@ -101,6 +101,7 @@ from pynndescent.query_sample import (
 from pynndescent.search import (
     _distance_bound,
     make_cached_search_function,
+    parallel_visited,
     deheap_sort_serial,
     deheap_sort_parallel,
 )
@@ -2182,8 +2183,17 @@ class NNDescent:
             self.parallel_batch_queries,
             prefetch_lines=getattr(self, "_prefetch_lines", None),
             adjacency_lines=getattr(self, "_adjacency_lines", None),
+            route_centroids=getattr(self, "_route_centroids", None),
+            route_bias=getattr(self, "_route_bias", None),
+            graph_layout=getattr(self, "_graph_layout", "padded"),
         )
         self._uses_cached_search = True
+        # The cached search leaves the visited set clear after each query, and
+        # so needs it clear before the first (another search may have left it
+        # marked). A parallel batch search has one per thread.
+        self._visited = parallel_visited(
+            data.shape[0], numba.get_num_threads() if self.parallel_batch_queries else 1
+        )
         self._deheap_function = (
             deheap_sort_parallel if self.parallel_batch_queries else deheap_sort_serial
         )
@@ -2227,6 +2237,11 @@ class NNDescent:
                 self._build_fast_query_plan()
                 return
         self._uses_cached_search = False
+        if getattr(self, "_route_centroids", None) is not None:
+            raise ValueError(
+                "a routed search forest needs the cached search function (dense "
+                "float32 data, euclidean, cosine or dot, compile_search=False)"
+            )
 
         if self.tree_init:
             n_search_trees = len(self._search_forest)
@@ -3496,8 +3511,17 @@ class NNDescent:
             integer_query=integer_query,
             vertex_order=self._vertex_order,
             mips_norm2=float(self._mips_max_norm) ** 2 if mips else 0.0,
+            route_centroids=getattr(self, "_route_centroids", None),
+            route_bias=getattr(self, "_route_bias", None),
+            graph_layout=getattr(self, "_graph_layout", "padded"),
+            code_statistics=getattr(self, "_sq_code_statistics", None),
+            parallel=self.parallel_batch_queries,
         )
         self._uses_cached_search = True
+        # See _init_cached_search_function
+        self._visited = parallel_visited(
+            data.shape[0], numba.get_num_threads() if self.parallel_batch_queries else 1
+        )
         self._deheap_function = deheap_sort_serial
         self._fast_plan = None
         # Per-index decisions for _sq_query, made once: the search function, the
