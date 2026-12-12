@@ -12,6 +12,10 @@ from sklearn.neighbors import BallTree
 from sklearn.preprocessing import normalize
 
 
+# Reference spellings accepted by current scikit-learn versions.
+BINARY_REFERENCE_METRICS = {"matching": "hamming", "sokalmichener": "rogerstanimoto"}
+
+
 @pytest.mark.parametrize(
     "metric",
     [
@@ -67,12 +71,8 @@ def test_spatial_check(spatial_data, metric):
     ],
 )
 def test_binary_check(binary_data, metric):
-    # In never versions of scipy sokalmichener was deprecated for rogerstanimoto
-    # They should be the same in scipy's implementation
-    if metric == 'sokalmichener':
-        dist_matrix = pairwise_distances(binary_data, metric='rogerstanimoto')
-    else:
-        dist_matrix = pairwise_distances(binary_data, metric=metric)
+    reference_metric = BINARY_REFERENCE_METRICS.get(metric, metric)
+    dist_matrix = pairwise_distances(binary_data, metric=reference_metric)
     if metric in ("jaccard", "dice", "sokalsneath", "yule"):
         dist_matrix[np.where(~np.isfinite(dist_matrix))] = 0.0
     if metric == "russellrao":
@@ -178,14 +178,10 @@ def test_sparse_spatial_check(sparse_spatial_data, metric, decimal=6):
 )
 def test_sparse_binary_check(sparse_binary_data, metric):
     if metric in spdist.sparse_named_distances:
-        if metric == "sokalmichener":
-            dist_matrix = pairwise_distances(
-                np.asarray(sparse_binary_data.todense()), metric="rogerstanimoto"
-            )        
-        else:
-            dist_matrix = pairwise_distances(
-                np.asarray(sparse_binary_data.todense()), metric=metric
-            )
+        reference_metric = BINARY_REFERENCE_METRICS.get(metric, metric)
+        dist_matrix = pairwise_distances(
+            np.asarray(sparse_binary_data.todense()), metric=reference_metric
+        )
     if metric in ("jaccard", "dice", "sokalsneath"):
         dist_matrix[np.where(~np.isfinite(dist_matrix))] = 0.0
     if metric == "russellrao":
@@ -193,7 +189,7 @@ def test_sparse_binary_check(sparse_binary_data, metric):
         # And because distance between all zero vectors should be zero
         dist_matrix[10, 11] = 0.0
         dist_matrix[11, 10] = 0.0
-    
+
 
     dist_function = spdist.sparse_named_distances[metric]
     if metric in spdist.sparse_need_n_features:
