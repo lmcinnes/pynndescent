@@ -12,7 +12,7 @@ from pynndescent.optimal_transport import (
     network_simplex_core,
     total_cost,
     ProblemStatus,
-    sinkhorn_transport_plan,
+    sinkhorn_distance,
 )
 
 from numba import types
@@ -1553,8 +1553,8 @@ def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
     Raises
     ------
     ValueError
-        If the scaling becomes non-finite. Increase the regularization or
-        rescale the cost matrix.
+        If scaling becomes non-finite or kernel underflow prevents matching the
+        marginals. Increase the regularization or rescale the cost matrix.
     """
     row_mask = x != 0
     col_mask = y != 0
@@ -1570,17 +1570,7 @@ def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
 
     sub_cost = cost[row_mask, :][:, col_mask].astype(np.float64)
 
-    transport_plan = sinkhorn_transport_plan(
-        a, b, cost=sub_cost, regularization=regularization
-    )
-    dim_i = transport_plan.shape[0]
-    dim_j = transport_plan.shape[1]
-    result = 0.0
-    for i in range(dim_i):
-        for j in range(dim_j):
-            result += transport_plan[i, j] * sub_cost[i, j]
-
-    return result
+    return sinkhorn_distance(a, b, cost=sub_cost, regularization=regularization)
 
 
 @numba.njit()

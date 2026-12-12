@@ -1094,11 +1094,11 @@ def sinkhorn_iterations_batch(x, y, u, v, K, max_iter=1000, error_tolerance=1e-9
 
 
 @numba.njit(cache=True)
-def sinkhorn_transport_plan(
+def _sinkhorn_scalings(
     x,
     y,
-    cost=_dummy_cost,
-    regularization=1.0,
+    cost,
+    regularization,
     max_iter=1000,
     error_tolerance=1e-9,
     change_tolerance=1e-9,
@@ -1120,22 +1120,74 @@ def sinkhorn_transport_plan(
         change_tolerance=change_tolerance,
     )
 
+    return K, u, v
+
+
+@numba.njit(cache=True)
+def sinkhorn_transport_plan(
+    x,
+    y,
+    cost=_dummy_cost,
+    regularization=1.0,
+    max_iter=1000,
+    error_tolerance=1e-9,
+    change_tolerance=1e-9,
+):
+    K, u, v = _sinkhorn_scalings(
+        x, y, cost, regularization, max_iter, error_tolerance, change_tolerance
+    )
     return transport_plan(K, u, v)
 
 
 @numba.njit(cache=True)
-def sinkhorn_distance(x, y, cost=_dummy_cost, regularization=1.0):
-    transport_plan = sinkhorn_transport_plan(
-        x, y, cost=cost, regularization=regularization
+def _sinkhorn_supports_marginals(K, x, y, tolerance):
+    """Check if a feasible plan can keep its mass on the kernel support."""
+    n, m = K.shape
+    if n + m > np.iinfo(np.uint16).max:
+        return False
+
+    # The minimum unit cost is the mass that must cross zero kernel entries.
+    nodes, tree, graph = allocate_graph_structures(n, m, False)
+    initialize_supply(x, -y, graph, nodes.supply)
+    initialize_cost((K == 0.0).astype(np.float64), graph, nodes.cost)
+    if not initialize_graph_structures(graph, nodes, tree):
+        return False
+    status = network_simplex_core(nodes, tree, graph, 100000)
+    return (
+        status == ProblemStatus.OPTIMAL
+        and total_cost(nodes.flow, nodes.cost) <= tolerance
     )
-    dim_i = transport_plan.shape[0]
-    dim_j = transport_plan.shape[1]
+
+
+@numba.njit(cache=True)
+def _sinkhorn_cost(K, u, v, x, y, cost):
+    plan = transport_plan(K, u, v)
+    underflowed = False
     result = 0.0
-    for i in range(dim_i):
-        for j in range(dim_j):
-            result += transport_plan[i, j] * cost[i, j]
+    for i in range(plan.shape[0]):
+        for j in range(plan.shape[1]):
+            if K[i, j] == 0.0 and np.isfinite(cost[i, j]):
+                underflowed = True
+            result += plan[i, j] * cost[i, j]
+
+    if underflowed:
+        # The final scaling update already enforces the left marginal.
+        tolerance = max(1e-9, 8 * np.finfo(K.dtype).eps)
+        if not right_marginal_error(u, K, v, y) <= tolerance and not (
+            _sinkhorn_supports_marginals(K, x, y, tolerance)
+        ):
+            raise ValueError(
+                "Sinkhorn kernel underflow left the marginals unmatched. "
+                "Increase regularization or rescale the cost matrix."
+            )
 
     return result
+
+
+@numba.njit(cache=True)
+def sinkhorn_distance(x, y, cost=_dummy_cost, regularization=1.0):
+    K, u, v = _sinkhorn_scalings(x, y, cost, regularization)
+    return _sinkhorn_cost(K, u, v, x, y, cost)
 
 
 @numba.njit(fastmath=True, parallel=True, cache=False)
@@ -1189,13 +1241,6 @@ def make_fixed_cost_sinkhorn_distance(cost, regularization=1.0):
             K,
         )
 
-        current_plan = transport_plan(K, u, v)
-
-        result = 0.0
-        for i in range(dim_x):
-            for j in range(dim_y):
-                result += current_plan[i, j] * cost[i, j]
-
-        return result
+        return _sinkhorn_cost(K, u, v, x, y, cost)
 
     return closure
