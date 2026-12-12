@@ -525,9 +525,23 @@ def _cluster_rcm_order(order, bounds, g_idx, verbose=False):
     return out
 
 
+def _rows_files(wd, row_order):
+    """The files of the global rows in ``row_order``: ``(rows, order, spec,
+    marker)``. Each order has its own, so that writing the rows in one order
+    never rewrites a file an index may have memory-mapped (which Windows does
+    not allow), and indexes of both orders can be kept."""
+    return (
+        wd.sub("global", f"rows_{row_order}.npy"),
+        wd.sub("global", f"order_{row_order}.npy"),
+        wd.sub("global", f"rows_{row_order}.spec.json"),
+        f"global/rows_{row_order}",
+    )
+
+
 def _prepare_rows(wd, config, graph_name, row_order, verbose=False):
-    """Write the rows of a global index, once, to ``work_dir/global/rows.npy``
-    and their build row ids to ``global/order.npy``; return ``(order, bounds)``.
+    """Write the rows of a global index in ``row_order``, once, to
+    ``work_dir/global/rows_{row_order}.npy`` and their build row ids to
+    ``global/order_{row_order}.npy``; return ``(order, bounds)``.
 
     Rows are grouped by their first cluster (``bounds[j]:bounds[j+1]`` are
     cluster j's), each from that cluster's shard (so cosine rows are already
@@ -535,16 +549,15 @@ def _prepare_rows(wd, config, graph_name, row_order, verbose=False):
     in reverse Cuthill-McKee order of the k-NN graph (``"rcm"``)."""
     if row_order not in ROW_ORDERS:
         raise ValueError(f"row_order must be one of {ROW_ORDERS}, got {row_order!r}")
+    rows_path, order_path, spec_path, marker = _rows_files(wd, row_order)
     N, d = config["n_rows"], config["n_features"]
     primary = np.asarray(np.load(wd.sub("labels.npy"), mmap_mode="r")[:, 0])
     counts = np.bincount(primary, minlength=config["n_clusters"])
     bounds = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-    order_path = wd.sub("global", "order.npy")
     spec = {"graph": graph_name, "row_order": row_order}
-    spec_path = wd.sub("global", "rows.spec.json")
-    if wd.is_done("global/rows") and _read_spec(spec_path) == spec:
+    if wd.is_done(marker) and _read_spec(spec_path) == spec:
         return np.load(order_path), bounds
-    wd.clear("global/rows")
+    wd.clear(marker)
     t0 = time.time()
     order = np.argsort(primary, kind="stable").astype(np.int32)
     if row_order == "rcm":
@@ -552,7 +565,6 @@ def _prepare_rows(wd, config, graph_name, row_order, verbose=False):
         order = _cluster_rcm_order(order, bounds, g_idx, verbose)
     position = np.empty(N, dtype=np.int64)
     position[order] = np.arange(N)
-    rows_path = wd.sub("global", "rows.npy")
     out = np.lib.format.open_memmap(rows_path, mode="w+", dtype=np.float32, shape=(N, d))
     for j in range(bounds.shape[0] - 1):
         a, b = int(bounds[j]), int(bounds[j + 1])
@@ -573,7 +585,7 @@ def _prepare_rows(wd, config, graph_name, row_order, verbose=False):
     del out
     np.save(order_path, order)
     _write_spec(spec_path, spec)
-    wd.mark_done("global/rows")
+    wd.mark_done(marker)
     if verbose:
         print(ts(), f"global rows written ({time.time() - t0:.1f}s)")
     return order, bounds
@@ -658,7 +670,7 @@ def _save_global_index(index, out_dir):
     """Save a prepared global index to ``out_dir``: its large arrays as ``.npy``
     files (the graph, the trees concatenated, the codes and their statistics),
     and the rest of its state, small, as ``state.pkl``. The rows and their
-    order are the work directory's (``global/rows.npy``, ``global/order.npy``)."""
+    order are the work directory's (see :func:`_rows_files`)."""
     state = index.__getstate__()
     graph = state.pop("_search_graph")
     np.save(os.path.join(out_dir, "graph_indptr.npy"), graph.indptr)
@@ -705,10 +717,11 @@ def prepare_global(
     :class:`GlobalIndex` loads into memory or memory-maps, as its memory budget
     allows:
 
-    * the rows are written once to ``work_dir/global/rows.npy``, grouped by
-      their first cluster and ordered within it so that rows a search reads
-      together sit close together on disk (see ``row_order``); their build row
-      ids are in ``global/order.npy``. Indexes of any name share them;
+    * the rows are written once to ``work_dir/global/rows_{row_order}.npy``,
+      grouped by their first cluster and ordered within it so that rows a
+      search reads together sit close together on disk (see ``row_order``);
+      their build row ids are in ``global/order_{row_order}.npy``. Indexes of
+      any name prepared with the same ``row_order`` share them;
     * the build's final k-NN graph is renumbered to that order, and the search
       graph and trees are built from it with the rows memory-mapped;
     * the index goes to ``work_dir/global/{name}/``: the search graph as CSR
@@ -742,8 +755,8 @@ def prepare_global(
         Order of the rows within a cluster: reverse Cuthill-McKee on the
         cluster's part of the k-NN graph, which puts graph neighbours in nearby
         rows, or build id order (``"cluster"``). On MSMARCO a search reads
-        15-35% fewer disk blocks of codes and graph in RCM order. Changing it
-        rewrites the rows, and every index must then be prepared again.
+        15-35% fewer disk blocks of codes and graph in RCM order. Each order
+        has its own copy of the rows, written by the first index that uses it.
     index_kwds: dict, optional
         Extra keyword arguments for the :class:`NNDescent` index, for instance
         ``pruning_degree_multiplier``, ``search_tree_leaf_size``,
@@ -795,7 +808,7 @@ def prepare_global(
     g_idx = np.where(g_idx >= 0, position[np.maximum(g_idx, 0)], -1).astype(np.int32)
     del position
 
-    rows = np.load(wd.sub("global", "rows.npy"), mmap_mode="r")
+    rows = np.load(_rows_files(wd, row_order)[0], mmap_mode="r")
     index = NNDescent(
         rows,
         metric="euclidean",
@@ -958,8 +971,11 @@ class GlobalIndex:
         if not wd.is_done(f"global/{name}"):
             raise ValueError(f"{work_dir} has no global index {name!r}; run prepare_global")
         spec = _read_spec(wd.sub("global", f"{name}.spec.json")) or {}
-        rows_spec = _read_spec(wd.sub("global", "rows.spec.json"))
-        if not wd.is_done("global/rows") or rows_spec != {
+        rows_path, order_path, rows_spec_path, rows_marker = _rows_files(
+            wd, spec.get("row_order", "rcm")
+        )
+        rows_spec = _read_spec(rows_spec_path)
+        if not wd.is_done(rows_marker) or rows_spec != {
             "graph": spec.get("graph"), "row_order": spec.get("row_order")
         }:
             raise ValueError(
@@ -998,13 +1014,13 @@ class GlobalIndex:
         parts = [
             ("graph_indptr", os.path.join(d, "graph_indptr.npy")),
             ("graph_indices", os.path.join(d, "graph_indices.npy")),
-            ("vertex_order", wd.sub("global", "order.npy")),
+            ("vertex_order", order_path),
         ]
         if os.path.exists(os.path.join(d, "code_norms.npy")):
             parts.append(("code_norms", os.path.join(d, "code_norms.npy")))
         if os.path.exists(os.path.join(d, "codes.npy")):
             parts.append(("codes", os.path.join(d, "codes.npy")))
-        parts.append(("rows", wd.sub("global", "rows.npy")))
+        parts.append(("rows", rows_path))
         remaining = None if memory_budget is None else float(memory_budget) - fixed
         self.placement = {"trees": "memory"}
         self.memory_bytes = fixed

@@ -409,7 +409,7 @@ def test_global_index(blobs, tmp_path, metric):
     assert os.path.getmtime(os.path.join(wd, "global", "index", "state.pkl")) == stamp
 
     # Rows are grouped by first cluster; the index is saved as files.
-    order = np.load(os.path.join(wd, "global", "order.npy"))
+    order = np.load(os.path.join(wd, "global", "order_rcm.npy"))
     np.testing.assert_array_equal(np.sort(order), np.arange(data.shape[0]))
     labels = np.load(os.path.join(wd, "labels.npy"))[:, 0]
     assert np.all(np.diff(labels[order]) >= 0)
@@ -498,15 +498,25 @@ def test_global_index(blobs, tmp_path, metric):
         # (Not the default entry, and they vary by platform: about as good.)
         assert recall(e_idx, truth) >= recall(ref_idx, truth) - 0.03
 
-    # Rows in build id order within clusters: the rows are rewritten, and an
-    # index prepared for the old order must be prepared again.
+    # Rows in build id order within clusters get their own files, written while
+    # indexes over the RCM-ordered rows are loaded (and their rows mapped), and
+    # those indexes stay usable.
     prepare_global(wd, name="plain", row_order="cluster")
-    order = np.load(os.path.join(wd, "global", "order.npy"))
+    order = np.load(os.path.join(wd, "global", "order_cluster.npy"))
     assert np.all(np.diff(order[labels[order] == labels[order][0]]) > 0)
     p_idx, _ = GlobalIndex(wd, name="plain").query(queries, k=10, epsilon=0.2)
     assert recall(p_idx, truth) >= recall(ref_idx, truth) - 0.02
+    np.testing.assert_array_equal(GlobalIndex(wd).query(queries, k=10, epsilon=0.2)[0], idx)
+    # Rows written for another graph than an index's are refused.
+    spec_path = os.path.join(wd, "global", "rows_rcm.spec.json")
+    with open(spec_path) as f:
+        rows_spec = f.read()
+    with open(spec_path, "w") as f:
+        f.write(rows_spec.replace('"graph": "', '"graph": "other-'))
     with pytest.raises(ValueError, match="prepare_global"):
         GlobalIndex(wd)
+    with open(spec_path, "w") as f:
+        f.write(rows_spec)
     with pytest.raises(ValueError, match="row_order"):
         prepare_global(wd, row_order="random")
 
