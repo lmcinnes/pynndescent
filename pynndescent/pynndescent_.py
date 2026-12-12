@@ -2,7 +2,8 @@
 #
 # License: BSD 2 clause
 
-from warnings import warn
+from warnings import catch_warnings, simplefilter, warn
+import inspect
 import numbers
 
 import numba
@@ -136,6 +137,44 @@ def _canonicalize_sparse_data(data):
 def is_c_contiguous(array_like):
     flags = getattr(array_like, "flags", None)
     return flags is not None and flags["C_CONTIGUOUS"]
+
+
+_ALLOW_NAN_KWARG = (
+    "ensure_all_finite"
+    if "ensure_all_finite" in inspect.signature(check_array).parameters
+    else "force_all_finite"
+)
+
+
+def _check_array(array, allow_nan=False, **kwargs):
+    if allow_nan:
+        kwargs[_ALLOW_NAN_KWARG] = "allow-nan"
+    return check_array(array, **kwargs)
+
+
+def _compute_nan_column_means(data):
+    with catch_warnings():
+        simplefilter("ignore", RuntimeWarning)
+        col_means = np.nanmean(data, axis=0)
+    return np.where(np.isnan(col_means), np.float32(0.0), col_means).astype(
+        np.float32, copy=False
+    )
+
+
+def _nan_impute_with_means(data, col_means):
+    if not np.isnan(data).any():
+        return data
+    imputed = data.copy()
+    nan_rows, nan_cols = np.where(np.isnan(imputed))
+    imputed[nan_rows, nan_cols] = col_means[nan_cols]
+    return imputed
+
+
+def _nan_impute_column_means(data):
+    """Return a NaN-free copy with NaNs replaced by column means for trees."""
+    if not np.isnan(data).any():
+        return data
+    return _nan_impute_with_means(data, _compute_nan_column_means(data))
 
 
 @numba.njit(parallel=True, cache=False, fastmath=True)
@@ -964,6 +1003,7 @@ class NNDescent:
         include:
 
             * euclidean
+            * nan_euclidean
             * manhattan
             * chebyshev
             * minkowski
@@ -1292,8 +1332,18 @@ class NNDescent:
             data = check_array(data, dtype=np.uint8, order="C")
             self._input_dtype = np.uint8
         else:
-            data = check_array(data, dtype=np.float32, accept_sparse="csr", order="C")
+            data = _check_array(
+                data,
+                allow_nan=(metric == "nan_euclidean"),
+                dtype=np.float32,
+                accept_sparse="csr",
+                order="C",
+            )
             self._input_dtype = np.float32
+        if metric == "nan_euclidean" and issparse(data):
+            raise ValueError(
+                "metric='nan_euclidean' is only supported for dense data"
+            )
 
         if n_trees is None:
             n_trees = max(3, min(12, int(round(2.0 * np.log10(data.shape[0])))))
@@ -1604,7 +1654,12 @@ class NNDescent:
             else max(60, min(256, 5 * int(self.n_neighbors)))
         )
         seed = int(random_state.randint(0, 2**62, dtype=np.int64))
-        tree_data = data
+
+        tree_data = (
+            _nan_impute_column_means(data)
+            if self.metric == "nan_euclidean" and isinstance(data, np.ndarray)
+            else data
+        )
         codes = None
         if self._use_tree_codes(data):
             # Sides on SQ8 codes of the full data; a progressive build reuses
@@ -1616,7 +1671,7 @@ class NNDescent:
             # progressive_build.project_for_trees), with more trees to make
             # up for the slightly less accurate leaves.
             tree_data = project_for_trees(
-                data, seed ^ 0x5DEECE66D, numba.get_num_threads()
+                tree_data, seed ^ 0x5DEECE66D, numba.get_num_threads()
             )
             n_trees = int(np.ceil(TREE_MULTIPLIER * n_trees))
         leaf_array = make_hybrid_leaf_array(
@@ -1796,6 +1851,8 @@ class NNDescent:
         d.setdefault("_dist_args", ())
         d.setdefault("_min_distance", np.float32(0.0))
         metric = d.get("metric")
+        if metric == "nan_euclidean" and "_nan_col_means" not in d:
+            d["_nan_col_means"] = _compute_nan_column_means(d["_raw_data"])
         is_bit = metric in ("bit_hamming", "bit_jaccard") or (
             callable(metric) and d["bit_metric"]
         )
@@ -1843,6 +1900,9 @@ class NNDescent:
             else self.max_rptree_depth
         )
 
+        if self.metric == "nan_euclidean" and not self._is_sparse:
+            self._nan_col_means = _compute_nan_column_means(self._raw_data)
+
         query_sample = getattr(self, "_query_sample", None)
         query_tree = False
         if (
@@ -1853,9 +1913,14 @@ class NNDescent:
         ):
             if self.verbose:
                 print(ts(), "Building search tree over the query sample")
+            tree_query_sample = (
+                _nan_impute_with_means(query_sample, self._nan_col_means)
+                if self.metric == "nan_euclidean"
+                else query_sample
+            )
             self._search_forest = [
                 query_search_tree(
-                    query_sample,
+                    tree_query_sample,
                     self._query_neighbors,
                     self._raw_data.shape[0],
                     self._query_tree_leaf_size,
@@ -1876,8 +1941,13 @@ class NNDescent:
                 if self.tree_init:
                     # We don't have a forest, so make a small search forest
                     current_random_state = check_random_state(self.random_state)
+                    tree_data = (
+                        _nan_impute_column_means(self._raw_data)
+                        if self.metric == "nan_euclidean"
+                        else self._raw_data
+                    )
                     rp_forest = make_forest(
-                        self._raw_data,
+                        tree_data,
                         self.n_neighbors,
                         1,
                         search_leaf_size,
@@ -1903,6 +1973,8 @@ class NNDescent:
                 if self.quantization == "binary" and hasattr(self, "_quantized_data"):
                     tree_data = self._quantized_data
                     self._bit_trees = True
+                elif self.metric == "nan_euclidean":
+                    tree_data = _nan_impute_column_means(self._raw_data)
                 else:
                     tree_data = self._raw_data
                 del self._rp_forest
@@ -3093,7 +3165,12 @@ class NNDescent:
             raise NotImplementedError(
                 f"query_sample is not supported with {self.quantization} quantization"
             )
-        query_sample = check_array(query_sample, dtype=np.float32, order="C")
+        query_sample = _check_array(
+            query_sample,
+            allow_nan=(self.metric == "nan_euclidean"),
+            dtype=np.float32,
+            order="C",
+        )
         if query_sample.shape[1] != self.dim:
             raise ValueError(
                 f"query_sample must have {self.dim} features, "
@@ -3342,7 +3419,7 @@ class NNDescent:
         """
         search_function = self._search_function
         usable = (
-            self.metric not in ("bit_hamming", "bit_jaccard")
+            self.metric not in ("bit_hamming", "bit_jaccard", "nan_euclidean")
             and self.quantization is None
             and not self._is_proxy_distance
             and not self.parallel_batch_queries
@@ -3911,9 +3988,15 @@ class NNDescent:
             ):
                 self._query_workspace = make_heap(*workspace_shape)
 
+            tree_query_data = (
+                _nan_impute_with_means(query_data, self._nan_col_means)
+                if self.metric == "nan_euclidean"
+                else query_data
+            )
+
             indices, dists, _ = self._search_function(
                 proxy_query_data,
-                query_data,
+                tree_query_data,
                 query_inv_norms,
                 self._query_workspace,
                 search_k,
@@ -4085,8 +4168,12 @@ class NNDescent:
         )
         # input checks
         if xs_updated is not None:
-            xs_updated = check_array(
-                xs_updated, dtype=self._input_dtype, accept_sparse="csr", order="C"
+            xs_updated = _check_array(
+                xs_updated,
+                allow_nan=(self.metric == "nan_euclidean"),
+                dtype=self._input_dtype,
+                accept_sparse="csr",
+                order="C",
             )
             if self.metric == "dot":
                 xs_updated = normalize(xs_updated, norm="l2", copy=True)
@@ -4133,8 +4220,12 @@ class NNDescent:
                     (0, self._raw_data.shape[1]), dtype=self._input_dtype
                 )
         else:
-            xs_fresh = check_array(
-                xs_fresh, dtype=self._input_dtype, accept_sparse="csr", order="C"
+            xs_fresh = _check_array(
+                xs_fresh,
+                allow_nan=(self.metric == "nan_euclidean"),
+                dtype=self._input_dtype,
+                accept_sparse="csr",
+                order="C",
             )
             if self.metric == "dot":
                 xs_fresh = normalize(xs_fresh, norm="l2", copy=True)
@@ -4287,6 +4378,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         include:
 
             * euclidean
+            * nan_euclidean
             * manhattan
             * chebyshev
             * minkowski
