@@ -292,8 +292,7 @@ def dense_union(ind1, data1, ind2, data2):
         j2 = ind2[i2]
 
         if j1 == j2:
-            val = data1[i1] + data2[i2]
-            if val != 0:
+            if data1[i1] != 0 or data2[i2] != 0:
                 result_data1[nnz] = data1[i1]
                 result_data2[nnz] = data2[i2]
                 nnz += 1
