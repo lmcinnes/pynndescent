@@ -483,7 +483,8 @@ def _leaves_to_array(perm, leaf_mark):
 
 
 def make_hybrid_leaf_array(
-    data, n_trees, leaf_size, seed, angular=False, max_depth=200, local_bytes=LOCAL_SUBTREE_BYTES
+    data, n_trees, leaf_size, seed, angular=False, max_depth=200, local_bytes=LOCAL_SUBTREE_BYTES,
+    codes=None,
 ):
     """Build a random projection forest and return only its leaves.
 
@@ -501,6 +502,10 @@ def make_hybrid_leaf_array(
     max_depth: int
     local_bytes: int
         Nodes whose rows fit in this many bytes are finished depth-first.
+    codes: tuple (codes, lo, scales, hi) or None
+        SQ8 codes of dense ``data`` (see :func:`pynndescent.sq8_trees.encode_tree_codes`).
+        When given, splits are still chosen on ``data`` but every point's side
+        is decided on its codes.
 
     Returns
     -------
@@ -517,7 +522,13 @@ def make_hybrid_leaf_array(
         row_bytes = max(1, int(8 * data.nnz / max(n, 1)))
     else:
         n, dim = data.shape
-        row_bytes = 4 * dim
+        row_bytes = 4 * dim if codes is None else codes[0].shape[1]
+    if codes is not None:
+        if sparse:
+            raise ValueError("SQ8 code trees require dense data")
+        from pynndescent import sq8_trees
+
+        code_rows, code_lo, code_scales = codes[:3]
     local_points = max(leaf_size, local_bytes // row_bytes)
 
     perm = np.tile(np.arange(n, dtype=np.int32), (n_trees, 1))
@@ -576,6 +587,14 @@ def make_hybrid_leaf_array(
                 inds, indptr, values, assign, plane_ptr, plane_inds, plane_values,
                 offsets, s_seed, sides,
             )
+        elif codes is not None:
+            weights = np.zeros((n_split, 1, code_rows.shape[1]), dtype=np.int8)
+            thresholds = np.empty(n_split, dtype=np.float64)
+            sq8_trees._code_planes(
+                data, perm, s_tree, s_start, s_end, s_seed, code_lo, code_scales,
+                weights, thresholds, angular,
+            )
+            sq8_trees._code_sides(code_rows, assign, weights, thresholds, s_seed, sides)
         else:
             planes = np.empty((n_split, dim), dtype=np.float32)
             offsets = np.empty(n_split, dtype=np.float32)
@@ -598,6 +617,11 @@ def make_hybrid_leaf_array(
             _sparse_local_subtrees(
                 inds, indptr, values, perm, leaf_mark, d_tree, d_start, d_end, d_seed,
                 d_depth, leaf_size, max_depth, angular,
+            )
+        elif codes is not None:
+            sq8_trees._code_local_subtrees(
+                data, code_rows, code_lo, code_scales, perm, leaf_mark, d_tree, d_start,
+                d_end, d_seed, d_depth, leaf_size, max_depth, angular,
             )
         else:
             _dense_local_subtrees(

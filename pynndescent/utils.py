@@ -685,6 +685,94 @@ def _push_candidate(priorities, indices, row, d, n):
     checked_heap_push(priorities[row], indices[row], d, n)
 
 
+# A point can be a new candidate of many vertices in one iteration (it was
+# just inserted into many heaps: hubs, dense clusters). Each local join it is
+# in then pairs it with much the same points, so most of those distance
+# computations repeat pairs joined elsewhere in the same iteration (36-51% of
+# local-join pairs on VIBE data). Candidate building therefore keeps each
+# new-candidate occurrence of point b with probability
+# min(1, cap / occurrences[b]), with cap = CANDIDATE_CAP_MULTIPLIER *
+# max_candidates; the freed reservoir slots go to other candidates, which
+# diversifies the joins. Dropped occurrences lose their new flag like sampled
+# ones (deferring them instead only stretches convergence over more
+# iterations). On VIBE data this gives equal or better graph recall with
+# 5-30% fewer local-join pairs.
+CANDIDATE_CAP_MULTIPLIER = 1.5
+
+
+@numba.njit(inline="always")
+def _keep_candidate(a, b, occurrences, cap, seed):
+    """Whether point b enters vertex a's new candidates under the cap (hashed)."""
+    occ = occurrences[b]
+    if occ <= cap:
+        return True
+    x = (
+        (np.uint64(a) * np.uint64(0x9E3779B97F4A7C15))
+        ^ (np.uint64(b) * np.uint64(0xC2B2AE3D27D4EB4F))
+        ^ np.uint64(seed)
+    )
+    x ^= x >> np.uint64(31)
+    x *= np.uint64(0xBF58476D1CE4E5B9)
+    x ^= x >> np.uint64(29)
+    u = np.float64(x >> np.uint64(11)) * (1.0 / 9007199254740992.0)
+    return u * occ < cap
+
+
+@numba.njit(parallel=True, locals={"idx": numba.types.int64, "owner": numba.types.int64})
+def count_new_occurrences(current_indices, current_flags, n_threads, occurrences,
+                          reverse_dst, bucket_bounds):
+    """occurrences[b]: how many new-candidate lists b could enter this iteration,
+    i.e. new entries listing b (forward) plus new entries in b's own row
+    (reverse). Cross-block counts go through the same owner buckets as
+    :func:`build_candidates_owner`'s reverse edges."""
+    n_vertices, n_neighbors = current_indices.shape
+    block_size = n_vertices // n_threads + 1
+    for t in numba.prange(n_threads):
+        for b in range(n_threads + 1):
+            bucket_bounds[t, b] = 0
+        for i in range(t * block_size, min((t + 1) * block_size, n_vertices)):
+            c = 0
+            for j in range(n_neighbors):
+                idx = current_indices[i, j]
+                if idx >= 0 and current_flags[i, j] == 1:
+                    c += 1
+                    owner = idx // block_size
+                    if owner != t:
+                        bucket_bounds[t, owner + 1] += 1
+            occurrences[i] = c
+    total = 0
+    for t in range(n_threads):
+        for b in range(n_threads):
+            count = bucket_bounds[t, b + 1]
+            bucket_bounds[t, b] = total
+            total += count
+        bucket_bounds[t, n_threads] = total
+    for t in numba.prange(n_threads):
+        cursor = bucket_bounds[t, :n_threads].copy()
+        for i in range(t * block_size, min((t + 1) * block_size, n_vertices)):
+            for j in range(n_neighbors):
+                idx = current_indices[i, j]
+                if idx >= 0 and current_flags[i, j] == 1:
+                    owner = idx // block_size
+                    if owner != t:
+                        k = cursor[owner]
+                        reverse_dst[k] = idx
+                        cursor[owner] = k + 1
+    # owners add the forward counts: local ones by a scan of their own rows,
+    # cross-block ones from their buckets
+    for b in numba.prange(n_threads):
+        lo = b * block_size
+        hi = min((b + 1) * block_size, n_vertices)
+        for i in range(lo, hi):
+            for j in range(n_neighbors):
+                idx = current_indices[i, j]
+                if idx >= lo and idx < hi and current_flags[i, j] == 1:
+                    occurrences[idx] += 1
+        for t in range(n_threads):
+            for k in range(bucket_bounds[t, b], bucket_bounds[t, b + 1]):
+                occurrences[reverse_dst[k]] += 1
+
+
 @numba.njit(
     parallel=True,
     cache=True,
@@ -703,6 +791,8 @@ def build_candidates_owner(
     reverse_dst,
     reverse_src,
     bucket_bounds,
+    cap=0.0,
+    seed=0,
 ):
     """Owner-computes candidate construction with an active set.
 
@@ -722,12 +812,23 @@ def build_candidates_owner(
 
     ``reverse_dst`` and ``reverse_src`` need room for n_vertices * n_neighbors
     entries; ``bucket_bounds`` has shape (n_threads, n_threads + 1).
+
+    With ``cap > 0`` each new-candidate occurrence is subject to
+    :func:`_keep_candidate` (see ``CANDIDATE_CAP_MULTIPLIER``), hashed with
+    ``seed``, which callers should vary between iterations.
     """
     current_indices = current_graph[0]
     current_flags = current_graph[2]
     n_vertices = current_indices.shape[0]
     n_neighbors = current_indices.shape[1]
     block_size = n_vertices // n_threads + 1
+    capped = cap > 0.0
+    occurrences = np.zeros(n_vertices if capped else 1, dtype=np.int32)
+    if capped:
+        count_new_occurrences(
+            current_indices, current_flags, n_threads, occurrences, reverse_dst,
+            bucket_bounds,
+        )
 
     for i in numba.prange(n_vertices):
         if active[i]:
@@ -760,7 +861,12 @@ def build_candidates_owner(
                     if idx >= 0 and current_flags[i, j] == want_flag:
                         owner = idx // block_size
                         if owner != t and (phase == 0 or active[idx]):
-                            bucket_bounds[t, owner + 1] += 1
+                            if (
+                                phase == 1
+                                or not capped
+                                or _keep_candidate(idx, i, occurrences, cap, seed)
+                            ):
+                                bucket_bounds[t, owner + 1] += 1
 
         # 2. prefix sum: bucket (t, b) occupies bucket_bounds[t, b]:bucket_bounds[t, b + 1]
         total = 0
@@ -782,9 +888,17 @@ def build_candidates_owner(
                     idx = current_indices[i, j]
                     if idx < 0 or current_flags[i, j] != want_flag:
                         continue
-                    if phase == 0 or active[i]:
+                    if phase == 1:
+                        if active[i]:
+                            d = tau_rand(local_rng_state)
+                            _push_candidate(cand_pri, cand_idx, i, d, idx)
+                    elif not capped or _keep_candidate(i, idx, occurrences, cap, seed):
                         d = tau_rand(local_rng_state)
                         _push_candidate(cand_pri, cand_idx, i, d, idx)
+                    if phase == 0 and capped and not _keep_candidate(
+                        idx, i, occurrences, cap, seed
+                    ):
+                        continue
                     if phase == 0 or active[idx]:
                         owner = idx // block_size
                         if owner == t:
@@ -821,6 +935,16 @@ def build_candidates_owner(
                     if new_candidate_indices[i, k] == idx:
                         current_flags[i, j] = 0
                         break
+        if capped:
+            # occurrences dropped by the cap are not retried later
+            for j in range(n_neighbors):
+                idx = current_indices[i, j]
+                if (
+                    idx >= 0
+                    and current_flags[i, j] == 1
+                    and not _keep_candidate(i, idx, occurrences, cap, seed)
+                ):
+                    current_flags[i, j] = 0
 
     return new_candidate_indices, old_candidate_indices
 
@@ -950,6 +1074,43 @@ def generate_graph_update_array(
         n_updates_per_thread[t] = idx
 
 
+@numba.njit(inline="always")
+def decode_update(p_bits, q_bits):
+    """(p, q, two_sided) of an update row.
+
+    A two-sided update ``(p, q, d)`` is pushed into both heaps; a one-sided
+    update is stored as ``(p, ~q, d)`` (a negative second id) and only goes
+    into p's heap.
+    """
+    p = float32_bits_as_int32(p_bits)
+    q = float32_bits_as_int32(q_bits)
+    if q < 0:
+        return p, ~q, False
+    return p, q, True
+
+
+# Graph updates are applied by the thread that owns the destination vertex.
+# Ownership is dealt out in stripes of 2**OWNER_STRIPE_SHIFT consecutive
+# vertices, hashed to threads, rather than one contiguous block per thread: on data whose order
+# groups similar points (sorted by class, source or time) neighbours have
+# nearby ids, and contiguous blocks would send most of a block of updates to
+# one or two threads. Each vertex's updates are still applied in producer
+# order, so the resulting graph does not depend on the ownership scheme.
+OWNER_STRIPE_SHIFT = 6
+
+
+@numba.njit(inline="always")
+def vertex_owner(v, n_threads):
+    """The thread that applies graph updates to vertex ``v``.
+
+    Stripes are mapped to threads by a multiplicative hash and a
+    multiply-shift range reduction, avoiding an integer division per update.
+    """
+    stripe = np.uint64(v) >> np.uint64(OWNER_STRIPE_SHIFT)
+    h = (stripe * np.uint64(2654435761)) & np.uint64(0xFFFFFFFF)
+    return np.intp((h * np.uint64(n_threads)) >> np.uint64(32))
+
+
 @numba.njit(
     parallel=True,
     cache=True,
@@ -968,8 +1129,8 @@ def apply_graph_update_array(
 ):
     """Apply graph updates from a pre-allocated array.
 
-    Uses block-based processing where each thread only updates vertices
-    in its assigned block, avoiding the need for duplicate checking.
+    Each thread only updates the vertices it owns (see :func:`vertex_owner`),
+    avoiding the need for locking.
 
     Parameters
     ----------
@@ -995,28 +1156,23 @@ def apply_graph_update_array(
     indices = current_graph[0]
     flags = current_graph[2]
 
-    n_vertices = priorities.shape[0]
-    vertex_block_size = n_vertices // n_threads + 1
-
     for n in numba.prange(n_threads):
-        block_start = n * vertex_block_size
-        block_end = min(block_start + vertex_block_size, n_vertices)
-
         # Each thread scans all updates but only applies those
-        # where p or q falls in its block
+        # where p or q is a vertex it owns
         for t in range(n_threads):
             for j in range(n_updates_per_thread[t]):
-                p = float32_bits_as_int32(update_array[t, j, 0])
-                q = float32_bits_as_int32(update_array[t, j, 1])
+                p, q, two_sided = decode_update(
+                    update_array[t, j, 0], update_array[t, j, 1]
+                )
                 d = np.float32(update_array[t, j, 2])
 
-                if p >= block_start and p < block_end:
+                if vertex_owner(p, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[p], indices[p], flags[p], d, q, 1
                     )
                     n_changes += added
 
-                if q >= block_start and q < block_end:
+                if two_sided and vertex_owner(q, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[q], indices[q], flags[q], d, p, 1
                     )
@@ -1038,33 +1194,34 @@ def apply_graph_update_array(
 def sort_updates_by_block(
     update_array, n_updates_per_thread, sorted_updates, block_offsets, n_vertices, n_threads
 ):
-    """Counting-sort each thread's updates by destination vertex block.
+    """Counting-sort each thread's updates by the thread owning their destination.
 
     Each producer thread ``t`` sorts its own updates into ``sorted_updates[t]`` so
-    that the updates destined for vertex block ``b`` occupy the half-open range
+    that the updates destined for vertices owned by thread ``b`` (see
+    :func:`vertex_owner`) occupy the half-open range
     ``block_offsets[t, b]:block_offsets[t, b + 1]``. An update whose endpoints
-    lie in different blocks is written to both blocks. Producer order is kept
+    have different owners is written to both ranges; a one-sided update (see
+    :func:`decode_update`) only to its target's. Producer order is kept
     within each range, so applying the ranges in thread order reproduces the
     exact push sequence of :func:`apply_graph_update_array`.
 
     ``sorted_updates`` must have room for twice the per-thread update capacity.
     """
-    vertex_block_size = n_vertices // n_threads + 1
 
     for t in numba.prange(n_threads):
         positions = np.zeros(n_threads + 1, dtype=np.int64)
         n_updates = n_updates_per_thread[t]
 
         for j in range(n_updates):
-            p = float32_bits_as_int32(update_array[t, j, 0])
+            p, q, two_sided = decode_update(update_array[t, j, 0], update_array[t, j, 1])
             if p < 0:
                 continue
-            q = float32_bits_as_int32(update_array[t, j, 1])
-            bp = p // vertex_block_size
-            bq = q // vertex_block_size
+            bp = vertex_owner(p, n_threads)
             positions[bp + 1] += 1
-            if bq != bp:
-                positions[bq + 1] += 1
+            if two_sided:
+                bq = vertex_owner(q, n_threads)
+                if bq != bp:
+                    positions[bq + 1] += 1
 
         for b in range(n_threads):
             positions[b + 1] += positions[b]
@@ -1072,17 +1229,18 @@ def sort_updates_by_block(
             block_offsets[t, b] = positions[b]
 
         for j in range(n_updates):
-            p = float32_bits_as_int32(update_array[t, j, 0])
+            p, q, two_sided = decode_update(update_array[t, j, 0], update_array[t, j, 1])
             if p < 0:
                 continue
-            q = float32_bits_as_int32(update_array[t, j, 1])
-            bp = p // vertex_block_size
-            bq = q // vertex_block_size
+            bp = vertex_owner(p, n_threads)
             k = positions[bp]
             sorted_updates[t, k, 0] = update_array[t, j, 0]
             sorted_updates[t, k, 1] = update_array[t, j, 1]
             sorted_updates[t, k, 2] = update_array[t, j, 2]
             positions[bp] = k + 1
+            if not two_sided:
+                continue
+            bq = vertex_owner(q, n_threads)
             if bq != bp:
                 k = positions[bq]
                 sorted_updates[t, k, 0] = update_array[t, j, 0]
@@ -1107,7 +1265,7 @@ def sort_updates_by_block(
 def apply_sorted_graph_update_array(current_graph, sorted_updates, block_offsets, n_threads):
     """Apply updates bucketed by :func:`sort_updates_by_block`.
 
-    Each thread reads only the updates destined for its own vertex block, rather
+    Each thread reads only the updates destined for vertices it owns, rather
     than scanning every update produced by every thread.
     """
     n_changes = 0
@@ -1115,26 +1273,21 @@ def apply_sorted_graph_update_array(current_graph, sorted_updates, block_offsets
     indices = current_graph[0]
     flags = current_graph[2]
 
-    n_vertices = priorities.shape[0]
-    vertex_block_size = n_vertices // n_threads + 1
-
     for n in numba.prange(n_threads):
-        block_start = n * vertex_block_size
-        block_end = min(block_start + vertex_block_size, n_vertices)
-
         for t in range(n_threads):
             for j in range(block_offsets[t, n], block_offsets[t, n + 1]):
-                p = float32_bits_as_int32(sorted_updates[t, j, 0])
-                q = float32_bits_as_int32(sorted_updates[t, j, 1])
+                p, q, two_sided = decode_update(
+                    sorted_updates[t, j, 0], sorted_updates[t, j, 1]
+                )
                 d = np.float32(sorted_updates[t, j, 2])
 
-                if p >= block_start and p < block_end:
+                if vertex_owner(p, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[p], indices[p], flags[p], d, q, 1
                     )
                     n_changes += added
 
-                if q >= block_start and q < block_end:
+                if two_sided and vertex_owner(q, n_threads) == n:
                     added = checked_flagged_heap_push(
                         priorities[q], indices[q], flags[q], d, p, 1
                     )
