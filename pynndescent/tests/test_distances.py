@@ -12,6 +12,10 @@ from sklearn.neighbors import BallTree
 from sklearn.preprocessing import normalize
 
 
+# Reference spellings accepted by current scikit-learn versions.
+BINARY_REFERENCE_METRICS = {"matching": "hamming", "sokalmichener": "rogerstanimoto"}
+
+
 @pytest.mark.parametrize(
     "metric",
     [
@@ -67,12 +71,8 @@ def test_spatial_check(spatial_data, metric):
     ],
 )
 def test_binary_check(binary_data, metric):
-    # In never versions of scipy sokalmichener was deprecated for rogerstanimoto
-    # They should be the same in scipy's implementation
-    if metric == 'sokalmichener':
-        dist_matrix = pairwise_distances(binary_data, metric='rogerstanimoto')
-    else:
-        dist_matrix = pairwise_distances(binary_data, metric=metric)
+    reference_metric = BINARY_REFERENCE_METRICS.get(metric, metric)
+    dist_matrix = pairwise_distances(binary_data, metric=reference_metric)
     if metric in ("jaccard", "dice", "sokalsneath", "yule"):
         dist_matrix[np.where(~np.isfinite(dist_matrix))] = 0.0
     if metric == "russellrao":
@@ -178,14 +178,10 @@ def test_sparse_spatial_check(sparse_spatial_data, metric, decimal=6):
 )
 def test_sparse_binary_check(sparse_binary_data, metric):
     if metric in spdist.sparse_named_distances:
-        if metric == "sokalmichener":
-            dist_matrix = pairwise_distances(
-                np.asarray(sparse_binary_data.todense()), metric="rogerstanimoto"
-            )        
-        else:
-            dist_matrix = pairwise_distances(
-                np.asarray(sparse_binary_data.todense()), metric=metric
-            )
+        reference_metric = BINARY_REFERENCE_METRICS.get(metric, metric)
+        dist_matrix = pairwise_distances(
+            np.asarray(sparse_binary_data.todense()), metric=reference_metric
+        )
     if metric in ("jaccard", "dice", "sokalsneath"):
         dist_matrix[np.where(~np.isfinite(dist_matrix))] = 0.0
     if metric == "russellrao":
@@ -193,7 +189,7 @@ def test_sparse_binary_check(sparse_binary_data, metric):
         # And because distance between all zero vectors should be zero
         dist_matrix[10, 11] = 0.0
         dist_matrix[11, 10] = 0.0
-    
+
 
     dist_function = spdist.sparse_named_distances[metric]
     if metric in spdist.sparse_need_n_features:
@@ -678,3 +674,32 @@ def test_proxy_inner_product_query_orders_by_inner_product():
         np.argsort(dists[positive], kind="stable"),
         np.argsort(-ips[positive], kind="stable"),
     )
+
+
+def test_nan_euclidean():
+    from sklearn.metrics.pairwise import nan_euclidean_distances
+
+    rng = np.random.default_rng(42)
+    data = np.zeros((12, 20), dtype=np.float32)
+    data[:10] = rng.standard_normal(size=(10, 20), dtype=np.float32)
+    mask = rng.random(data.shape) < 0.25
+    data[mask] = np.nan
+    # Ensure a pair with zero overlapping present coordinates
+    half = data.shape[1] // 2
+    rem = data.shape[1] % 2
+    data[0] = np.array([1.0, np.nan] * half + ([1.0] if rem else []), dtype=np.float32)
+    data[1] = np.array(
+        [np.nan, 2.0] * half + ([np.nan] if rem else []), dtype=np.float32
+    )
+
+    expected = nan_euclidean_distances(data)
+    fn = dist.named_distances["nan_euclidean"]
+    got = np.array(
+        [
+            [fn(data[i], data[j]) for j in range(data.shape[0])]
+            for i in range(data.shape[0])
+        ]
+    )
+    assert_array_almost_equal(got, expected, decimal=5)
+    assert np.isnan(got[0, 1])
+    assert np.isinf(dist.nan_squared_euclidean(data[0], data[1]))
