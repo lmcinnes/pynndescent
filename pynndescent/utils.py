@@ -908,10 +908,17 @@ def build_candidates_owner(
                 old_candidate_indices[i, k] = -1
                 old_candidate_priority[i, k] = np.inf
 
+    # Whether each thread's rows hold any old edge. A freshly initialised
+    # graph has none, and then the old-candidate phase is skipped (it only
+    # draws from copies of rng_state, so skipping it changes nothing else).
+    has_old = np.zeros(n_threads, dtype=np.uint8)
+
     for phase in range(2):
         # phase 0 gathers new candidates (flag 1); phase 1 gathers old ones (flag 0)
         # for active vertices only.
         want_flag = 1 - phase
+        if phase == 1 and not np.any(has_old):
+            break
         if phase == 0:
             cand_idx = new_candidate_indices
             cand_pri = new_candidate_priority
@@ -928,6 +935,8 @@ def build_candidates_owner(
             for i in range(row_start, row_end):
                 for j in range(n_neighbors):
                     idx = current_indices[i, j]
+                    if phase == 0 and idx >= 0 and current_flags[i, j] == 0:
+                        has_old[t] = 1
                     if idx >= 0 and current_flags[i, j] == want_flag:
                         owner = idx // block_size
                         if owner != t and (phase == 0 or active[idx]):
