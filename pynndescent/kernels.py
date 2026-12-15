@@ -108,10 +108,16 @@ def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
     ``(target, ~other, d)`` (see :func:`pynndescent.utils.decode_update`), so
     the other endpoint's owner never sorts or reads them.
     """
+    return _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances[q, 0])
+
+
+@numba.njit(fastmath=True, inline="always")
+def _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, dist_thresh_q):
+    """:func:`_emit` with q's heap threshold already read."""
     # Branch-free: the slot at idx is always written (callers guarantee room)
     # and only kept, by advancing idx, when some side can take the update.
     to_p = d < dist_thresh_p
-    to_q = d < heap_distances[q, 0]
+    to_q = d < dist_thresh_q
     target = p if to_p else q
     other = q if to_p else p
     other = other if (to_p and to_q) else ~other
@@ -131,15 +137,17 @@ def _join_row(
     data_p,
     dist_thresh_p,
     candidates,
+    thresholds,
     start,
-    heap_distances,
     data,
     kernel,
 ):
     """Compare p with candidates[start:], four at a time where possible.
 
-    Emits exactly the updates (and in the same order) that the pairwise loop in
-    ``generate_graph_update_array`` would, including its capacity cut-off.
+    ``thresholds[k]`` is the heap threshold of ``candidates[k]`` (see
+    :func:`gather_thresholds`). Emits exactly the updates (and in the same
+    order) that the pairwise loop in ``generate_graph_update_array`` would,
+    including its capacity cut-off.
     """
     end = candidates.shape[0]
     k = start
@@ -166,10 +174,10 @@ def _join_row(
                 d0, d1, d2, d3 = _four_sqeuclidean(data_p, data, q0, q1, q2, q3)
             else:
                 d0, d1, d2, d3 = _four_alt_dot(data_p, data, q0, q1, q2, q3)
-            idx = _emit(update_array, t, idx, p, q0, d0, dist_thresh_p, heap_distances)
-            idx = _emit(update_array, t, idx, p, q1, d1, dist_thresh_p, heap_distances)
-            idx = _emit(update_array, t, idx, p, q2, d2, dist_thresh_p, heap_distances)
-            idx = _emit(update_array, t, idx, p, q3, d3, dist_thresh_p, heap_distances)
+            idx = _emit_to(update_array, t, idx, p, q0, d0, dist_thresh_p, thresholds[k])
+            idx = _emit_to(update_array, t, idx, p, q1, d1, dist_thresh_p, thresholds[k + 1])
+            idx = _emit_to(update_array, t, idx, p, q2, d2, dist_thresh_p, thresholds[k + 2])
+            idx = _emit_to(update_array, t, idx, p, q3, d3, dist_thresh_p, thresholds[k + 3])
             k += 4
         else:
             q = candidates[k]
@@ -178,9 +186,22 @@ def _join_row(
                     d = squared_euclidean(data_p, data[q])
                 else:
                     d = alternative_dot(data_p, data[q])
-                idx = _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances)
+                idx = _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, thresholds[k])
             k += 1
     return idx
+
+
+@numba.njit(inline="always")
+def gather_thresholds(candidates, heap_distances, out):
+    """out[k] = heap threshold of candidates[k] (unused for empty slots).
+
+    Heaps do not change while updates are generated, so each candidate row's
+    thresholds can be read once rather than once per pair (lmcinnes/rinnd#10).
+    """
+    for k in range(candidates.shape[0]):
+        q = candidates[k]
+        if q >= 0:
+            out[k] = heap_distances[q, 0]
 
 
 @numba.njit(
@@ -208,11 +229,16 @@ def generate_graph_update_array_batched(
     for t in numba.prange(n_threads):
         idx = 0
         max_updates = update_array.shape[1]
+        new_thresholds = np.empty(max_new_candidates, dtype=np.float32)
+        old_thresholds = np.empty(old_candidate_block.shape[1], dtype=np.float32)
 
         for r in range(rows_per_thread):
             i = t * rows_per_thread + r
             if i >= block_size or idx >= max_updates:
                 break
+
+            gather_thresholds(new_candidate_block[i], heap_distances, new_thresholds)
+            gather_thresholds(old_candidate_block[i], heap_distances, old_thresholds)
 
             for j in range(max_new_candidates):
                 if idx >= max_updates:
@@ -223,7 +249,7 @@ def generate_graph_update_array_batched(
                     continue
 
                 data_p = data[p]
-                dist_thresh_p = heap_distances[p, 0]
+                dist_thresh_p = new_thresholds[j]
 
                 # new-new pairs start at j + 1 (and _join_row skips q == p) to
                 # avoid self-loops, matching the pairwise implementation
@@ -236,8 +262,8 @@ def generate_graph_update_array_batched(
                     data_p,
                     dist_thresh_p,
                     new_candidate_block[i],
+                    new_thresholds,
                     j + 1,
-                    heap_distances,
                     data,
                     kernel,
                 )
@@ -250,8 +276,8 @@ def generate_graph_update_array_batched(
                     data_p,
                     dist_thresh_p,
                     old_candidate_block[i],
+                    old_thresholds,
                     0,
-                    heap_distances,
                     data,
                     kernel,
                 )
