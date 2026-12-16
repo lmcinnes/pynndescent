@@ -10,8 +10,6 @@ import numba
 import numpy as np
 import pytest
 
-import pynndescent.progressive_build as pb
-
 from pynndescent.distances import alternative_dot, squared_euclidean
 from pynndescent.kernels import KERNEL_ALT_DOT, KERNEL_SQEUCLIDEAN
 from pynndescent.progressive_build import (
@@ -155,21 +153,9 @@ def test_direct_leaf_init_matches_bucketed(n_threads):
     _assert_same_heaps(direct, bucketed)
 
 
-def _encode(data, kernel, bits):
-    if bits == 4:
-        return pb.encode_sq4_build(data, kernel)
-    return encode_sq8_build(data, kernel)
-
-
-def _entry(kind, kernel, bits):
-    metric = "sqeuclidean" if kernel == KERNEL_SQEUCLIDEAN else "alternative_dot"
-    return getattr(pb, f"_join_{kind}_{'sq4_' if bits == 4 else ''}{metric}")
-
-
-@pytest.mark.parametrize("bits", [8, 4])
 @pytest.mark.parametrize("n_threads", [1, 3])
 @pytest.mark.parametrize("kernel", [KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT])
-def test_direct_progressive_leaf_join_matches_bucketed(n_threads, kernel, bits):
+def test_direct_progressive_leaf_join_matches_bucketed(n_threads, kernel):
     rng = np.random.default_rng(5)
     n = 1500
     data = rng.integers(0, 3, size=(n, 70)).astype(np.float32)
@@ -177,10 +163,15 @@ def test_direct_progressive_leaf_join_matches_bucketed(n_threads, kernel, bits):
         data += 0.5
         data /= np.linalg.norm(data, axis=1, keepdims=True)
     leaves = _leaves(n, 5, 24, rng)
-    codes, weights, meta = _encode(data, kernel, bits)
+    codes, weights, meta = encode_sq8_build(data, kernel)
     lines = default_prefetch_lines(codes)
-    direct_join, join = _entry("leaves_direct", kernel, bits), _entry("leaves", kernel, bits)
-    # Compile both in this process, independent of what earlier processes cached.
+    if kernel == KERNEL_SQEUCLIDEAN:
+        direct_join, join = _join_leaves_direct_sqeuclidean, _join_leaves_sqeuclidean
+    else:
+        direct_join, join = _join_leaves_direct_alternative_dot, _join_leaves_alternative_dot
+    # Compile uncached copies of both: code loaded from numba's cache can round
+    # the SQ8 squared euclidean distance differently from code compiled in
+    # this process, which would make one path differ from the other by an ulp.
     direct_join = numba.njit(parallel=True, fastmath=True)(direct_join.py_func)
     join = numba.njit(parallel=True, fastmath=True)(join.py_func)
     direct = make_heap(n, 8)
@@ -195,14 +186,14 @@ def test_direct_progressive_leaf_join_matches_bucketed(n_threads, kernel, bits):
     _assert_same_heaps(direct, bucketed)
 
 
-def _candidate_join(thread_join, kernel, bits):
+def _candidate_join(thread_join, kernel):
     @numba.njit(parallel=True, fastmath=True)
     def join(updates, counts, new_block, old_block, heap_d, codes, weights, meta, lines,
              n_threads):
         rows_per_thread = new_block.shape[0] // n_threads + 1
         for t in numba.prange(n_threads):
             counts[t] = thread_join(t, updates, new_block, old_block, heap_d, codes, weights,
-                                    meta, lines, rows_per_thread, kernel, bits)
+                                    meta, lines, rows_per_thread, kernel)
 
     return join
 
@@ -223,14 +214,13 @@ def _candidate_blocks(n, rows, width, rng):
 
 @pytest.mark.parametrize("kernel", [KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT])
 @pytest.mark.parametrize("capacity", [None, 50])
-@pytest.mark.parametrize("bits", [8, 4])
-def test_tiled_candidate_join_matches_untiled(kernel, capacity, bits):
+def test_tiled_candidate_join_matches_untiled(kernel, capacity):
     rng = np.random.default_rng(6)
     n, n_threads = 2000, 3
     data = rng.standard_normal((n, 130)).astype(np.float32)
     if kernel == KERNEL_ALT_DOT:
         data /= np.linalg.norm(data, axis=1, keepdims=True)
-    codes, weights, meta = _encode(data, kernel, bits)
+    codes, weights, meta = encode_sq8_build(data, kernel)
     lines = default_prefetch_lines(codes)
     new, old = _candidate_blocks(n, 400, 12, rng)
     # heap roots between the 20th and 60th percentiles of pair distances, so
@@ -244,7 +234,7 @@ def test_tiled_candidate_join_matches_untiled(kernel, capacity, bits):
     for thread_join in (_join_candidates_thread, _join_candidates_thread_untiled):
         updates = np.zeros((n_threads, per_thread, 3), dtype=np.float32)
         counts = np.zeros(n_threads, dtype=np.int32)
-        _candidate_join(thread_join, kernel, bits)(updates, counts, new, old, heap_d, codes,
+        _candidate_join(thread_join, kernel)(updates, counts, new, old, heap_d, codes,
                                              weights, meta, lines, n_threads)
         results.append((updates, counts))
     (tiled, tiled_counts), (untiled, untiled_counts) = results
