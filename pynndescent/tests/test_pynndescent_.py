@@ -1952,6 +1952,40 @@ def test_integer_code_dots_match_numpy(vnni, monkeypatch):
         np.testing.assert_array_equal(got[:, 1], expected)
 
 
+@pytest.mark.parametrize("vnni", [True, False])
+@pytest.mark.parametrize("width", [64, 192, 1024])
+def test_integer_code_4x4_tile_matches_numpy(vnni, width, monkeypatch):
+    import numba
+
+    from pynndescent import integer_dot
+
+    if vnni and not integer_dot.TARGET_HAS_VNNI:
+        pytest.skip("no AVX-512 VNNI on this CPU")
+    monkeypatch.setattr(integer_dot, "TARGET_HAS_VNNI", vnni)
+
+    @numba.njit
+    def tile(codes, weights, rows, points):
+        s = integer_dot.dot4x4_u8(
+            codes, rows[0], rows[1], rows[2], rows[3],
+            weights[points[0]], weights[points[1]], weights[points[2]], weights[points[3]],
+        )
+        out = np.empty(16, dtype=np.int64)
+        for i in range(16):
+            out[i] = s[i]
+        return out
+
+    rng = np.random.default_rng(1)
+    codes = integer_dot.aligned_padded_codes(rng.integers(0, 256, (12, width), dtype=np.uint8))
+    codes[0] = 255  # extremes: largest products of either sign
+    weights = rng.integers(-128, 128, (12, 1, width), dtype=np.int8)
+    weights[1] = -128
+    weights[2] = 127
+    rows = np.array([0, 5, 3, 0], dtype=np.int64)
+    points = np.array([1, 2, 7, 11], dtype=np.int64)
+    expected = weights[points, 0].astype(np.int64) @ codes[rows].astype(np.int64).T
+    np.testing.assert_array_equal(tile(codes, weights, rows, points), expected.ravel())
+
+
 @pytest.mark.parametrize("quantization", ["sq8", "sq4"])
 @pytest.mark.parametrize("metric", ["euclidean", "cosine"])
 def test_integer_query_matches_float_kernels(quantization, metric):

@@ -227,3 +227,47 @@ def dot_u4(typingctx, codes, row, query):
 def dot4_u4(typingctx, codes, row0, row1, row2, row3, query):
     """``dot_u4`` for four rows at once (sharing the query loads)."""
     return _typer(4, True)(typingctx, codes, row0, row1, row2, row3, query)
+
+
+def _emit_dots_4x4(context, builder, sig, args):
+    """16 sums: query a (args[5 + a]) against code row b (args[1 + b]), as
+    ``(a0b0, a0b1, a0b2, a0b3, a1b0, ...)``. Each 64-byte chunk is loaded
+    once per row and per query and feeds four accumulators."""
+    codes_type = sig.args[0]
+    row_pointers = [
+        _row_pointer(context, builder, codes_type, args[0], args[1 + r], sig.args[1 + r])
+        for r in range(4)
+    ]
+    zero = context.get_constant(types.intp, 0)
+    query_pointers = [
+        _row_pointer(context, builder, sig.args[5 + a], args[5 + a], zero, types.intp)
+        for a in range(4)
+    ]
+    query = context.make_array(sig.args[5])(context, builder, args[5])
+    width = builder.extract_value(query.shape, 1)
+    accumulators = [[_Accumulator(builder) for _ in range(4)] for _ in range(4)]
+    n_chunks = builder.lshr(width, ir.Constant(width.type, 6))
+    with cgutils.for_range(builder, n_chunks) as loop:
+        offset = builder.shl(loop.index, ir.Constant(width.type, 6))
+        weights = [_load_chunk(builder, q, offset) for q in query_pointers]
+        for b in range(4):
+            chunk = _load_chunk(builder, row_pointers[b], offset)
+            for a in range(4):
+                accumulators[a][b].add(chunk, weights[a])
+    totals = [accumulators[a][b].total() for a in range(4) for b in range(4)]
+    return context.make_tuple(builder, sig.return_type, totals)
+
+
+@intrinsic
+def dot4x4_u8(typingctx, codes, row0, row1, row2, row3, query0, query1, query2, query3):
+    """``dot_u8`` of four queries (each a (1, n_bytes) int8 array of the same
+    width) against four code rows: a 4x4 register tile. Returns the 16 sums
+    query-major: ``(q0.r0, q0.r1, q0.r2, q0.r3, q1.r0, ...)``."""
+    rows = (row0, row1, row2, row3)
+    queries = (query0, query1, query2, query3)
+    if not _is_codes(codes) or not all(_is_query(q) for q in queries):
+        return None
+    if not all(isinstance(r, types.Integer) for r in rows):
+        return None
+    sig = types.UniTuple(types.int32, 16)(codes, *rows, *queries)
+    return sig, _emit_dots_4x4

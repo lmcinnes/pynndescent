@@ -10,9 +10,11 @@ import numba
 import numpy as np
 import pytest
 
-from pynndescent.distances import squared_euclidean
+from pynndescent.distances import alternative_dot, squared_euclidean
 from pynndescent.kernels import KERNEL_ALT_DOT, KERNEL_SQEUCLIDEAN
 from pynndescent.progressive_build import (
+    _join_candidates_thread,
+    _join_candidates_thread_untiled,
     _join_leaves_alternative_dot,
     _join_leaves_direct_alternative_dot,
     _join_leaves_direct_sqeuclidean,
@@ -182,3 +184,66 @@ def test_direct_progressive_leaf_join_matches_bucketed(n_threads, kernel):
         bucketed, leaves, n_threads,
     )
     _assert_same_heaps(direct, bucketed)
+
+
+def _candidate_join(thread_join, kernel):
+    @numba.njit(parallel=True, fastmath=True)
+    def join(updates, counts, new_block, old_block, heap_d, codes, weights, meta, lines,
+             n_threads):
+        rows_per_thread = new_block.shape[0] // n_threads + 1
+        for t in numba.prange(n_threads):
+            counts[t] = thread_join(t, updates, new_block, old_block, heap_d, codes, weights,
+                                    meta, lines, rows_per_thread, kernel)
+
+    return join
+
+
+def _candidate_blocks(n, rows, width, rng):
+    new = np.full((rows, width), -1, dtype=np.int32)
+    old = np.full((rows, width), -1, dtype=np.int32)
+    for i in range(rows):
+        size = int(rng.integers(0, width + 1))
+        new[i, rng.choice(width, size, replace=False)] = rng.choice(n, size, replace=False)
+        size = int(rng.integers(0, width + 1))
+        old[i, rng.choice(width, size, replace=False)] = rng.choice(n, size, replace=False)
+        if size and (new[i] >= 0).any():
+            # a point can be both a new and an old candidate of a vertex
+            old[i, rng.choice(np.flatnonzero(old[i] >= 0))] = rng.choice(new[i][new[i] >= 0])
+    return new, old
+
+
+@pytest.mark.parametrize("kernel", [KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT])
+@pytest.mark.parametrize("capacity", [None, 50])
+def test_tiled_candidate_join_matches_untiled(kernel, capacity):
+    rng = np.random.default_rng(6)
+    n, n_threads = 2000, 3
+    data = rng.standard_normal((n, 130)).astype(np.float32)
+    if kernel == KERNEL_ALT_DOT:
+        data /= np.linalg.norm(data, axis=1, keepdims=True)
+    codes, weights, meta = encode_sq8_build(data, kernel)
+    lines = default_prefetch_lines(codes)
+    new, old = _candidate_blocks(n, 400, 12, rng)
+    # heap roots between the 20th and 60th percentiles of pair distances, so
+    # that a share of pairs is rejected on either side
+    dist = squared_euclidean if kernel == KERNEL_SQEUCLIDEAN else alternative_dot
+    pairs = rng.integers(0, n, (2000, 2))
+    sample = np.array([dist(data[a], data[b]) for a, b in pairs])
+    heap_d = np.quantile(sample, rng.uniform(0.2, 0.6, (n, 1))).astype(np.float32)
+    per_thread = capacity or 400 * 12 * 18
+    results = []
+    for thread_join in (_join_candidates_thread, _join_candidates_thread_untiled):
+        updates = np.zeros((n_threads, per_thread, 3), dtype=np.float32)
+        counts = np.zeros(n_threads, dtype=np.int32)
+        _candidate_join(thread_join, kernel)(updates, counts, new, old, heap_d, codes,
+                                             weights, meta, lines, n_threads)
+        results.append((updates, counts))
+    (tiled, tiled_counts), (untiled, untiled_counts) = results
+    np.testing.assert_array_equal(tiled_counts, untiled_counts)
+    assert untiled_counts.min() > 0
+    if capacity:
+        assert untiled_counts.max() == capacity
+    for t in range(n_threads):
+        np.testing.assert_array_equal(
+            tiled[t, : tiled_counts[t]].view(np.uint32),
+            untiled[t, : untiled_counts[t]].view(np.uint32),
+        )

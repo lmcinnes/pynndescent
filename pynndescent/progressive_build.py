@@ -27,7 +27,7 @@ import numba
 import numpy as np
 
 from pynndescent.distances import alternative_dot, squared_euclidean
-from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot_u8
+from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot4x4_u8, dot_u8
 from pynndescent.kernels import (
     KERNEL_ALT_DOT,
     KERNEL_SQEUCLIDEAN,
@@ -347,10 +347,149 @@ def _prefetch_point(codes, weights, meta, q, lines, with_weights):
         prefetch_row(weights[q], 0, lines)
 
 
+# Local joins score strips of TILE_ROWS points against four targets at a time
+# (dot4x4_u8): each 64-byte chunk of a target's codes is loaded once for four
+# points. The integer sums are exact, so updates are emitted from them in the
+# order (and with the distances) of the per-point loops.
+TILE_ROWS = 4
+
+
+@numba.njit(inline="always", boundscheck=False)
+def _tile_sums(codes, weights, p0, p1, p2, p3, cands, start, end, sums):
+    """sums[u, c] = <weights[p_u], codes[cands[c]]> for c in [start, end)."""
+    w0 = weights[p0]
+    w1 = weights[p1]
+    w2 = weights[p2]
+    w3 = weights[p3]
+    c = start
+    while c + 4 <= end:
+        s = dot4x4_u8(codes, cands[c], cands[c + 1], cands[c + 2], cands[c + 3],
+                      w0, w1, w2, w3)
+        sums[0, c] = s[0]
+        sums[0, c + 1] = s[1]
+        sums[0, c + 2] = s[2]
+        sums[0, c + 3] = s[3]
+        sums[1, c] = s[4]
+        sums[1, c + 1] = s[5]
+        sums[1, c + 2] = s[6]
+        sums[1, c + 3] = s[7]
+        sums[2, c] = s[8]
+        sums[2, c + 1] = s[9]
+        sums[2, c + 2] = s[10]
+        sums[2, c + 3] = s[11]
+        sums[3, c] = s[12]
+        sums[3, c + 1] = s[13]
+        sums[3, c + 2] = s[14]
+        sums[3, c + 3] = s[15]
+        c += 4
+    while c < end:
+        q = cands[c]
+        sums[0, c] = dot_u8(codes, q, w0)
+        sums[1, c] = dot_u8(codes, q, w1)
+        sums[2, c] = dot_u8(codes, q, w2)
+        sums[3, c] = dot_u8(codes, q, w3)
+        c += 1
+
+
+@numba.njit(inline="always", boundscheck=False)
+def _strip_sums(codes, weights, points, s, end, sums):
+    """Sums of points[s:s+4] with each later entry of points[:end]: the pairs
+    within the strip, then the rest in 4x4 tiles."""
+    for u in range(TILE_ROWS - 1):
+        w = weights[points[s + u]]
+        for v in range(u + 1, TILE_ROWS):
+            sums[u, s + v] = dot_u8(codes, points[s + v], w)
+    _tile_sums(codes, weights, points[s], points[s + 1], points[s + 2], points[s + 3],
+               points, s + TILE_ROWS, end, sums)
+
+
+@numba.njit(inline="always", fastmath=True, boundscheck=False)
+def _emit_sums(update_array, t, idx, max_updates, p, thresh_p, cands, sums, start, end,
+               heap_d, meta, kernel):
+    """Emit p's pairs with cands[start:end] from their integer sums, exactly as
+    :func:`_join_row` would (skipping p itself, stopping when full)."""
+    off = meta[p, 1]
+    sc = meta[p, 2]
+    for c in range(start, end):
+        if idx >= max_updates:
+            break
+        q = cands[c]
+        if q != p:
+            d = _to_distance(kernel, off, sc, sums[c], meta, q)
+            idx = _emit(update_array, t, idx, p, q, d, thresh_p, heap_d)
+    return idx
+
+
+@numba.njit(inline="always")
+def _compact(row, out):
+    """The non-negative entries of row, in order, into out; returns their count."""
+    m = 0
+    for j in range(row.shape[0]):
+        if row[j] >= 0:
+            out[m] = row[j]
+            m += 1
+    return m
+
+
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes, weights,
                             meta, lines, rows_per_thread, kernel):
+    block_size = new_block.shape[0]
+    max_new = new_block.shape[1]
+    max_old = old_block.shape[1]
+    max_updates = update_array.shape[1]
+    new_c = np.empty(max_new, dtype=np.int32)
+    old_c = np.empty(max_old, dtype=np.int32)
+    new_sums = np.empty((TILE_ROWS, max_new), dtype=np.int32)
+    old_sums = np.empty((TILE_ROWS, max_old), dtype=np.int32)
+    idx = 0
+    for r in range(rows_per_thread):
+        i = t * rows_per_thread + r
+        if i >= block_size or idx >= max_updates:
+            break
+        # Row i's candidates are joined all-pairs: fetch them once up front.
+        for j in range(max_new):
+            q = new_block[i, j]
+            if q >= 0:
+                _prefetch_point(codes, weights, meta, q, lines, True)
+        for j in range(max_old):
+            q = old_block[i, j]
+            if q >= 0:
+                _prefetch_point(codes, weights, meta, q, lines, False)
+        # The local join on the compacted lists, which hold the same points
+        # in the same order: tiled strips of new points, then any leftovers.
+        n_new = _compact(new_block[i], new_c)
+        n_old = _compact(old_block[i], old_c)
+        s = 0
+        while s + TILE_ROWS <= n_new and idx < max_updates:
+            _strip_sums(codes, weights, new_c, s, n_new, new_sums)
+            _tile_sums(codes, weights, new_c[s], new_c[s + 1], new_c[s + 2], new_c[s + 3],
+                       old_c, 0, n_old, old_sums)
+            for u in range(TILE_ROWS):
+                p = new_c[s + u]
+                thresh_p = heap_d[p, 0]
+                idx = _emit_sums(update_array, t, idx, max_updates, p, thresh_p, new_c,
+                                 new_sums[u], s + u + 1, n_new, heap_d, meta, kernel)
+                idx = _emit_sums(update_array, t, idx, max_updates, p, thresh_p, old_c,
+                                 old_sums[u], 0, n_old, heap_d, meta, kernel)
+            s += TILE_ROWS
+        for j in range(s, n_new):
+            if idx >= max_updates:
+                break
+            p = new_c[j]
+            thresh_p = heap_d[p, 0]
+            idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, new_c[:n_new],
+                            j + 1, heap_d, codes, weights, meta, kernel)
+            idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, old_c[:n_old],
+                            0, heap_d, codes, weights, meta, kernel)
+    return idx
+
+
+@numba.njit(inline="always", fastmath=True,
+            locals={"p": numba.int32, "thresh_p": numba.float32})
+def _join_candidates_thread_untiled(t, update_array, new_block, old_block, heap_d, codes,
+                                    weights, meta, lines, rows_per_thread, kernel):
     block_size = new_block.shape[0]
     max_new = new_block.shape[1]
     max_updates = update_array.shape[1]
@@ -473,7 +612,21 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
     length = row.shape[0]
     for i in range(length):
         _prefetch_point(codes, weights, meta, row[i], lines, True)
-    for i in range(length - 1):
+    # Tiled strips (see TILE_ROWS); each heap gets its pushes in pair order.
+    sums = np.empty((TILE_ROWS, length), dtype=np.int32)
+    s = 0
+    while s + TILE_ROWS <= length:
+        _strip_sums(codes, weights, row, s, length, sums)
+        for u in range(TILE_ROWS):
+            p = row[s + u]
+            off = meta[p, 1]
+            sc = meta[p, 2]
+            for c in range(s + u + 1, length):
+                q = row[c]
+                d = _to_distance(kernel, off, sc, sums[u, c], meta, q)
+                _push_both(indices, distances, flags, p, q, d)
+        s += TILE_ROWS
+    for i in range(s, length - 1):
         p = row[i]
         w = weights[p]
         off = meta[p, 1]
