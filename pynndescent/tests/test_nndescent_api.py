@@ -8,6 +8,7 @@ import numba
 import numpy as np
 import pytest
 import scipy.sparse as sp
+import sklearn.utils
 from scipy.spatial.distance import cdist
 from sklearn.base import clone
 from sklearn.neighbors import NearestNeighbors
@@ -935,6 +936,15 @@ def test_transformer_is_a_cloneable_estimator():
 	assert clone(transformer).get_params() == params
 	transformer.set_params(n_neighbors=11)
 	assert transformer.n_neighbors == 11
+
+
+def test_transformer_has_transformer_tags():
+	get_tags = getattr(sklearn.utils, "get_tags", None)
+	if get_tags is None:
+		pytest.skip("scikit-learn without get_tags")
+	tags = get_tags(PyNNDescentTransformer())
+	assert tags.transformer_tags is not None
+	assert tags.transformer_tags.preserves_dtype == ["float32"]
 
 
 def test_transformer_default_options():
