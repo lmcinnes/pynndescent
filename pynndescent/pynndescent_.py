@@ -2,7 +2,8 @@
 #
 # License: BSD 2 clause
 
-from warnings import warn
+from warnings import catch_warnings, simplefilter, warn
+import inspect
 import numbers
 
 import numba
@@ -139,6 +140,100 @@ def _canonicalize_sparse_data(data):
 def is_c_contiguous(array_like):
     flags = getattr(array_like, "flags", None)
     return flags is not None and flags["C_CONTIGUOUS"]
+
+
+_ALLOW_NAN_KWARG = (
+    "ensure_all_finite"
+    if "ensure_all_finite" in inspect.signature(check_array).parameters
+    else "force_all_finite"
+)
+
+
+def _check_array(array, allow_nan=False, **kwargs):
+    if allow_nan:
+        kwargs[_ALLOW_NAN_KWARG] = "allow-nan"
+    return check_array(array, **kwargs)
+
+
+def _compute_nan_column_means(data):
+    with catch_warnings():
+        simplefilter("ignore", RuntimeWarning)
+        col_means = np.nanmean(data, axis=0)
+    return np.where(np.isnan(col_means), np.float32(0.0), col_means).astype(
+        np.float32, copy=False
+    )
+
+
+def _nan_impute_with_means(data, col_means):
+    if not np.isnan(data).any():
+        return data
+    imputed = data.copy()
+    nan_rows, nan_cols = np.where(np.isnan(imputed))
+    imputed[nan_rows, nan_cols] = col_means[nan_cols]
+    return imputed
+
+
+def _nan_impute_column_means(data):
+    """Return a NaN-free copy with NaNs replaced by column means for trees."""
+    if not np.isnan(data).any():
+        return data
+    return _nan_impute_with_means(data, _compute_nan_column_means(data))
+
+
+_METRIC_ARRAY_PARAMS = {
+    "weighted_minkowski": (
+        "w",
+        1,
+        "Weight vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "wminkowski": (
+        "w",
+        1,
+        "Weight vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "standardised_euclidean": (
+        "sigma",
+        1,
+        "Sigma vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "seuclidean": (
+        "sigma",
+        1,
+        "Sigma vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "mahalanobis": (
+        "vinv",
+        2,
+        "Inverse covariance matrix",
+        lambda dim: np.eye(dim, dtype=np.float32),
+    ),
+}
+
+
+def _resolve_dist_args(func, metric_kwds, n_leading_args, default_kwds=None):
+    """Resolve keyword arguments into positional trailing args."""
+    kwds = dict(metric_kwds) if metric_kwds else {}
+    if default_kwds:
+        for key, value in default_kwds.items():
+            kwds.setdefault(key, value)
+    if not kwds:
+        return ()
+
+    sig = inspect.signature(func)
+    if any(
+        param.kind
+        in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for param in sig.parameters.values()
+    ):
+        return tuple(kwds.values())
+
+    bound = sig.bind(*([None] * n_leading_args), **kwds)
+    bound.apply_defaults()
+    return tuple(bound.args[n_leading_args:])
 
 
 @numba.njit(parallel=True, cache=False, fastmath=True)
@@ -974,6 +1069,7 @@ class NNDescent:
         include:
 
             * euclidean
+            * nan_euclidean
             * manhattan
             * chebyshev
             * minkowski
@@ -1000,10 +1096,8 @@ class NNDescent:
             * wasserstein-1d
             * mips
 
-        Metrics that take arguments (such as minkowski, mahalanobis etc.)
-        can have arguments passed via the metric_kwds dictionary. At this
-        time care must be taken and dictionary elements must be ordered
-        appropriately; this will hopefully be fixed in the future.
+        Pass metric arguments by name through ``metric_kwds``. For a custom
+        metric with variadic arguments, pass values in positional order.
 
         ``mips`` (maximum inner product search, dense data only) finds the
         points with the largest inner product with each query, without
@@ -1310,8 +1404,18 @@ class NNDescent:
             data = check_array(data, dtype=np.uint8, order="C")
             self._input_dtype = np.uint8
         else:
-            data = check_array(data, dtype=np.float32, accept_sparse="csr", order="C")
+            data = _check_array(
+                data,
+                allow_nan=(metric == "nan_euclidean"),
+                dtype=np.float32,
+                accept_sparse="csr",
+                order="C",
+            )
             self._input_dtype = np.float32
+        if metric == "nan_euclidean" and issparse(data):
+            raise ValueError(
+                "metric='nan_euclidean' is only supported for dense data"
+            )
 
         if propagation_width is not None:
             if (
@@ -1412,9 +1516,6 @@ class NNDescent:
         else:
             self.tree_init = True
 
-        metric_kwds = metric_kwds or {}
-        self._dist_args = tuple(metric_kwds.values())
-
         self.random_state = random_state
 
         current_random_state = check_random_state(self.random_state)
@@ -1427,7 +1528,10 @@ class NNDescent:
             metric == "cosine" and not issparse(data)
         )
 
-        self._set_distance_func()
+        self._is_proxy_distance = False
+        self._is_sparse = isspmatrix_csr(data) or isinstance(data, csr_array)
+        if not self._is_sparse:
+            self._set_distance_func()
 
         if metric in (
             "cosine",
@@ -1510,9 +1614,6 @@ class NNDescent:
             if not self._raw_data.has_sorted_indices:
                 self._raw_data.sort_indices()
 
-            if metric in sparse.sparse_need_n_features:
-                metric_kwds["n_features"] = self._raw_data.shape[1]
-            self._dist_args = tuple(metric_kwds.values())
             self._set_sparse_distance_func()
 
             if init_graph is None:
@@ -1649,7 +1750,12 @@ class NNDescent:
             else max(60, min(256, 5 * int(self.n_neighbors)))
         )
         seed = int(random_state.randint(0, 2**62, dtype=np.int64))
-        tree_data = data
+
+        tree_data = (
+            _nan_impute_column_means(data)
+            if self.metric == "nan_euclidean" and isinstance(data, np.ndarray)
+            else data
+        )
         codes = None
         if self._use_tree_codes(data):
             # Sides on SQ8 codes of the full data; a progressive build reuses
@@ -1661,7 +1767,7 @@ class NNDescent:
             # progressive_build.project_for_trees), with more trees to make
             # up for the slightly less accurate leaves.
             tree_data = project_for_trees(
-                data, seed ^ 0x5DEECE66D, numba.get_num_threads()
+                tree_data, seed ^ 0x5DEECE66D, numba.get_num_threads()
             )
             n_trees = int(np.ceil(TREE_MULTIPLIER * n_trees))
         leaf_array = make_hybrid_leaf_array(
@@ -1717,6 +1823,7 @@ class NNDescent:
         )
 
     def _set_sparse_distance_func(self):
+        self._is_proxy_distance = False
         metric = self.metric
         if metric in sparse.sparse_named_distances:
             if metric in sparse.sparse_fast_distance_alternatives:
@@ -1732,6 +1839,11 @@ class NNDescent:
             _distance_func = metric
         else:
             raise ValueError("Metric {} not supported for sparse data".format(metric))
+
+        metric_kwds = self.metric_kwds
+        if metric in sparse.sparse_need_n_features:
+            metric_kwds = {**(metric_kwds or {}), "n_features": self._raw_data.shape[1]}
+        self._dist_args = _resolve_dist_args(_distance_func, metric_kwds, 4)
 
         # Create a partial function for distances with arguments
         if len(self._dist_args) > 0:
@@ -1779,6 +1891,28 @@ class NNDescent:
                 _distance_func = pynnd_dist.alternative_dot
         else:
             raise ValueError("Metric is neither callable, " + "nor a recognised string")
+
+        kwds = dict(self.metric_kwds) if self.metric_kwds else {}
+        default_kwds = None
+        if self.metric in _METRIC_ARRAY_PARAMS:
+            param_name, ndim, label, default_fn = _METRIC_ARRAY_PARAMS[self.metric]
+            expected_shape = (self.dim,) * ndim
+            if param_name in kwds:
+                arr = kwds[param_name]
+                if not isinstance(arr, np.ndarray):
+                    arr = np.asarray(arr, dtype=np.float32)
+                if arr.shape != expected_shape:
+                    raise ValueError(
+                        f"{label} {param_name} must have shape {expected_shape}, "
+                        f"got {arr.shape}"
+                    )
+                kwds[param_name] = arr
+            else:
+                default_kwds = {param_name: default_fn(self.dim)}
+
+        self._dist_args = _resolve_dist_args(
+            _distance_func, kwds, 2, default_kwds=default_kwds
+        )
 
         # Create a partial function for distances with arguments
         if len(self._dist_args) > 0:
@@ -1842,6 +1976,8 @@ class NNDescent:
         d.setdefault("_dist_args", ())
         d.setdefault("_min_distance", np.float32(0.0))
         metric = d.get("metric")
+        if metric == "nan_euclidean" and "_nan_col_means" not in d:
+            d["_nan_col_means"] = _compute_nan_column_means(d["_raw_data"])
         is_bit = metric in ("bit_hamming", "bit_jaccard") or (
             callable(metric) and d["bit_metric"]
         )
@@ -1852,10 +1988,10 @@ class NNDescent:
         if "_vertex_order" in d:
             d["_vertex_order"] = np.ascontiguousarray(d["_vertex_order"], dtype=np.int32)
         self.__dict__ = d
-        self._set_distance_func()
         if self._is_sparse:
-            # _set_distance_func only knows the dense distances
             self._set_sparse_distance_func()
+        else:
+            self._set_distance_func()
         if self.quantization is not None and self.quantization not in SQ_MODES:
             # _set_distance_func resets the proxy state that prepare() set up
             self._is_proxy_distance = True
@@ -1889,6 +2025,9 @@ class NNDescent:
             else self.max_rptree_depth
         )
 
+        if self.metric == "nan_euclidean" and not self._is_sparse:
+            self._nan_col_means = _compute_nan_column_means(self._raw_data)
+
         query_sample = getattr(self, "_query_sample", None)
         query_tree = False
         if (
@@ -1899,9 +2038,14 @@ class NNDescent:
         ):
             if self.verbose:
                 print(ts(), "Building search tree over the query sample")
+            tree_query_sample = (
+                _nan_impute_with_means(query_sample, self._nan_col_means)
+                if self.metric == "nan_euclidean"
+                else query_sample
+            )
             self._search_forest = [
                 query_search_tree(
-                    query_sample,
+                    tree_query_sample,
                     self._query_neighbors,
                     self._raw_data.shape[0],
                     self._query_tree_leaf_size,
@@ -1922,8 +2066,13 @@ class NNDescent:
                 if self.tree_init:
                     # We don't have a forest, so make a small search forest
                     current_random_state = check_random_state(self.random_state)
+                    tree_data = (
+                        _nan_impute_column_means(self._raw_data)
+                        if self.metric == "nan_euclidean"
+                        else self._raw_data
+                    )
                     rp_forest = make_forest(
-                        self._raw_data,
+                        tree_data,
                         self.n_neighbors,
                         1,
                         search_leaf_size,
@@ -1949,6 +2098,8 @@ class NNDescent:
                 if self.quantization == "binary" and hasattr(self, "_quantized_data"):
                     tree_data = self._quantized_data
                     self._bit_trees = True
+                elif self.metric == "nan_euclidean":
+                    tree_data = _nan_impute_column_means(self._raw_data)
                 else:
                     tree_data = self._raw_data
                 del self._rp_forest
@@ -3153,7 +3304,12 @@ class NNDescent:
             raise NotImplementedError(
                 f"query_sample is not supported with {self.quantization} quantization"
             )
-        query_sample = check_array(query_sample, dtype=np.float32, order="C")
+        query_sample = _check_array(
+            query_sample,
+            allow_nan=(self.metric == "nan_euclidean"),
+            dtype=np.float32,
+            order="C",
+        )
         if query_sample.shape[1] != self.dim:
             raise ValueError(
                 f"query_sample must have {self.dim} features, "
@@ -3402,7 +3558,7 @@ class NNDescent:
         """
         search_function = self._search_function
         usable = (
-            self.metric not in ("bit_hamming", "bit_jaccard")
+            self.metric not in ("bit_hamming", "bit_jaccard", "nan_euclidean")
             and self.quantization is None
             and not self._is_proxy_distance
             and not self.parallel_batch_queries
@@ -3980,9 +4136,15 @@ class NNDescent:
             ):
                 self._query_workspace = make_heap(*workspace_shape)
 
+            tree_query_data = (
+                _nan_impute_with_means(query_data, self._nan_col_means)
+                if self.metric == "nan_euclidean"
+                else query_data
+            )
+
             indices, dists, _ = self._search_function(
                 proxy_query_data,
-                query_data,
+                tree_query_data,
                 query_inv_norms,
                 self._query_workspace,
                 search_k,
@@ -4154,8 +4316,12 @@ class NNDescent:
         )
         # input checks
         if xs_updated is not None:
-            xs_updated = check_array(
-                xs_updated, dtype=self._input_dtype, accept_sparse="csr", order="C"
+            xs_updated = _check_array(
+                xs_updated,
+                allow_nan=(self.metric == "nan_euclidean"),
+                dtype=self._input_dtype,
+                accept_sparse="csr",
+                order="C",
             )
             if self.metric == "dot":
                 xs_updated = normalize(xs_updated, norm="l2", copy=True)
@@ -4202,8 +4368,12 @@ class NNDescent:
                     (0, self._raw_data.shape[1]), dtype=self._input_dtype
                 )
         else:
-            xs_fresh = check_array(
-                xs_fresh, dtype=self._input_dtype, accept_sparse="csr", order="C"
+            xs_fresh = _check_array(
+                xs_fresh,
+                allow_nan=(self.metric == "nan_euclidean"),
+                dtype=self._input_dtype,
+                accept_sparse="csr",
+                order="C",
             )
             if self.metric == "dot":
                 xs_fresh = normalize(xs_fresh, norm="l2", copy=True)
@@ -4338,6 +4508,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         include:
 
             * euclidean
+            * nan_euclidean
             * manhattan
             * chebyshev
             * minkowski
@@ -4361,10 +4532,8 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
             * hellinger
             * wasserstein-1d
 
-        Metrics that take arguments (such as minkowski, mahalanobis etc.)
-        can have arguments passed via the metric_kwds dictionary. At this
-        time care must be taken and dictionary elements must be ordered
-        appropriately; this will hopefully be fixed in the future.
+        Pass metric arguments by name through ``metric_kwds``. For a custom
+        metric with variadic arguments, pass values in positional order.
 
     metric_kwds: dict (optional, default {})
         Arguments to pass on to the metric, such as the ``p`` value for
