@@ -655,13 +655,15 @@ def run_nn_descent(
         and leaf_array.shape[1] > 1
         and kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
         and (
-            (progressive is True and data.shape[1] <= MAX_CODE_BYTES)
+            (progressive in (True, "sq8", "sq4") and data.shape[1] <= MAX_CODE_BYTES)
             or progressive_build_applies(kernel, data)
         )
     ):
+        bits = 4 if progressive == "sq4" else 8
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
-            leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
+            leaf_array, numba.get_num_threads(), verbose=verbose,
+            codes=codes if bits == 8 else None, bits=bits,
             adaptive_handoff=adaptive_handoff,
             initial_single_pass_rounds=initial_single_pass_rounds, stats=stats,
         )
@@ -1286,7 +1288,10 @@ class NNDescent:
         then decides its splits on the same codes (see ``tree_codes``); with
         ``tree_codes=False``, from 1024 features up it is instead built on a
         128-dimensional random projection of the data, with 1.5 times as many
-        trees. ``False`` keeps the original build throughout.
+        trees. ``False`` keeps the original build throughout. ``True`` or
+        ``"sq8"`` forces the 8-bit build at any width; ``"sq4"`` (experimental)
+        uses packed 4-bit codes with neighbour lists ``k + ceil(k / 3)`` wide,
+        switching to float32 after at most two rounds below 512 features.
 
     tree_codes: "auto", True or False (optional, default="auto")
         Whether to decide the sides of the initialisation forest's splits on
@@ -1467,9 +1472,10 @@ class NNDescent:
                     f"variance in (0, 1), got {quantization_dims!r}"
                 )
         self.quantization_dims = quantization_dims
-        if progressive_build not in ("auto", True, False):
+        if progressive_build not in ("auto", True, False, "sq8", "sq4"):
             raise ValueError(
-                f"progressive_build must be 'auto', True or False, got {progressive_build!r}"
+                "progressive_build must be 'auto', True, 'sq8', 'sq4' or False, got "
+                f"{progressive_build!r}"
             )
         self.progressive_build = progressive_build
         if int(initial_single_pass_rounds) != initial_single_pass_rounds or initial_single_pass_rounds < 0:
@@ -1792,7 +1798,7 @@ class NNDescent:
         # on their own, encoding costs about what the faster forest saves.
         progressive = getattr(self, "progressive_build", "auto")
         kernel = select_kernel(self._distance_func, data)
-        return progressive is True or progressive_build_applies(kernel, data)
+        return progressive in (True, "sq8", "sq4") or progressive_build_applies(kernel, data)
 
     def _projected_trees(self, data):
         """Whether to build the initialisation forest on a random projection:

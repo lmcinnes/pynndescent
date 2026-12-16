@@ -27,7 +27,15 @@ import numba
 import numpy as np
 
 from pynndescent.distances import alternative_dot, squared_euclidean
-from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot4x4_u8, dot_u8
+from pynndescent.integer_dot import (
+    MAX_CODE_BYTES,
+    dot4_u4,
+    dot4_u8,
+    dot4x4_u4,
+    dot4x4_u8,
+    dot_u4,
+    dot_u8,
+)
 from pynndescent.kernels import (
     KERNEL_ALT_DOT,
     KERNEL_SQEUCLIDEAN,
@@ -40,7 +48,9 @@ from pynndescent.kernels import (
 )
 from pynndescent.quantized_search import (
     _code_statistics,
+    _encode_sq4,
     _encode_sq8,
+    quantizer_from_ranges,
     _integer_query,
     code_layout_scales,
 )
@@ -224,6 +234,114 @@ def encode_sq8_build(data, kernel, codes=None):
     return codes, weights, meta
 
 
+# --------------------------------------------------------------------------
+# Packed SQ4 codes (lmcinnes/rinnd#10)
+# --------------------------------------------------------------------------
+
+# SQ4 code ranges span these sample quantiles of each feature.
+SQ4_CLIP_QUANTILE = 0.003
+# The query is modelled halfway from the centre to the candidate (below).
+SQ4_BETA = np.float32(0.5)
+
+
+def sq4_approximate_width(n_neighbors, n_points):
+    """SQ4 heaps keep a few more slots near the cutoff: k + ceil(k / 3)."""
+    return min(max(n_points - 1, n_neighbors), n_neighbors + -(-n_neighbors // 3))
+
+
+@numba.njit(parallel=True, cache=True)
+def _sq4_code_means(codes, dim, n_chunks):
+    """Mean code of each feature of packed 4-bit codes."""
+    n = codes.shape[0]
+    chunk = (n + n_chunks - 1) // n_chunks
+    sums = np.zeros((n_chunks, dim), dtype=np.float64)
+    for c in numba.prange(n_chunks):
+        for i in range(c * chunk, min(n, (c + 1) * chunk)):
+            for j in range(dim):
+                sums[c, j] += (codes[i, j >> 1] >> (4 * (j & 1))) & 15
+    means = np.empty(dim, dtype=np.float32)
+    for j in range(dim):
+        means[j] = np.float32(sums[:, j].sum() / max(n, 1))
+    return means
+
+
+@numba.njit(parallel=True, cache=True, fastmath=False)
+def _sq4_row_queries(data, codes, lo, scales, means, l2, weights, meta, n_chunks):
+    """Each row as centred int8 query weights for packed 4-bit codes, with a
+    record such that the code distance of rows p and q is
+    ``meta[p, 1] + meta[p, 2] * <w_p, c_q> + meta[q, 0]``.
+
+    Both endpoints are centred on the decoded mean m, which removes the shared
+    mean from the dot product's error. Only the candidate q is coarsely
+    quantized (q_hat = q + e_q); modelling the query p as halfway from m to q
+    leaves an error of about ``SQ4_BETA * (q - m) . e_q``, which q's own term
+    corrects for at no cost per pair. A ranking heuristic: the graph's final
+    distances are exact. Weights for squared euclidean, or for ``1 - dot``
+    (alternative dot, on unit rows).
+    """
+    n, dim = data.shape
+    center = np.empty(dim, dtype=np.float32)
+    for j in range(dim):
+        center[j] = lo[j] + scales[j] * means[j]
+    factor = np.float32(2.0) if l2 else np.float32(1.0)
+    chunk = (n + n_chunks - 1) // n_chunks
+    for c in numba.prange(n_chunks):
+        u = np.empty(dim, dtype=np.float32)
+        for i in range(c * chunk, min(n, (c + 1) * chunk)):
+            max_abs = np.float32(0.0)
+            norm = np.float32(0.0)
+            base = np.float32(0.0)
+            error = np.float32(0.0)
+            for j in range(dim):
+                x = data[i, j]
+                delta = x - center[j]
+                code = (codes[i, j >> 1] >> (4 * (j & 1))) & 15
+                decoded = lo[j] + scales[j] * np.float32(code)
+                u[j] = delta * scales[j]
+                max_abs = max(max_abs, abs(u[j]))
+                error += delta * (decoded - x)
+                if l2:
+                    norm += delta * delta
+                    base += delta * (lo[j] - center[j])
+                else:
+                    norm -= center[j] * x
+                    base += delta * lo[j]
+            step = max_abs / np.float32(127.0) if max_abs > 0 else np.float32(1.0)
+            inverse = np.float32(1.0) / step
+            correction = np.float32(0.0)
+            for j in range(dim):
+                r = np.float32(np.rint(min(np.float32(127.0), max(np.float32(-127.0), u[j] * inverse))))
+                weights[i, j & 1, j >> 1] = np.int8(r)
+                correction += (step * r - u[j]) * means[j]
+            meta[i, 0] = norm + factor * SQ4_BETA * error
+            meta[i, 1] = (norm if l2 else np.float32(1.0)) + factor * (correction - base)
+            meta[i, 2] = -factor * step
+            meta[i, 3] = np.float32(0.0)
+
+
+def encode_sq4_build(data, kernel):
+    """(codes, weights, meta) of packed 4-bit codes for the approximate phase:
+    two features per byte (low nibble first), rows padded to cache lines;
+    weights (n, 2, width) of low- and high-nibble planes."""
+    n, dim = data.shape
+    rows = np.sort(np.random.default_rng(0).choice(n, min(n, CLIP_SAMPLE), replace=False))
+    lo, hi = _column_quantiles(np.ascontiguousarray(data[rows]), SQ4_CLIP_QUANTILE)
+    lo, scales = quantizer_from_ranges(lo, hi, 4)
+    n_bytes = (dim + 1) // 2
+    width = -(-n_bytes // CACHE_LINE) * CACHE_LINE
+    codes = _aligned_empty((n, width), np.uint8)
+    codes[:, n_bytes:] = 0
+    _encode_sq4(data, lo, (np.float32(1.0) / scales).astype(np.float32), codes[:, :n_bytes])
+    weights = _aligned_empty((n, 2, width), np.int8)
+    weights[:] = 0
+    meta = _aligned_empty((n, 4), np.float32)
+    n_chunks = 4 * numba.get_num_threads()
+    means = _sq4_code_means(codes, dim, n_chunks)
+    _sq4_row_queries(data, codes, lo, scales, means, kernel == KERNEL_SQEUCLIDEAN, weights,
+                     meta, n_chunks)
+    return codes, weights, meta
+
+
 CLIP_QUANTILE = 1e-3
 CLIP_SAMPLE = 50_000
 # A feature is clipped only when its full range is this many times its
@@ -283,16 +401,53 @@ def _sq8_alt_dot(off, sc, s):
     return alt_dot_from_dot(np.float32(1.0) - (off + sc * np.float32(s)))
 
 
+@numba.njit(cache=True, fastmath=False)
+def _sq4_alt_dot(off, sc, s, norm_q):
+    # SQ4 keeps a candidate term for dot distances too (see _sq4_row_queries)
+    return alt_dot_from_dot(np.float32(1.0) - ((off + sc * np.float32(s)) + norm_q))
+
+
 @numba.njit(inline="always")
-def _to_distance(kernel, off, sc, s, meta, q):
+def _code_distance(kernel, bits, off, sc, s, norm_q):
     if kernel == KERNEL_SQEUCLIDEAN:
-        return _sq8_sqeuclidean(off, sc, s, meta[q, 0])
+        return _sq8_sqeuclidean(off, sc, s, norm_q)
+    if bits == 4:
+        return _sq4_alt_dot(off, sc, s, norm_q)
     return _sq8_alt_dot(off, sc, s)
+
+
+@numba.njit(inline="always")
+def _to_distance(kernel, bits, off, sc, s, meta, q):
+    return _code_distance(kernel, bits, off, sc, s, meta[q, 0])
+
+
+# Integer dots of a point's weights with code rows, for 8-bit codes (weights
+# (1, width)) or packed 4-bit codes (weights (2, width): low and high nibble
+# planes). bits is a literal in every entry point, so the choice folds away.
+@numba.njit(inline="always")
+def _dot1(bits, codes, q, w):
+    if bits == 4:
+        return dot_u4(codes, q, w)
+    return dot_u8(codes, q, w)
+
+
+@numba.njit(inline="always")
+def _dot4(bits, codes, q0, q1, q2, q3, w):
+    if bits == 4:
+        return dot4_u4(codes, q0, q1, q2, q3, w)
+    return dot4_u8(codes, q0, q1, q2, q3, w)
+
+
+@numba.njit(inline="always")
+def _dot4x4(bits, codes, q0, q1, q2, q3, w0, w1, w2, w3):
+    if bits == 4:
+        return dot4x4_u4(codes, q0, q1, q2, q3, w0, w1, w2, w3)
+    return dot4x4_u8(codes, q0, q1, q2, q3, w0, w1, w2, w3)
 
 
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
 def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap_d, codes,
-              weights, meta, kernel):
+              weights, meta, kernel, bits):
     """Score p against cands[start:] (four at a time) and emit improving pairs."""
     w = weights[p]
     off = meta[p, 1]
@@ -318,11 +473,11 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
             q1 = cands[k + 1]
             q2 = cands[k + 2]
             q3 = cands[k + 3]
-            s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-            d0 = _to_distance(kernel, off, sc, s0, meta, q0)
-            d1 = _to_distance(kernel, off, sc, s1, meta, q1)
-            d2 = _to_distance(kernel, off, sc, s2, meta, q2)
-            d3 = _to_distance(kernel, off, sc, s3, meta, q3)
+            s0, s1, s2, s3 = _dot4(bits, codes, q0, q1, q2, q3, w)
+            d0 = _to_distance(kernel, bits, off, sc, s0, meta, q0)
+            d1 = _to_distance(kernel, bits, off, sc, s1, meta, q1)
+            d2 = _to_distance(kernel, bits, off, sc, s2, meta, q2)
+            d3 = _to_distance(kernel, bits, off, sc, s3, meta, q3)
             idx = _emit(update_array, t, idx, p, q0, d0, thresh_p, heap_d)
             idx = _emit(update_array, t, idx, p, q1, d1, thresh_p, heap_d)
             idx = _emit(update_array, t, idx, p, q2, d2, thresh_p, heap_d)
@@ -331,19 +486,21 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
         else:
             q = cands[k]
             if q >= 0 and q != p:
-                s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off, sc, s, meta, q)
+                s = _dot1(bits, codes, q, w)
+                d = _to_distance(kernel, bits, off, sc, s, meta, q)
                 idx = _emit(update_array, t, idx, p, q, d, thresh_p, heap_d)
             k += 1
     return idx
 
 
 @numba.njit(inline="always")
-def _prefetch_point(codes, weights, meta, q, lines, with_weights):
+def _prefetch_point(codes, weights, meta, q, lines, with_weights, bits):
     prefetch_row(codes, q, lines)
     prefetch_element(meta, q, 0)
     if with_weights:
         prefetch_row(weights[q], 0, lines)
+        if bits == 4:
+            prefetch_row(weights[q], 1, lines)
 
 
 # Local joins score strips of TILE_ROWS points against four targets at a time
@@ -354,7 +511,7 @@ TILE_ROWS = 4
 
 
 @numba.njit(inline="always", boundscheck=False)
-def _tile_sums(codes, weights, p0, p1, p2, p3, cands, start, end, sums):
+def _tile_sums(codes, weights, p0, p1, p2, p3, cands, start, end, sums, bits):
     """sums[u, c] = <weights[p_u], codes[cands[c]]> for c in [start, end)."""
     w0 = weights[p0]
     w1 = weights[p1]
@@ -362,7 +519,7 @@ def _tile_sums(codes, weights, p0, p1, p2, p3, cands, start, end, sums):
     w3 = weights[p3]
     c = start
     while c + 4 <= end:
-        s = dot4x4_u8(codes, cands[c], cands[c + 1], cands[c + 2], cands[c + 3],
+        s = _dot4x4(bits, codes, cands[c], cands[c + 1], cands[c + 2], cands[c + 3],
                       w0, w1, w2, w3)
         sums[0, c] = s[0]
         sums[0, c + 1] = s[1]
@@ -383,28 +540,28 @@ def _tile_sums(codes, weights, p0, p1, p2, p3, cands, start, end, sums):
         c += 4
     while c < end:
         q = cands[c]
-        sums[0, c] = dot_u8(codes, q, w0)
-        sums[1, c] = dot_u8(codes, q, w1)
-        sums[2, c] = dot_u8(codes, q, w2)
-        sums[3, c] = dot_u8(codes, q, w3)
+        sums[0, c] = _dot1(bits, codes, q, w0)
+        sums[1, c] = _dot1(bits, codes, q, w1)
+        sums[2, c] = _dot1(bits, codes, q, w2)
+        sums[3, c] = _dot1(bits, codes, q, w3)
         c += 1
 
 
 @numba.njit(inline="always", boundscheck=False)
-def _strip_sums(codes, weights, points, s, end, sums):
+def _strip_sums(codes, weights, points, s, end, sums, bits):
     """Sums of points[s:s+4] with each later entry of points[:end]: the pairs
     within the strip, then the rest in 4x4 tiles."""
     for u in range(TILE_ROWS - 1):
         w = weights[points[s + u]]
         for v in range(u + 1, TILE_ROWS):
-            sums[u, s + v] = dot_u8(codes, points[s + v], w)
+            sums[u, s + v] = _dot1(bits, codes, points[s + v], w)
     _tile_sums(codes, weights, points[s], points[s + 1], points[s + 2], points[s + 3],
-               points, s + TILE_ROWS, end, sums)
+               points, s + TILE_ROWS, end, sums, bits)
 
 
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
 def _emit_sums(update_array, t, idx, max_updates, p, thresh_p, cands, sums, start, end,
-               thresholds, norms, meta, kernel):
+               thresholds, norms, meta, kernel, bits):
     """Emit p's pairs with cands[start:end] from their integer sums, exactly as
     :func:`_join_row` would (skipping p itself, stopping when full).
     ``thresholds`` and ``norms`` are the gathered heap thresholds and (for
@@ -416,22 +573,19 @@ def _emit_sums(update_array, t, idx, max_updates, p, thresh_p, cands, sums, star
             break
         q = cands[c]
         if q != p:
-            if kernel == KERNEL_SQEUCLIDEAN:
-                d = _sq8_sqeuclidean(off, sc, sums[c], norms[c])
-            else:
-                d = _sq8_alt_dot(off, sc, sums[c])
+            d = _code_distance(kernel, bits, off, sc, sums[c], norms[c])
             idx = _emit_to(update_array, t, idx, p, q, d, thresh_p, thresholds[c])
     return idx
 
 
 @numba.njit(inline="always")
-def _gather(cands, n, heap_d, meta, thresholds, norms, kernel):
-    """Heap thresholds (and squared euclidean code norms) of cands[:n]; neither
+def _gather(cands, n, heap_d, meta, thresholds, norms, kernel, bits):
+    """Heap thresholds (and candidate terms: code norms) of cands[:n]; neither
     changes while updates are generated."""
     for c in range(n):
         q = cands[c]
         thresholds[c] = heap_d[q, 0]
-        if kernel == KERNEL_SQEUCLIDEAN:
+        if kernel == KERNEL_SQEUCLIDEAN or bits == 4:
             norms[c] = meta[q, 0]
 
 
@@ -449,7 +603,7 @@ def _compact(row, out):
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes, weights,
-                            meta, lines, rows_per_thread, kernel):
+                            meta, lines, rows_per_thread, kernel, bits):
     block_size = new_block.shape[0]
     max_new = new_block.shape[1]
     max_old = old_block.shape[1]
@@ -471,32 +625,32 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
         for j in range(max_new):
             q = new_block[i, j]
             if q >= 0:
-                _prefetch_point(codes, weights, meta, q, lines, True)
+                _prefetch_point(codes, weights, meta, q, lines, True, bits)
         for j in range(max_old):
             q = old_block[i, j]
             if q >= 0:
-                _prefetch_point(codes, weights, meta, q, lines, False)
+                _prefetch_point(codes, weights, meta, q, lines, False, bits)
         # The local join on the compacted lists, which hold the same points
         # in the same order: tiled strips of new points, then any leftovers.
         n_new = _compact(new_block[i], new_c)
         n_old = _compact(old_block[i], old_c)
         if n_new >= TILE_ROWS:
-            _gather(new_c, n_new, heap_d, meta, new_thresholds, new_norms, kernel)
-            _gather(old_c, n_old, heap_d, meta, old_thresholds, old_norms, kernel)
+            _gather(new_c, n_new, heap_d, meta, new_thresholds, new_norms, kernel, bits)
+            _gather(old_c, n_old, heap_d, meta, old_thresholds, old_norms, kernel, bits)
         s = 0
         while s + TILE_ROWS <= n_new and idx < max_updates:
-            _strip_sums(codes, weights, new_c, s, n_new, new_sums)
+            _strip_sums(codes, weights, new_c, s, n_new, new_sums, bits)
             _tile_sums(codes, weights, new_c[s], new_c[s + 1], new_c[s + 2], new_c[s + 3],
-                       old_c, 0, n_old, old_sums)
+                       old_c, 0, n_old, old_sums, bits)
             for u in range(TILE_ROWS):
                 p = new_c[s + u]
                 thresh_p = new_thresholds[s + u]
                 idx = _emit_sums(update_array, t, idx, max_updates, p, thresh_p, new_c,
                                  new_sums[u], s + u + 1, n_new, new_thresholds, new_norms,
-                                 meta, kernel)
+                                 meta, kernel, bits)
                 idx = _emit_sums(update_array, t, idx, max_updates, p, thresh_p, old_c,
                                  old_sums[u], 0, n_old, old_thresholds, old_norms, meta,
-                                 kernel)
+                                 kernel, bits)
             s += TILE_ROWS
         for j in range(s, n_new):
             if idx >= max_updates:
@@ -504,16 +658,16 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
             p = new_c[j]
             thresh_p = heap_d[p, 0]
             idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, new_c[:n_new],
-                            j + 1, heap_d, codes, weights, meta, kernel)
+                            j + 1, heap_d, codes, weights, meta, kernel, bits)
             idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, old_c[:n_old],
-                            0, heap_d, codes, weights, meta, kernel)
+                            0, heap_d, codes, weights, meta, kernel, bits)
     return idx
 
 
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_candidates_thread_untiled(t, update_array, new_block, old_block, heap_d, codes,
-                                    weights, meta, lines, rows_per_thread, kernel):
+                                    weights, meta, lines, rows_per_thread, kernel, bits):
     block_size = new_block.shape[0]
     max_new = new_block.shape[1]
     max_updates = update_array.shape[1]
@@ -526,11 +680,11 @@ def _join_candidates_thread_untiled(t, update_array, new_block, old_block, heap_
         for j in range(max_new):
             q = new_block[i, j]
             if q >= 0:
-                _prefetch_point(codes, weights, meta, q, lines, True)
+                _prefetch_point(codes, weights, meta, q, lines, True, bits)
         for j in range(old_block.shape[1]):
             q = old_block[i, j]
             if q >= 0:
-                _prefetch_point(codes, weights, meta, q, lines, False)
+                _prefetch_point(codes, weights, meta, q, lines, False, bits)
         for j in range(max_new):
             if idx >= max_updates:
                 break
@@ -539,16 +693,16 @@ def _join_candidates_thread_untiled(t, update_array, new_block, old_block, heap_
                 continue
             thresh_p = heap_d[p, 0]
             idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, new_block[i],
-                            j + 1, heap_d, codes, weights, meta, kernel)
+                            j + 1, heap_d, codes, weights, meta, kernel, bits)
             idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, old_block[i], 0,
-                            heap_d, codes, weights, meta, kernel)
+                            heap_d, codes, weights, meta, kernel, bits)
     return idx
 
 
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_leaves_thread(t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
-                        leaves_per_thread, kernel):
+                        leaves_per_thread, kernel, bits):
     n_leaves = leaf_block.shape[0]
     max_updates = update_array.shape[1]
     idx = 0
@@ -561,61 +715,104 @@ def _join_leaves_thread(t, update_array, leaf_block, heap_d, codes, weights, met
                 break
         row = row[:length]
         for i in range(length):
-            _prefetch_point(codes, weights, meta, row[i], lines, True)
+            _prefetch_point(codes, weights, meta, row[i], lines, True, bits)
         for i in range(length - 1):
             p = row[i]
             idx = _join_row(update_array, t, idx, max_updates, p, heap_d[p, 0], row, i + 1,
-                            heap_d, codes, weights, meta, kernel)
+                            heap_d, codes, weights, meta, kernel, bits)
     return idx
 
 
-# The metric is a literal in each entry point (not an argument), so the
-# per-distance branches on it fold away; dispatching on it at run time costs
-# the integer kernels ~20ns per distance.
+# The metric and code width are literals in each entry point (not arguments),
+# so the per-distance branches on them fold away; dispatching on the metric at
+# run time costs the integer kernels ~20ns per distance.
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_candidates_sqeuclidean(update_array, n_updates_per_thread, new_block, old_block,
-                                 heap_d, codes, weights, meta, lines, n_threads):
+                          heap_d, codes, weights, meta, lines, n_threads):
     rows_per_thread = new_block.shape[0] // n_threads + 1
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_candidates_thread(
             t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
-            rows_per_thread, 1,
-        )
-
-
-@numba.njit(parallel=True, fastmath=True, cache=True)
-def _join_candidates_alternative_dot(update_array, n_updates_per_thread, new_block,
-                                     old_block, heap_d, codes, weights, meta, lines,
-                                     n_threads):
-    rows_per_thread = new_block.shape[0] // n_threads + 1
-    for t in numba.prange(n_threads):
-        n_updates_per_thread[t] = _join_candidates_thread(
-            t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
-            rows_per_thread, 2,
+            rows_per_thread, 1, 8,
         )
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_leaves_sqeuclidean(update_array, n_updates_per_thread, leaf_block, heap_d, codes,
-                             weights, meta, lines, n_threads):
+                      weights, meta, lines, n_threads):
     leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_leaves_thread(
             t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
-            leaves_per_thread, 1,
+            leaves_per_thread, 1, 8,
         )
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
-def _join_leaves_alternative_dot(update_array, n_updates_per_thread, leaf_block, heap_d,
-                                 codes, weights, meta, lines, n_threads):
+def _join_candidates_alternative_dot(update_array, n_updates_per_thread, new_block, old_block,
+                          heap_d, codes, weights, meta, lines, n_threads):
+    rows_per_thread = new_block.shape[0] // n_threads + 1
+    for t in numba.prange(n_threads):
+        n_updates_per_thread[t] = _join_candidates_thread(
+            t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
+            rows_per_thread, 2, 8,
+        )
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_alternative_dot(update_array, n_updates_per_thread, leaf_block, heap_d, codes,
+                      weights, meta, lines, n_threads):
     leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_leaves_thread(
             t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
-            leaves_per_thread, 2,
+            leaves_per_thread, 2, 8,
+        )
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_candidates_sq4_sqeuclidean(update_array, n_updates_per_thread, new_block, old_block,
+                          heap_d, codes, weights, meta, lines, n_threads):
+    rows_per_thread = new_block.shape[0] // n_threads + 1
+    for t in numba.prange(n_threads):
+        n_updates_per_thread[t] = _join_candidates_thread(
+            t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
+            rows_per_thread, 1, 4,
+        )
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_sq4_sqeuclidean(update_array, n_updates_per_thread, leaf_block, heap_d, codes,
+                      weights, meta, lines, n_threads):
+    leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
+    for t in numba.prange(n_threads):
+        n_updates_per_thread[t] = _join_leaves_thread(
+            t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
+            leaves_per_thread, 1, 4,
+        )
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_candidates_sq4_alternative_dot(update_array, n_updates_per_thread, new_block, old_block,
+                          heap_d, codes, weights, meta, lines, n_threads):
+    rows_per_thread = new_block.shape[0] // n_threads + 1
+    for t in numba.prange(n_threads):
+        n_updates_per_thread[t] = _join_candidates_thread(
+            t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
+            rows_per_thread, 2, 4,
+        )
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_sq4_alternative_dot(update_array, n_updates_per_thread, leaf_block, heap_d, codes,
+                      weights, meta, lines, n_threads):
+    leaves_per_thread = (leaf_block.shape[0] + n_threads - 1) // n_threads
+    for t in numba.prange(n_threads):
+        n_updates_per_thread[t] = _join_leaves_thread(
+            t, update_array, leaf_block, heap_d, codes, weights, meta, lines,
+            leaves_per_thread, 2, 4,
         )
 
 
@@ -630,24 +827,24 @@ def _push_both(indices, distances, flags, p, q, d):
 
 @numba.njit(inline="always", fastmath=True, boundscheck=False,
             locals={"p": numba.int32, "q": numba.int32})
-def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, lines, kernel):
+def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, lines, kernel, bits):
     """All pairs of one leaf (``row`` truncated at its first -1), pushed
     straight into both heaps in the order :func:`_join_leaves_thread` emits them."""
     length = row.shape[0]
     for i in range(length):
-        _prefetch_point(codes, weights, meta, row[i], lines, True)
+        _prefetch_point(codes, weights, meta, row[i], lines, True, bits)
     # Tiled strips (see TILE_ROWS); each heap gets its pushes in pair order.
     sums = np.empty((TILE_ROWS, length), dtype=np.int32)
     s = 0
     while s + TILE_ROWS <= length:
-        _strip_sums(codes, weights, row, s, length, sums)
+        _strip_sums(codes, weights, row, s, length, sums, bits)
         for u in range(TILE_ROWS):
             p = row[s + u]
             off = meta[p, 1]
             sc = meta[p, 2]
             for c in range(s + u + 1, length):
                 q = row[c]
-                d = _to_distance(kernel, off, sc, sums[u, c], meta, q)
+                d = _to_distance(kernel, bits, off, sc, sums[u, c], meta, q)
                 _push_both(indices, distances, flags, p, q, d)
         s += TILE_ROWS
     for i in range(s, length - 1):
@@ -662,11 +859,11 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
                 q1 = row[k + 1]
                 q2 = row[k + 2]
                 q3 = row[k + 3]
-                s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-                d0 = _to_distance(kernel, off, sc, s0, meta, q0)
-                d1 = _to_distance(kernel, off, sc, s1, meta, q1)
-                d2 = _to_distance(kernel, off, sc, s2, meta, q2)
-                d3 = _to_distance(kernel, off, sc, s3, meta, q3)
+                s0, s1, s2, s3 = _dot4(bits, codes, q0, q1, q2, q3, w)
+                d0 = _to_distance(kernel, bits, off, sc, s0, meta, q0)
+                d1 = _to_distance(kernel, bits, off, sc, s1, meta, q1)
+                d2 = _to_distance(kernel, bits, off, sc, s2, meta, q2)
+                d3 = _to_distance(kernel, bits, off, sc, s3, meta, q3)
                 _push_both(indices, distances, flags, p, q0, d0)
                 _push_both(indices, distances, flags, p, q1, d1)
                 _push_both(indices, distances, flags, p, q2, d2)
@@ -674,8 +871,8 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
                 k += 4
             else:
                 q = row[k]
-                s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off, sc, s, meta, q)
+                s = _dot1(bits, codes, q, w)
+                d = _to_distance(kernel, bits, off, sc, s, meta, q)
                 _push_both(indices, distances, flags, p, q, d)
                 k += 1
 
@@ -689,23 +886,43 @@ def _leaf_length(row):
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
-def _join_leaves_direct_sqeuclidean(tree_ranges, leaf_array, indices, distances, flags,
-                                    codes, weights, meta, lines):
+def _join_leaves_direct_sqeuclidean(tree_ranges, leaf_array, indices, distances, flags, codes,
+                             weights, meta, lines):
     for r in range(tree_ranges.shape[0]):
         for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
             row = leaf_array[leaf]
             _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
-                              weights, meta, lines, 1)
+                              weights, meta, lines, 1, 8)
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
-def _join_leaves_direct_alternative_dot(tree_ranges, leaf_array, indices, distances, flags,
-                                        codes, weights, meta, lines):
+def _join_leaves_direct_alternative_dot(tree_ranges, leaf_array, indices, distances, flags, codes,
+                             weights, meta, lines):
     for r in range(tree_ranges.shape[0]):
         for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
             row = leaf_array[leaf]
             _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
-                              weights, meta, lines, 2)
+                              weights, meta, lines, 2, 8)
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_direct_sq4_sqeuclidean(tree_ranges, leaf_array, indices, distances, flags, codes,
+                             weights, meta, lines):
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            row = leaf_array[leaf]
+            _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
+                              weights, meta, lines, 1, 4)
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_direct_sq4_alternative_dot(tree_ranges, leaf_array, indices, distances, flags, codes,
+                             weights, meta, lines):
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            row = leaf_array[leaf]
+            _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
+                              weights, meta, lines, 2, 4)
 
 
 # --------------------------------------------------------------------------
@@ -895,14 +1112,23 @@ def _switch_sq8(inserted, slots, promoted):
     )
 
 
-def _finish_early(inserted, code_rounds, slots, switched):
-    """After an early switch, stop float refinement once a round's insertions
-    fall to a sixth of the heap slots. Never extends the iteration budget."""
-    if not switched or code_rounds != 2 or len(inserted) <= code_rounds:
+def _finish_early(inserted, code_rounds, slots, switched, sq4=False):
+    """Stop float refinement early after a two-round code phase whose frontier
+    shrank: after an early SQ8 switch once a round's insertions fall to a
+    sixth of the heap slots; for SQ4 (which needs a second pass to propagate
+    refreshed edges) only on a small, rapidly shrinking tail. Never extends
+    the iteration budget."""
+    if code_rounds != 2 or len(inserted) <= code_rounds or inserted[1] >= inserted[0]:
         return False
-    if inserted[1] >= inserted[0]:
-        return False
-    return inserted[-1] <= slots // 6
+    last = inserted[-1]
+    if switched:
+        return last <= slots // 6
+    return (
+        sq4
+        and len(inserted) >= code_rounds + 2
+        and last <= slots // 200
+        and last <= inserted[-2] // 4
+    )
 
 
 def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
@@ -916,7 +1142,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
                            exact_iters=None, codes=None, adaptive_handoff=False,
-                           initial_single_pass_rounds=0, stats=None):
+                           initial_single_pass_rounds=0, stats=None, bits=8):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
@@ -928,10 +1154,18 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     whether to switch to float32 early (:func:`handoff_promotions`). ``stats``,
     a dict, receives per-round insertions and the schedule taken.
 
+    ``bits=4`` runs the approximate phase on packed 4-bit codes
+    (:func:`encode_sq4_build`) with heaps ``k + ceil(k / 3)`` wide; below
+    ``MIN_DIMENSION`` features it switches to float32 after at most two code
+    rounds, re-flagging each point's three nearest rescored neighbours as new
+    when single-pass rounds preceded the switch.
+
     Returns the deheap-sorted ``(indices, distances)`` graph, with exact distances.
     """
     n = data.shape[0]
     k = n_neighbors
+    sq4 = bits == 4
+    short = data.shape[1] < MIN_DIMENSION
     adaptive_handoff = (
         adaptive_handoff
         and initial_single_pass_rounds == 0
@@ -945,19 +1179,32 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     promoted = None
     switched_early = False
     refreshed = 0
-    width = min(n - 1, max(k, int(round(approx_width * k))))
+    if sq4:
+        width = sq4_approximate_width(k, n)
+    else:
+        width = min(n - 1, max(k, int(round(approx_width * k))))
     if kernel == KERNEL_SQEUCLIDEAN:
-        join_candidates = _join_candidates_sqeuclidean
-        join_leaves = _join_leaves_sqeuclidean
-        join_leaves_direct = _join_leaves_direct_sqeuclidean
+        join_candidates = _join_candidates_sq4_sqeuclidean if sq4 else _join_candidates_sqeuclidean
+        join_leaves = _join_leaves_sq4_sqeuclidean if sq4 else _join_leaves_sqeuclidean
+        join_leaves_direct = (
+            _join_leaves_direct_sq4_sqeuclidean if sq4 else _join_leaves_direct_sqeuclidean
+        )
         rescore = _rescore_sqeuclidean
     else:
-        join_candidates = _join_candidates_alternative_dot
-        join_leaves = _join_leaves_alternative_dot
-        join_leaves_direct = _join_leaves_direct_alternative_dot
+        join_candidates = (
+            _join_candidates_sq4_alternative_dot if sq4 else _join_candidates_alternative_dot
+        )
+        join_leaves = _join_leaves_sq4_alternative_dot if sq4 else _join_leaves_alternative_dot
+        join_leaves_direct = (
+            _join_leaves_direct_sq4_alternative_dot
+            if sq4 else _join_leaves_direct_alternative_dot
+        )
         rescore = _rescore_alternative_dot
 
-    codes, weights, meta = encode_sq8_build(data, kernel, codes)
+    if sq4:
+        codes, weights, meta = encode_sq4_build(data, kernel)
+    else:
+        codes, weights, meta = encode_sq8_build(data, kernel, codes)
     lines = default_prefetch_lines(codes)
     heap = make_heap(n, width)
     offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
@@ -1004,6 +1251,11 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
 
     if approx_iters is None:
         approx_iters = n_iters
+    # Short SQ4 builds switch while many edges are still new: exact joins are
+    # cheap there, and the coarser codes leave more to refine.
+    switch_early = sq4 and short
+    if switch_early:
+        approx_iters = min(approx_iters, 2)
     approximate = True
     n_exact = 0
     code_rounds = 0
@@ -1016,7 +1268,11 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             out_f = np.empty((n, k), dtype=np.uint8)
             rescore(heap[0], heap[2], data, k, leaf_order(leaf_array, n), out_i, out_d,
                     out_f, n_threads, default_prefetch_lines(data))
-            if adaptive_handoff and it <= initial_single_pass_rounds and inserted[-1] < n:
+            sparse_sq8 = (
+                adaptive_handoff and not sq4 and it <= initial_single_pass_rounds
+                and inserted[-1] < n
+            )
+            if sparse_sq8 or (switch_early and initial_single_pass_rounds > 0):
                 # Single-pass rounds left few new edges: restart refinement
                 # from each point's nearest rescored neighbours (the heap is
                 # laid out in descending order).
@@ -1053,13 +1309,14 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         inserted.append(c)
         if approximate:
             code_rounds += 1
-            if adaptive_handoff and code_rounds == 2:
+            if adaptive_handoff and not sq4 and code_rounds == 2:
                 promoted = handoff_promotions(heap, data, k, kernel)
                 if _switch_sq8(inserted, slots, promoted):
                     switched_early = True
                     approx_iters = it + 1
                     continue
-        elif _finish_early(inserted, code_rounds, slots, switched_early):
+        elif adaptive_handoff and _finish_early(inserted, code_rounds, slots,
+                                                switched_early, sq4):
             if verbose:
                 print("\tAdaptive handoff: refinement converged after", it + 1, "iterations")
             break
@@ -1082,7 +1339,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         heap = (out_i, out_d, out_f)
     if stats is not None:
         stats.update(
-            progressive_bits=8, approximate_width=width, approximate_iterations=code_rounds,
+            progressive_bits=bits, approximate_width=width, approximate_iterations=code_rounds,
             inserted=inserted, adaptive_handoff=adaptive_handoff,
             initial_single_pass_rounds=initial_single_pass_rounds,
             handoff_promoted_fraction=promoted, handoff_early_switch=switched_early,
