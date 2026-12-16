@@ -713,22 +713,60 @@ def _join_leaves_direct_alternative_dot(tree_ranges, leaf_array, indices, distan
 # --------------------------------------------------------------------------
 
 
-@numba.njit(inline="always", fastmath=True)
+@numba.njit(inline="always", fastmath=True, boundscheck=False)
 def _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i, out_d,
-                  out_f, kernel):
+                  out_f, kernel, lines):
+    """Exact distances to each heap entry, four at a time, keeping the k_out
+    nearest. Rescoring is bound by gathering the rows of the entries, so the
+    next point's rows are prefetched while the current one is scored."""
     n, k_in = indices.shape
     d = np.empty(k_in, dtype=np.float32)
-    for r in range(t * rows_per_thread, min(n, (t + 1) * rows_per_thread)):
-        i = order[r]
-        x = data[i]
+    lo = t * rows_per_thread
+    hi = min(n, (t + 1) * rows_per_thread)
+    if lo < hi:
         for j in range(k_in):
-            q = indices[i, j]
-            if q < 0:
-                d[j] = np.inf
-            elif kernel == KERNEL_SQEUCLIDEAN:
-                d[j] = squared_euclidean(x, data[q])
+            if indices[order[lo], j] >= 0:
+                prefetch_row(data, indices[order[lo], j], lines)
+    for r in range(lo, hi):
+        i = order[r]
+        if r + 1 < hi:
+            following = order[r + 1]
+            prefetch_row(data, following, lines)
+            for j in range(k_in):
+                q = indices[following, j]
+                if q >= 0:
+                    prefetch_row(data, q, lines)
+        x = data[i]
+        row = indices[i]
+        j = 0
+        while j < k_in:
+            if (
+                j + 4 <= k_in
+                and row[j] >= 0
+                and row[j + 1] >= 0
+                and row[j + 2] >= 0
+                and row[j + 3] >= 0
+            ):
+                if kernel == KERNEL_SQEUCLIDEAN:
+                    d0, d1, d2, d3 = _four_sqeuclidean(x, data, row[j], row[j + 1],
+                                                       row[j + 2], row[j + 3])
+                else:
+                    d0, d1, d2, d3 = _four_alt_dot(x, data, row[j], row[j + 1],
+                                                   row[j + 2], row[j + 3])
+                d[j] = d0
+                d[j + 1] = d1
+                d[j + 2] = d2
+                d[j + 3] = d3
+                j += 4
             else:
-                d[j] = alternative_dot(x, data[q])
+                q = row[j]
+                if q < 0:
+                    d[j] = np.inf
+                elif kernel == KERNEL_SQEUCLIDEAN:
+                    d[j] = squared_euclidean(x, data[q])
+                else:
+                    d[j] = alternative_dot(x, data[q])
+                j += 1
         ranked = np.argsort(d)
         # Lay out as a valid max-heap: descending order.
         for s in range(k_out):
@@ -739,20 +777,21 @@ def _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i,
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
-def _rescore_sqeuclidean(indices, flags, data, k_out, order, out_i, out_d, out_f, n_threads):
+def _rescore_sqeuclidean(indices, flags, data, k_out, order, out_i, out_d, out_f, n_threads,
+                         lines):
     rows_per_thread = indices.shape[0] // n_threads + 1
     for t in numba.prange(n_threads):
         _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i, out_d,
-                      out_f, 1)
+                      out_f, 1, lines)
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _rescore_alternative_dot(indices, flags, data, k_out, order, out_i, out_d, out_f,
-                             n_threads):
+                             n_threads, lines):
     rows_per_thread = indices.shape[0] // n_threads + 1
     for t in numba.prange(n_threads):
         _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i, out_d,
-                      out_f, 2)
+                      out_f, 2, lines)
 
 
 @numba.njit(cache=True)
@@ -890,7 +929,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             out_d = np.empty((n, k), dtype=np.float32)
             out_f = np.empty((n, k), dtype=np.uint8)
             rescore(heap[0], heap[2], data, k, leaf_order(leaf_array, n), out_i, out_d,
-                    out_f, n_threads)
+                    out_f, n_threads, default_prefetch_lines(data))
             heap = (out_i, out_d, out_f)
             approximate = False
             del codes, weights, meta
@@ -932,6 +971,6 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         out_d = np.empty((n, k), dtype=np.float32)
         out_f = np.empty((n, k), dtype=np.uint8)
         rescore(heap[0], heap[2], data, k, leaf_order(leaf_array, n), out_i, out_d, out_f,
-                n_threads)
+                n_threads, default_prefetch_lines(data))
         heap = (out_i, out_d, out_f)
     return deheap_sort(heap[0], heap[1])
