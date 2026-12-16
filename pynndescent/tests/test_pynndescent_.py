@@ -684,7 +684,7 @@ def test_mips_entry_points_take_the_farthest_row_per_range():
 
 
 @pytest.mark.parametrize("quantization", ["sq8", "sq4"])
-def test_mips_entry_points_and_expansion_budget(quantization):
+def test_mips_entry_points_keep_recall(quantization):
     rng = np.random.default_rng(0)
     data = rng.normal(size=(3000, 32)) * rng.uniform(0.2, 3.0, size=(3000, 1))
     data = data.astype(np.float32)
@@ -698,33 +698,14 @@ def test_mips_entry_points_and_expansion_budget(quantization):
         ) >= _mips_recall(
             plain.query_indices(queries, k=10, epsilon=eps, candidate_width=60), queries, data
         ) - 0.02
-    # More expansions find more neighbours; expanding every point finds all
-    recalls = [
-        _mips_recall(
-            seeded.query_indices(queries, k=10, candidate_width=60, expansion_budget=b),
-            queries, data,
-        )
-        for b in (5, 40, 400, data.shape[0])
-    ]
-    assert recalls == sorted(recalls)
-    assert recalls[-1] == 1.0
-    indices, distances = seeded.query(queries, k=10, candidate_width=30, expansion_budget=60)
-    assert indices.shape == (40, 10)
+    indices, distances = seeded.query(queries, k=10, epsilon=0.05, candidate_width=30)
     np.testing.assert_allclose(
         distances, -np.take_along_axis(queries @ data.T, indices, 1), atol=1e-3
     )
 
 
-def test_expansion_budget_for_other_metrics_and_validation():
+def test_mips_entry_points_validation():
     data = _clustered(2000, 32)
-    index = NNDescent(data, n_neighbors=15, random_state=0, quantization="sq8")
-    ind = index.query_indices(data[:20], k=5, candidate_width=20, expansion_budget=200)
-    assert (ind[:, 0] == np.arange(20)).all()
-    for budget in (0, -1, 1.5, True):
-        with pytest.raises(ValueError, match="expansion_budget"):
-            index.query(data[:2], k=5, expansion_budget=budget)
-    with pytest.raises(ValueError, match="expansion_budget"):
-        NNDescent(data, n_neighbors=15, random_state=0).query(data[:2], expansion_budget=10)
     with pytest.raises(ValueError, match="mips_entry_points"):
         NNDescent(data, n_neighbors=15, quantization="sq8", mips_entry_points=10)
     with pytest.raises(ValueError, match="mips_entry_points"):

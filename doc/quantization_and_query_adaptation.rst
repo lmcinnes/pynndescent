@@ -162,6 +162,24 @@ close to an exhaustive search. ``mips`` indexes support ``"sq8"`` and
 ``update()``, the new points can't have a larger norm than the largest norm
 in the data the index was built with.
 
+The queries of an inner product search often look quite unlike the data, and
+their best matches tend to be points far from the data's mean, which the
+search tree (built on the data) doesn't always lead to. With quantization,
+``mips_entry_points`` gives every search extra starting points: the index
+splits its points into that many groups and keeps the one farthest from the
+mean in each, and each search starts from the best of every four of those as
+well as the tree's leaf.
+
+.. code:: python
+
+    index = NNDescent(data, metric="mips", quantization="sq8", mips_entry_points=1024)
+
+On the Yi recommendation dataset this doubled to tripled the queries per
+second at the same recall; on others it made a smaller difference. Picking the
+points takes well under a second when the index is prepared, and they need no
+sample queries. If you pass a ``query_sample`` (see below) the benefit is
+usually smaller.
+
 Adapting the index to the queries
 ---------------------------------
 

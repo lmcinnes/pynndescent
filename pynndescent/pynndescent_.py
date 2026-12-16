@@ -1328,8 +1328,10 @@ class NNDescent:
         many contiguous ranges of the index), each group of four contributing
         its best scoring member. This helps queries unlike the data, whose
         best matches the search tree may not lead to; it costs four bytes per
-        point and needs no sample queries. Try 256. With a ``query_sample``
-        (see ``prepare``) the benefit is usually smaller.
+        point and needs no sample queries. Try 256 to 1024: at equal recall
+        1024 gave 2-2.8 times the queries per second on VIBE Yi and about 9%
+        more on Llama. With a ``query_sample`` (see ``prepare``) the benefit is
+        usually smaller.
 
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
@@ -3781,19 +3783,8 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
-        expansion_budget=None,
     ):
         search, n_features, normalizes, correct = self._sq_plan
-        if expansion_budget is None:
-            expansion_budget = 0
-        elif (
-            isinstance(expansion_budget, bool)
-            or int(expansion_budget) != expansion_budget
-            or expansion_budget < 1
-        ):
-            raise ValueError(
-                f"expansion_budget must be None or a positive integer, got {expansion_budget!r}"
-            )
         if pre_normalized and not normalizes:
             raise ValueError(
                 "pre_normalized is only supported for dense cosine, direct_cosine "
@@ -3827,7 +3818,6 @@ class NNDescent:
             self._visited,
             pre_normalized,
             self.search_rng_state,
-            int(expansion_budget),
         )
         if not return_distances:
             return indices
@@ -3843,7 +3833,6 @@ class NNDescent:
         rerank_width=None,
         return_distances=True,
         pre_normalized=False,
-        expansion_budget=None,
     ):
         """Query the training graph_data for the k nearest neighbors
 
@@ -3893,15 +3882,6 @@ class NNDescent:
             search tree normalization. Callers are responsible for preserving the
             unit-norm invariant; other metrics reject this option.
 
-        expansion_budget: int or None (optional, default=None)
-            With sq8/sq4 quantization, expand at most this many graph vertices
-            per query (best first) instead of stopping by ``epsilon``, which
-            is then ignored. Keeps ``max(candidate_width, expansion_budget)``
-            candidates while searching. A vertex exposes many neighbours, so
-            this bounds expansions, not distance computations or time. This
-            suits ``mips``, where epsilon is hard to tune. ``None`` uses the
-            epsilon search.
-
         Returns
         -------
         indices, distances: array (n_query_points, k), array (n_query_points, k)
@@ -3927,7 +3907,6 @@ class NNDescent:
                 rerank_width,
                 return_distances,
                 pre_normalized,
-                expansion_budget,
             )
         return self._query(
             query_data,
@@ -3938,7 +3917,6 @@ class NNDescent:
             rerank_width,
             return_distances,
             pre_normalized,
-            expansion_budget,
         )
 
     def _mips_query(
@@ -3951,7 +3929,6 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
-        expansion_budget=None,
     ):
         """query() for metric='mips': searches with zero-padded queries and
         returns negative inner products as distances."""
@@ -3970,7 +3947,6 @@ class NNDescent:
             rerank_width,
             return_distances,
             False,
-            expansion_budget,
         )
         if not return_distances:
             return result
@@ -3991,7 +3967,6 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
-        expansion_budget=None,
     ):
         """query() on the indexed data as stored (see query for the parameters)."""
         if not hasattr(self, "_search_graph") or not hasattr(self, "_search_function"):
@@ -4007,10 +3982,7 @@ class NNDescent:
                 rerank_width,
                 return_distances,
                 pre_normalized,
-                expansion_budget,
             )
-        if expansion_budget is not None:
-            raise ValueError("expansion_budget requires sq8 or sq4 quantization")
 
         # Fast path for plain dense and sparse queries; every per-index decision
         # (including whether the index is sparse) is made once, in the plan.
@@ -4265,7 +4237,6 @@ class NNDescent:
         candidate_width=None,
         rerank_width=None,
         pre_normalized=False,
-        expansion_budget=None,
     ):
         """Query for the k nearest neighbors, returning only their indices.
 
@@ -4287,7 +4258,6 @@ class NNDescent:
                 rerank_width,
                 False,
                 pre_normalized,
-                expansion_budget,
             )
         return self._query(
             query_data,
@@ -4298,7 +4268,6 @@ class NNDescent:
             rerank_width,
             False,
             pre_normalized,
-            expansion_budget,
         )
 
     def update(
