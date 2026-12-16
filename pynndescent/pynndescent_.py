@@ -96,6 +96,7 @@ from pynndescent.quantized_search import (
     fit_pca_projection,
     fit_scalar_quantizer,
     make_quantized_search_function,
+    mips_entry_points,
     project_rows,
 )
 from pynndescent.query_sample import (
@@ -1321,6 +1322,15 @@ class NNDescent:
         two rounds below 512 features (with at least three iterations) and
         none otherwise; ``0`` keeps ordinary sampling throughout.
 
+    mips_entry_points: int (optional, default=0)
+        For ``metric="mips"`` with sq8/sq4 quantization: also seed each search
+        from this many points far from the data's mean (one from each of as
+        many contiguous ranges of the index), each group of four contributing
+        its best scoring member. This helps queries unlike the data, whose
+        best matches the search tree may not lead to; it costs four bytes per
+        point and needs no sample queries. Try 256. With a ``query_sample``
+        (see ``prepare``) the benefit is usually smaller.
+
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
         batches of queries on multicore machines, but results in performance degradation
@@ -1383,6 +1393,7 @@ class NNDescent:
         progressive_build="auto",
         tree_codes="auto",
         initial_single_pass_rounds=None,
+        mips_entry_points=0,
     ):
 
         if n_neighbors < 1:
@@ -1493,6 +1504,19 @@ class NNDescent:
         self.initial_single_pass_rounds = (
             None if initial_single_pass_rounds is None else int(initial_single_pass_rounds)
         )
+        if (
+            isinstance(mips_entry_points, bool)
+            or int(mips_entry_points) != mips_entry_points
+            or mips_entry_points < 0
+        ):
+            raise ValueError(
+                f"mips_entry_points must be a non-negative integer, got {mips_entry_points!r}"
+            )
+        if mips_entry_points and (metric != "mips" or quantization not in SQ_MODES):
+            raise ValueError(
+                "mips_entry_points requires metric='mips' with sq8 or sq4 quantization"
+            )
+        self.mips_entry_points = int(mips_entry_points)
         # Schedule of a progressive build (see progressive_build.progressive_nn_descent)
         self._build_stats = {}
         if tree_codes not in ("auto", True, False):
@@ -3662,6 +3686,15 @@ class NNDescent:
         angular = self.metric in ("cosine", "direct_cosine", "dot")
         # mips distances are squared euclidean ones on the augmented data
         min_distance = self._min_distance if kernel != KERNEL_ALT_DOT else 0.0
+        mips_entries = None
+        n_entries = getattr(self, "mips_entry_points", 0)
+        if mips and n_entries:
+            if n_entries > data.shape[0]:
+                raise ValueError(
+                    f"mips_entry_points ({n_entries}) exceeds the number of indexed points"
+                )
+            center = data[:, :-1].mean(axis=0, dtype=np.float64).astype(np.float32)
+            mips_entries = mips_entry_points(data, center, n_entries)
         self._search_function = make_quantized_search_function(
             self._sq_codes,
             data,
@@ -3692,6 +3725,7 @@ class NNDescent:
             graph_layout=getattr(self, "_graph_layout", "padded"),
             code_statistics=getattr(self, "_sq_code_statistics", None),
             parallel=self.parallel_batch_queries,
+            mips_entries=mips_entries,
         )
         self._uses_cached_search = True
         # See _init_cached_search_function
@@ -3747,8 +3781,19 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
+        expansion_budget=None,
     ):
         search, n_features, normalizes, correct = self._sq_plan
+        if expansion_budget is None:
+            expansion_budget = 0
+        elif (
+            isinstance(expansion_budget, bool)
+            or int(expansion_budget) != expansion_budget
+            or expansion_budget < 1
+        ):
+            raise ValueError(
+                f"expansion_budget must be None or a positive integer, got {expansion_budget!r}"
+            )
         if pre_normalized and not normalizes:
             raise ValueError(
                 "pre_normalized is only supported for dense cosine, direct_cosine "
@@ -3782,6 +3827,7 @@ class NNDescent:
             self._visited,
             pre_normalized,
             self.search_rng_state,
+            int(expansion_budget),
         )
         if not return_distances:
             return indices
@@ -3797,6 +3843,7 @@ class NNDescent:
         rerank_width=None,
         return_distances=True,
         pre_normalized=False,
+        expansion_budget=None,
     ):
         """Query the training graph_data for the k nearest neighbors
 
@@ -3846,6 +3893,15 @@ class NNDescent:
             search tree normalization. Callers are responsible for preserving the
             unit-norm invariant; other metrics reject this option.
 
+        expansion_budget: int or None (optional, default=None)
+            With sq8/sq4 quantization, expand at most this many graph vertices
+            per query (best first) instead of stopping by ``epsilon``, which
+            is then ignored. Keeps ``max(candidate_width, expansion_budget)``
+            candidates while searching. A vertex exposes many neighbours, so
+            this bounds expansions, not distance computations or time. This
+            suits ``mips``, where epsilon is hard to tune. ``None`` uses the
+            epsilon search.
+
         Returns
         -------
         indices, distances: array (n_query_points, k), array (n_query_points, k)
@@ -3871,6 +3927,7 @@ class NNDescent:
                 rerank_width,
                 return_distances,
                 pre_normalized,
+                expansion_budget,
             )
         return self._query(
             query_data,
@@ -3881,6 +3938,7 @@ class NNDescent:
             rerank_width,
             return_distances,
             pre_normalized,
+            expansion_budget,
         )
 
     def _mips_query(
@@ -3893,6 +3951,7 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
+        expansion_budget=None,
     ):
         """query() for metric='mips': searches with zero-padded queries and
         returns negative inner products as distances."""
@@ -3911,6 +3970,7 @@ class NNDescent:
             rerank_width,
             return_distances,
             False,
+            expansion_budget,
         )
         if not return_distances:
             return result
@@ -3931,6 +3991,7 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
+        expansion_budget=None,
     ):
         """query() on the indexed data as stored (see query for the parameters)."""
         if not hasattr(self, "_search_graph") or not hasattr(self, "_search_function"):
@@ -3946,7 +4007,10 @@ class NNDescent:
                 rerank_width,
                 return_distances,
                 pre_normalized,
+                expansion_budget,
             )
+        if expansion_budget is not None:
+            raise ValueError("expansion_budget requires sq8 or sq4 quantization")
 
         # Fast path for plain dense and sparse queries; every per-index decision
         # (including whether the index is sparse) is made once, in the plan.
@@ -4201,6 +4265,7 @@ class NNDescent:
         candidate_width=None,
         rerank_width=None,
         pre_normalized=False,
+        expansion_budget=None,
     ):
         """Query for the k nearest neighbors, returning only their indices.
 
@@ -4222,6 +4287,7 @@ class NNDescent:
                 rerank_width,
                 False,
                 pre_normalized,
+                expansion_budget,
             )
         return self._query(
             query_data,
@@ -4232,6 +4298,7 @@ class NNDescent:
             rerank_width,
             False,
             pre_normalized,
+            expansion_budget,
         )
 
     def update(

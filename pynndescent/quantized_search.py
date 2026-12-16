@@ -327,6 +327,7 @@ _FIELDS = [
     "route_bias",
     "hints",
     "page_size",
+    "mips_entries",
 ]
 structref.define_proxy(QuantizedSearchIndex, QuantizedSearchIndexType, _FIELDS)
 
@@ -339,7 +340,7 @@ def _new_quantized_search_index(
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
     n_neighbors, min_distance, normalize_query, tree_normalize_query,
     prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
-    route_centroids, route_bias, hints, page_size,
+    route_centroids, route_bias, hints, page_size, mips_entries,
 ):
     return QuantizedSearchIndex(
         codes, data, rerank16, rerank_scale, rerank_half, projection8,
@@ -348,7 +349,7 @@ def _new_quantized_search_index(
         tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget,
         n_neighbors, min_distance, normalize_query, tree_normalize_query,
         prefetch_lines, rerank_prefetch_lines, adjacency_lines, mips_norm2,
-        route_centroids, route_bias, hints, page_size,
+        route_centroids, route_bias, hints, page_size, mips_entries,
     )
 
 
@@ -812,9 +813,24 @@ def _search_codes(
     state, tree_current_query, heap_priorities, heap_indices, k, epsilon, visited,
     rng_state, codes, adjacency, graph_indptr, graph_indices, tree_hyperplanes,
     tree_offsets, tree_children, tree_indices, n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
-    bits, prefetch_lines, adjacency_lines, integer, route_centroids, route_bias,
-    hints, page_size,
+    bits, prefetch_lines, adjacency_lines, integer, index, expansion_budget,
 ):
+    """Beam search over the codes from the search tree's leaf (and any
+    ``mips_entries``: each group of four offers its best member as a seed).
+
+    Ordinarily the search stops once the best unexpanded candidate is beyond
+    ``epsilon`` of the heap's worst. With ``expansion_budget > 0`` it instead
+    expands up to that many vertices, best first, keeping any candidate better
+    than the heap's worst (``epsilon`` is not used). The routing, hint, page
+    size and entry arrays come from ``index`` (a call with more than 30
+    arguments would not inline).
+    """
+    route_centroids = index.route_centroids
+    route_bias = index.route_bias
+    hints = index.hints
+    page_size = index.page_size
+    mips_entries = index.mips_entries
+    search_epsilon = np.float32(0.0) if expansion_budget > 0 else epsilon
     marked = np.empty(MARKED_CAPACITY, dtype=np.int32)
     marked[0] = 0
     seed_d = np.empty(SEED_CAPACITY, dtype=np.float32)
@@ -864,11 +880,26 @@ def _search_codes(
                     n_seeds = _seed_push(seed_d, seed_i, n_seeds, d, candidate)
                     n_initial_points += 1
 
+    n_entries = mips_entries.shape[0]
+    for g in range(0, n_entries, 4):
+        best = -1
+        best_d = np.float32(np.inf)
+        for e in range(g, min(g + 4, n_entries)):
+            d = np.float32(_code_distance(kernel, bits, integer, state, codes, mips_entries[e]))
+            if d < best_d:
+                best_d = d
+                best = mips_entries[e]
+        if best >= 0 and _visit(visited, best, marked):
+            simple_heap_push(heap_priorities, heap_indices, best_d, best)
+            if n_seeds == seed_d.shape[0]:
+                seed_d, seed_i = _grow_seeds(seed_d, seed_i, n_seeds, n_seeds + 1)
+            n_seeds = _seed_push(seed_d, seed_i, n_seeds, best_d, best)
+
     if n_seeds == 0:
         _clear_visited(visited, marked)
         return
 
-    distance_bound = _distance_bound(heap_priorities, heap_indices, epsilon, min_distance)
+    distance_bound = _distance_bound(heap_priorities, heap_indices, search_epsilon, min_distance)
     d_vertex = seed_d[0]
     vertex = seed_i[0]
     n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
@@ -877,8 +908,10 @@ def _search_codes(
     pending = np.empty(beam * width + 4, dtype=np.int32)
     pending_d = np.empty(4, dtype=np.float32)
     batch = np.empty(beam, dtype=np.int32)
+    budgeted = expansion_budget > 0
+    expanded = 0
 
-    while d_vertex < distance_bound:
+    while (expanded < expansion_budget) if budgeted else (d_vertex < distance_bound):
         if n_seeds + beam * width > seed_d.shape[0]:
             seed_d, seed_i = _grow_seeds(
                 seed_d, seed_i, n_seeds, n_seeds + beam * width
@@ -886,7 +919,11 @@ def _search_codes(
         # The vertices expanded together (see search.HINT_BEAM).
         batch[0] = vertex
         n_batch = 1
-        while n_batch < beam and n_seeds > 0 and seed_d[0] < distance_bound:
+        while (
+            n_batch < beam
+            and n_seeds > 0
+            and (seed_d[0] < distance_bound if not budgeted else expanded + n_batch < expansion_budget)
+        ):
             batch[n_batch] = seed_i[0]
             n_batch += 1
             n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
@@ -905,6 +942,7 @@ def _search_codes(
                 _advise_neighbours(
                     adjacency, graph_indptr, graph_indices, batch[b], page_size
                 )
+        expanded += n_batch
         n_pending = 0
         for b in range(n_batch):
             row, row_start, row_end = _neighbour_range(
@@ -932,7 +970,7 @@ def _search_codes(
                     simple_heap_push(heap_priorities, heap_indices, d, candidate)
                     n_seeds = _seed_push(seed_d, seed_i, n_seeds, d, candidate)
                     distance_bound = _distance_bound(
-                        heap_priorities, heap_indices, epsilon, min_distance
+                        heap_priorities, heap_indices, search_epsilon, min_distance
                     )
             r += 4
         while r < n_pending:
@@ -942,7 +980,7 @@ def _search_codes(
                 simple_heap_push(heap_priorities, heap_indices, d, candidate)
                 n_seeds = _seed_push(seed_d, seed_i, n_seeds, d, candidate)
                 distance_bound = _distance_bound(
-                    heap_priorities, heap_indices, epsilon, min_distance
+                    heap_priorities, heap_indices, search_epsilon, min_distance
                 )
             r += 1
 
@@ -1075,7 +1113,8 @@ def _rerank_half(
 @numba.njit(inline="always", fastmath=True)
 def _search_quantized(
     index, query_points, tree_query_points, candidates, result, k, epsilon, rerank_width,
-    visited, query_is_normalized, rng_state, kernel, bits, integer,
+    visited, query_is_normalized, rng_state, kernel, bits, integer, candidate_width,
+    expansion_budget,
 ):
     """Search each query's codes, then rerank its candidates.
 
@@ -1132,8 +1171,8 @@ def _search_quantized(
                 index.tree_hyperplanes, index.tree_offsets, index.tree_children,
                 index.tree_indices, index.n_search_trees, index.tree_leaf_budget,
                 index.n_neighbors, index.min_distance, kernel, bits,
-                index.prefetch_lines, index.adjacency_lines, integer,
-                index.route_centroids, index.route_bias, index.hints, index.page_size,
+                index.prefetch_lines, index.adjacency_lines, integer, index,
+                expansion_budget,
             )
             # Keep the best rerank_width candidates (by code distance), then rerank.
             n_valid = 0
@@ -1142,12 +1181,16 @@ def _search_quantized(
                     cand_indices[n_valid] = cand_indices[j]
                     cand_priorities[n_valid] = cand_priorities[j]
                     n_valid += 1
+            # A budgeted search keeps more candidates than candidate_width.
+            n_keep = min(n_valid, candidate_width)
+            if 0 < rerank_width < n_keep:
+                n_keep = rerank_width
             n_rerank = n_valid
-            if 0 < rerank_width < n_valid:
+            if n_keep < n_valid:
                 order = np.argsort(cand_priorities[:n_valid])
-                best = cand_indices[:n_valid][order[:rerank_width]].copy()
-                cand_indices[:rerank_width] = best
-                n_rerank = rerank_width
+                best = cand_indices[:n_valid][order[:n_keep]].copy()
+                cand_indices[:n_keep] = best
+                n_rerank = n_keep
             if index.hints[HINT_ROWS]:
                 for j in range(n_rerank):
                     if index.rerank_half:
@@ -1172,7 +1215,7 @@ def _search_quantized(
 @numba.njit(inline="always", fastmath=True)
 def _search_and_finish(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state, kernel, bits, integer,
+    query_is_normalized, rng_state, expansion_budget, kernel, bits, integer,
 ):
     """Search, then sort each row's results and map them to the original data order,
     all in one compiled call (each call from Python costs microseconds).
@@ -1181,10 +1224,12 @@ def _search_and_finish(
     order, nearest first, and their uncorrected distances (the search kernel's).
     """
     n_queries = query_points.shape[0]
-    # The search resets every row before use.
+    # A budgeted search keeps max(candidate_width, budget) candidates while it
+    # expands (see _search_codes). The search resets every row before use.
+    kept = max(candidate_width, expansion_budget)
     candidates = (
-        np.empty((n_queries, candidate_width), dtype=np.int32),
-        np.empty((n_queries, candidate_width), dtype=np.float32),
+        np.empty((n_queries, kept), dtype=np.int32),
+        np.empty((n_queries, kept), dtype=np.float32),
     )
     result = (
         np.empty((n_queries, k), dtype=np.int32),
@@ -1192,7 +1237,8 @@ def _search_and_finish(
     )
     _search_quantized(
         index, query_points, query_points, candidates, result, k, epsilon, rerank_width,
-        visited, query_is_normalized, rng_state, kernel, bits, integer,
+        visited, query_is_normalized, rng_state, kernel, bits, integer, candidate_width,
+        expansion_budget,
     )
     _deheap_rows_inplace(result[0], result[1])
     vertex_order = index.vertex_order
@@ -1206,44 +1252,44 @@ def _search_and_finish(
 @numba.njit(fastmath=True, cache=True)
 def search_sq8_sqeuclidean(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 8, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 8, False,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq8_alternative_dot(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 8, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 8, False,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq4_sqeuclidean(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 4, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 4, False,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq4_alternative_dot(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 4, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 4, False,
     )
 
 
@@ -1254,85 +1300,85 @@ def search_sq4_alternative_dot(
 @numba.njit(fastmath=True, cache=True)
 def search_sq8_sqeuclidean_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 8, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 8, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq8_alternative_dot_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 8, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 8, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq4_sqeuclidean_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 4, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 4, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq4_alternative_dot_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 4, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 4, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq8_mips(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 8, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 8, False,
     )
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq8_mips_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 8, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 8, True,
     )
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq4_mips(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 4, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 4, False,
     )
 
 @numba.njit(fastmath=True, cache=True)
 def search_sq4_mips_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 4, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 4, True,
     )
 
 
@@ -1355,44 +1401,44 @@ _DISPATCH = {
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq8_sqeuclidean(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 8, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 8, False,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq8_alternative_dot(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 8, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 8, False,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq4_sqeuclidean(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 4, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 4, False,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq4_alternative_dot(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 4, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 4, False,
     )
 
 
@@ -1403,85 +1449,85 @@ def parallel_search_sq4_alternative_dot(
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq8_sqeuclidean_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 8, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 8, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq8_alternative_dot_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 8, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 8, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq4_sqeuclidean_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 4, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_SQEUCLIDEAN, 4, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq4_alternative_dot_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_ALT_DOT, 4, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_ALT_DOT, 4, True,
     )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq8_mips(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 8, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 8, False,
     )
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq8_mips_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 8, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 8, True,
     )
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq4_mips(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 4, False,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 4, False,
     )
 
 @numba.njit(fastmath=True, cache=True, parallel=True)
 def parallel_search_sq4_mips_int(
     index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-    query_is_normalized, rng_state,
+    query_is_normalized, rng_state, expansion_budget,
 ):
     return _search_and_finish(
         index, query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state, KERNEL_MIPS, 4, True,
+        query_is_normalized, rng_state, expansion_budget, KERNEL_MIPS, 4, True,
     )
 
 
@@ -1511,6 +1557,35 @@ def full_row_prefetch_lines(data):
     return (data.shape[1] * data.itemsize + 63) // 64 + 1
 
 
+@numba.njit(parallel=True, cache=True)
+def mips_entry_points(data, center, count):
+    """Extra search seeds for MIPS (lmcinnes/rinnd#10): split the rows (in the
+    index's search order) into ``count`` contiguous ranges and take from each
+    the row farthest from ``center`` over its first ``len(center)`` features
+    (the augmented one excluded). A point far from the mean can have a large
+    inner product with queries unlike the data, which the search tree, built
+    on the data, may not lead to. At query time each group of four offers its
+    best scoring member to the beam."""
+    n = data.shape[0]
+    dim = center.shape[0]
+    out = np.empty(count, dtype=np.int32)
+    for i in numba.prange(count):
+        start = np.int64(i) * n // count
+        end = np.int64(i + 1) * n // count
+        best = start
+        radius = -1.0
+        for j in range(start, end):
+            d = 0.0
+            for t in range(dim):
+                e = data[j, t] - center[t]
+                d += e * e
+            if d > radius:
+                best = j
+                radius = d
+        out[i] = best
+    return out
+
+
 def make_quantized_search_function(
     codes, data, q_offsets, q_scales, indptr, indices, search_forest, tree_leaf_budget,
     n_neighbors, min_distance, normalize_query, tree_normalize_query, kernel, bits,
@@ -1518,12 +1593,13 @@ def make_quantized_search_function(
     rerank16=None, rerank_scale=1.0, projection8=None, projection_scale=None,
     projection_mean=None, integer_query=False, vertex_order=None, mips_norm2=0.0,
     route_centroids=None, route_bias=None, graph_layout="padded", code_statistics=None,
-    parallel=False,
+    parallel=False, mips_entries=None,
 ):
     """Bind an index's arrays to the cached quantized search function.
 
     Returns ``search(query_points, k, candidate_width, epsilon, rerank_width,
-    visited, query_is_normalized, rng_state) -> (indices, distances)``: per query
+    visited, query_is_normalized, rng_state, expansion_budget) -> (indices,
+    distances)`` (``expansion_budget`` 0 for an epsilon search): per query
     the k exactly-scored nearest neighbours, nearest first, as indices into the
     original data order (``vertex_order[i]`` is the original index of row i of
     ``data``; the identity if None) and their uncorrected exact distances.
@@ -1540,6 +1616,7 @@ def make_quantized_search_function(
     already known: an integer-query index otherwise computes it from every code.
     With ``parallel`` a batch's queries are searched in parallel, one chunk of
     them per visited set in ``visited`` (see search.parallel_visited).
+    ``mips_entries`` are extra seed rows (see :func:`mips_entry_points`).
     """
     integer_query = bool(integer_query)
     dispatcher = (_PARALLEL_DISPATCH if parallel else _DISPATCH)[(bits, kernel, integer_query)]
@@ -1563,6 +1640,8 @@ def make_quantized_search_function(
         prefetch_lines = default_code_prefetch_lines(codes)
     if vertex_order is None:
         vertex_order = np.arange(data.shape[0], dtype=np.int64)
+    if mips_entries is None:
+        mips_entries = np.empty(0, dtype=np.int32)
     rerank_half = rerank16 is not None
     if not rerank_half:
         rerank16 = np.empty((0, data.shape[1]), dtype=np.uint16)
@@ -1613,6 +1692,7 @@ def make_quantized_search_function(
         _readonly(route_bias, np.float32),
         hints,
         page_size,
+        _readonly(mips_entries, np.int32),
     )
     signature = (
         numba.typeof(index),
@@ -1624,6 +1704,7 @@ def make_quantized_search_function(
         _array(types.uint8, 1),  # visited
         types.boolean,  # query_is_normalized
         _array(types.int64, 1),  # rng_state
+        types.int64,  # expansion_budget
     )
     try:
         dispatcher.compile(signature)
@@ -1636,13 +1717,13 @@ def make_quantized_search_function(
 
     def search(
         query_points, k, candidate_width, epsilon, rerank_width, visited,
-        query_is_normalized, rng_state,
+        query_is_normalized, rng_state, expansion_budget,
     ):
         return dispatcher(
             index,
             np.ascontiguousarray(query_points, dtype=np.float32),
             k, candidate_width, epsilon, rerank_width, visited,
-            bool(query_is_normalized), rng_state,
+            bool(query_is_normalized), rng_state, expansion_budget,
         )
 
     search.hints = hints
