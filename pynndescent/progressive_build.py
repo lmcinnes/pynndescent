@@ -31,7 +31,7 @@ from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot_u8
 from pynndescent.kernels import (
     KERNEL_ALT_DOT,
     KERNEL_SQEUCLIDEAN,
-    _emit_to,
+    _emit,
     _four_alt_dot,
     _four_sqeuclidean,
     alt_dot_from_dot,
@@ -268,29 +268,16 @@ def _clipped_column_ranges(data):
 
 
 @numba.njit(inline="always", fastmath=True)
-def _to_distance(kernel, d, norm_q):
+def _to_distance(kernel, d, meta, q):
     if kernel == KERNEL_SQEUCLIDEAN:
-        return d + norm_q
+        return d + meta[q, 0]
     return alt_dot_from_dot(np.float32(1.0) - d)
 
 
-@numba.njit(inline="always")
-def _gather(cands, heap_d, meta, thresholds, norms):
-    """Per-row heap thresholds and code norms of ``cands``; neither changes
-    while updates are generated, so read them once per row, not per pair."""
-    for k in range(cands.shape[0]):
-        q = cands[k]
-        if q >= 0:
-            thresholds[k] = heap_d[q, 0]
-            norms[k] = meta[q, 0]
-
-
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
-def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, thresholds, norms,
-              start, codes, weights, meta, kernel):
-    """Score p against cands[start:] (four at a time) and emit improving pairs.
-
-    ``thresholds`` and ``norms`` hold the gathered values for ``cands``."""
+def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap_d, codes,
+              weights, meta, kernel):
+    """Score p against cands[start:] (four at a time) and emit improving pairs."""
     w = weights[p]
     off = meta[p, 1]
     sc = meta[p, 2]
@@ -316,21 +303,21 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, thresholds,
             q2 = cands[k + 2]
             q3 = cands[k + 3]
             s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-            d0 = _to_distance(kernel, off + sc * np.float32(s0), norms[k])
-            d1 = _to_distance(kernel, off + sc * np.float32(s1), norms[k + 1])
-            d2 = _to_distance(kernel, off + sc * np.float32(s2), norms[k + 2])
-            d3 = _to_distance(kernel, off + sc * np.float32(s3), norms[k + 3])
-            idx = _emit_to(update_array, t, idx, p, q0, d0, thresh_p, thresholds[k])
-            idx = _emit_to(update_array, t, idx, p, q1, d1, thresh_p, thresholds[k + 1])
-            idx = _emit_to(update_array, t, idx, p, q2, d2, thresh_p, thresholds[k + 2])
-            idx = _emit_to(update_array, t, idx, p, q3, d3, thresh_p, thresholds[k + 3])
+            d0 = _to_distance(kernel, off + sc * np.float32(s0), meta, q0)
+            d1 = _to_distance(kernel, off + sc * np.float32(s1), meta, q1)
+            d2 = _to_distance(kernel, off + sc * np.float32(s2), meta, q2)
+            d3 = _to_distance(kernel, off + sc * np.float32(s3), meta, q3)
+            idx = _emit(update_array, t, idx, p, q0, d0, thresh_p, heap_d)
+            idx = _emit(update_array, t, idx, p, q1, d1, thresh_p, heap_d)
+            idx = _emit(update_array, t, idx, p, q2, d2, thresh_p, heap_d)
+            idx = _emit(update_array, t, idx, p, q3, d3, thresh_p, heap_d)
             k += 4
         else:
             q = cands[k]
             if q >= 0 and q != p:
                 s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off + sc * np.float32(s), norms[k])
-                idx = _emit_to(update_array, t, idx, p, q, d, thresh_p, thresholds[k])
+                d = _to_distance(kernel, off + sc * np.float32(s), meta, q)
+                idx = _emit(update_array, t, idx, p, q, d, thresh_p, heap_d)
             k += 1
     return idx
 
@@ -349,12 +336,7 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
                             meta, lines, rows_per_thread, kernel):
     block_size = new_block.shape[0]
     max_new = new_block.shape[1]
-    max_old = old_block.shape[1]
     max_updates = update_array.shape[1]
-    new_thresholds = np.empty(max_new, dtype=np.float32)
-    new_norms = np.empty(max_new, dtype=np.float32)
-    old_thresholds = np.empty(max_old, dtype=np.float32)
-    old_norms = np.empty(max_old, dtype=np.float32)
     idx = 0
     for r in range(rows_per_thread):
         i = t * rows_per_thread + r
@@ -365,23 +347,21 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
             q = new_block[i, j]
             if q >= 0:
                 _prefetch_point(codes, weights, meta, q, lines, True)
-        for j in range(max_old):
+        for j in range(old_block.shape[1]):
             q = old_block[i, j]
             if q >= 0:
                 _prefetch_point(codes, weights, meta, q, lines, False)
-        _gather(new_block[i], heap_d, meta, new_thresholds, new_norms)
-        _gather(old_block[i], heap_d, meta, old_thresholds, old_norms)
         for j in range(max_new):
             if idx >= max_updates:
                 break
             p = new_block[i, j]
             if p < 0:
                 continue
-            thresh_p = new_thresholds[j]
+            thresh_p = heap_d[p, 0]
             idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, new_block[i],
-                            new_thresholds, new_norms, j + 1, codes, weights, meta, kernel)
-            idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, old_block[i],
-                            old_thresholds, old_norms, 0, codes, weights, meta, kernel)
+                            j + 1, heap_d, codes, weights, meta, kernel)
+            idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, old_block[i], 0,
+                            heap_d, codes, weights, meta, kernel)
     return idx
 
 
@@ -391,8 +371,6 @@ def _join_leaves_thread(t, update_array, leaf_block, heap_d, codes, weights, met
                         leaves_per_thread, kernel):
     n_leaves = leaf_block.shape[0]
     max_updates = update_array.shape[1]
-    thresholds = np.empty(leaf_block.shape[1], dtype=np.float32)
-    norms = np.empty(leaf_block.shape[1], dtype=np.float32)
     idx = 0
     for leaf in range(t * leaves_per_thread, min(n_leaves, (t + 1) * leaves_per_thread)):
         row = leaf_block[leaf]
@@ -404,11 +382,10 @@ def _join_leaves_thread(t, update_array, leaf_block, heap_d, codes, weights, met
         row = row[:length]
         for i in range(length):
             _prefetch_point(codes, weights, meta, row[i], lines, True)
-        _gather(row, heap_d, meta, thresholds, norms)
         for i in range(length - 1):
             p = row[i]
-            idx = _join_row(update_array, t, idx, max_updates, p, thresholds[i], row,
-                            thresholds, norms, i + 1, codes, weights, meta, kernel)
+            idx = _join_row(update_array, t, idx, max_updates, p, heap_d[p, 0], row, i + 1,
+                            heap_d, codes, weights, meta, kernel)
     return idx
 
 
@@ -492,10 +469,10 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
                 q2 = row[k + 2]
                 q3 = row[k + 3]
                 s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-                d0 = _to_distance(kernel, off + sc * np.float32(s0), meta[q0, 0])
-                d1 = _to_distance(kernel, off + sc * np.float32(s1), meta[q1, 0])
-                d2 = _to_distance(kernel, off + sc * np.float32(s2), meta[q2, 0])
-                d3 = _to_distance(kernel, off + sc * np.float32(s3), meta[q3, 0])
+                d0 = _to_distance(kernel, off + sc * np.float32(s0), meta, q0)
+                d1 = _to_distance(kernel, off + sc * np.float32(s1), meta, q1)
+                d2 = _to_distance(kernel, off + sc * np.float32(s2), meta, q2)
+                d3 = _to_distance(kernel, off + sc * np.float32(s3), meta, q3)
                 _push_both(indices, distances, flags, p, q0, d0)
                 _push_both(indices, distances, flags, p, q1, d1)
                 _push_both(indices, distances, flags, p, q2, d2)
@@ -504,7 +481,7 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
             else:
                 q = row[k]
                 s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off + sc * np.float32(s), meta[q, 0])
+                d = _to_distance(kernel, off + sc * np.float32(s), meta, q)
                 _push_both(indices, distances, flags, p, q, d)
                 k += 1
 
