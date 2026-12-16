@@ -43,6 +43,14 @@ cap is the smaller of 60 and the propagation width. Leader builds use
 32 candidate slots for propagation widths 30 and 31, retaining the
 occurrence limit associated with the requested width.
 
+For a leader build with ``n_neighbors=30``, try ``propagation_width=34``
+and ``max_candidates=32`` if you need higher recall. The wider heap keeps
+four extra neighbours available during construction. Capping each candidate
+list at 32 lets the new and old lists fit in a single 64-bit mask, so early
+rounds can still skip pairs likely to have been compared during initialization.
+Larger candidate lists disable this filter. Compare recall and build time
+on your data before increasing the candidate limit.
+
 For a small output, a wider queue gives the algorithm more ways to reach
 nearby points. The extra entries are discarded before the index is stored.
 For a large output, a narrower queue lets the algorithm keep every improving
