@@ -932,11 +932,14 @@ def build_candidates_owner(
                 bucket_bounds[t, b] = 0
             row_start = t * block_size
             row_end = min(row_start + block_size, n_vertices)
+            # A thread-local flag: writing has_old[t] per edge would share
+            # cache lines between threads.
+            found_old = False
             for i in range(row_start, row_end):
                 for j in range(n_neighbors):
                     idx = current_indices[i, j]
                     if phase == 0 and idx >= 0 and current_flags[i, j] == 0:
-                        has_old[t] = 1
+                        found_old = True
                     if idx >= 0 and current_flags[i, j] == want_flag:
                         owner = idx // block_size
                         if owner != t and (phase == 0 or active[idx]):
@@ -946,6 +949,8 @@ def build_candidates_owner(
                                 or _keep_candidate(idx, i, occurrences, cap, seed)
                             ):
                                 bucket_bounds[t, owner + 1] += 1
+            if found_old:
+                has_old[t] = 1
 
         # 2. prefix sum: bucket (t, b) occupies bucket_bounds[t, b]:bucket_bounds[t, b + 1]
         total = 0
