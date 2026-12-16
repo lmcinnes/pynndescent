@@ -413,6 +413,23 @@ def test_jensen_shannon():
             assert np.isclose(d1, d2, rtol=1e-4)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_smoothed_divergences_on_zero_and_empty_histograms(dtype):
+    x = np.zeros(3, dtype=dtype)
+    y = np.array([0, 9, 1, 9, 2], dtype=dtype)[::2]
+    px = np.full(3, 1 / 3)
+    py = y.astype(np.float64) + dist.FLOAT32_EPS
+    py /= py.sum()
+    m = (px + py) / 2
+
+    js = dist.jensen_shannon_divergence
+    skl = dist.symmetric_kl_divergence
+    assert js(x, y) == pytest.approx((stats.entropy(px, m) + stats.entropy(py, m)) / 2)
+    assert skl(x, y) == pytest.approx(stats.entropy(px, py) + stats.entropy(py, px))
+    assert js(x[:0], y[:0]) == 0.0
+    assert skl(x[:0], y[:0]) == 0.0
+
+
 def test_sparse_jensen_shannon():
     test_data = np.random.random(size=(10, 100))
     # sparsify
