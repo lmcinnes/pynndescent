@@ -4677,7 +4677,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         self.quantization_dims = quantization_dims
         self.progressive_build = progressive_build
 
-    def fit(self, X, compress_index=True):
+    def fit(self, X, y=None, *, compress_index=True):
         """Fit the PyNNDescent transformer to build KNN graphs with
         neighbors given by the dataset X.
 
@@ -4685,6 +4685,8 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         ----------
         X : array-like, shape (n_samples, n_features)
             Sample graph_data
+
+        y : ignored
 
         compress_index : bool (optional, default=True)
             Whether to compress the fitted index (see
