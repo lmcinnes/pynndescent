@@ -32,6 +32,7 @@ from pynndescent.kernels import (
     KERNEL_ALT_DOT,
     KERNEL_SQEUCLIDEAN,
     _emit,
+    _emit_to,
     _four_alt_dot,
     _four_sqeuclidean,
     alt_dot_from_dot,
@@ -289,8 +290,6 @@ def _to_distance(kernel, off, sc, s, meta, q):
     return _sq8_alt_dot(off, sc, s)
 
 
-
-
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
 def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap_d, codes,
               weights, meta, kernel):
@@ -405,9 +404,11 @@ def _strip_sums(codes, weights, points, s, end, sums):
 
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
 def _emit_sums(update_array, t, idx, max_updates, p, thresh_p, cands, sums, start, end,
-               heap_d, meta, kernel):
+               thresholds, norms, meta, kernel):
     """Emit p's pairs with cands[start:end] from their integer sums, exactly as
-    :func:`_join_row` would (skipping p itself, stopping when full)."""
+    :func:`_join_row` would (skipping p itself, stopping when full).
+    ``thresholds`` and ``norms`` are the gathered heap thresholds and (for
+    squared euclidean) code norms of ``cands``."""
     off = meta[p, 1]
     sc = meta[p, 2]
     for c in range(start, end):
@@ -415,9 +416,23 @@ def _emit_sums(update_array, t, idx, max_updates, p, thresh_p, cands, sums, star
             break
         q = cands[c]
         if q != p:
-            d = _to_distance(kernel, off, sc, sums[c], meta, q)
-            idx = _emit(update_array, t, idx, p, q, d, thresh_p, heap_d)
+            if kernel == KERNEL_SQEUCLIDEAN:
+                d = _sq8_sqeuclidean(off, sc, sums[c], norms[c])
+            else:
+                d = _sq8_alt_dot(off, sc, sums[c])
+            idx = _emit_to(update_array, t, idx, p, q, d, thresh_p, thresholds[c])
     return idx
+
+
+@numba.njit(inline="always")
+def _gather(cands, n, heap_d, meta, thresholds, norms, kernel):
+    """Heap thresholds (and squared euclidean code norms) of cands[:n]; neither
+    changes while updates are generated."""
+    for c in range(n):
+        q = cands[c]
+        thresholds[c] = heap_d[q, 0]
+        if kernel == KERNEL_SQEUCLIDEAN:
+            norms[c] = meta[q, 0]
 
 
 @numba.njit(inline="always")
@@ -443,6 +458,10 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
     old_c = np.empty(max_old, dtype=np.int32)
     new_sums = np.empty((TILE_ROWS, max_new), dtype=np.int32)
     old_sums = np.empty((TILE_ROWS, max_old), dtype=np.int32)
+    new_thresholds = np.empty(max_new, dtype=np.float32)
+    old_thresholds = np.empty(max_old, dtype=np.float32)
+    new_norms = np.empty(max_new, dtype=np.float32)
+    old_norms = np.empty(max_old, dtype=np.float32)
     idx = 0
     for r in range(rows_per_thread):
         i = t * rows_per_thread + r
@@ -461,6 +480,9 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
         # in the same order: tiled strips of new points, then any leftovers.
         n_new = _compact(new_block[i], new_c)
         n_old = _compact(old_block[i], old_c)
+        if n_new >= TILE_ROWS:
+            _gather(new_c, n_new, heap_d, meta, new_thresholds, new_norms, kernel)
+            _gather(old_c, n_old, heap_d, meta, old_thresholds, old_norms, kernel)
         s = 0
         while s + TILE_ROWS <= n_new and idx < max_updates:
             _strip_sums(codes, weights, new_c, s, n_new, new_sums)
@@ -468,11 +490,13 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
                        old_c, 0, n_old, old_sums)
             for u in range(TILE_ROWS):
                 p = new_c[s + u]
-                thresh_p = heap_d[p, 0]
+                thresh_p = new_thresholds[s + u]
                 idx = _emit_sums(update_array, t, idx, max_updates, p, thresh_p, new_c,
-                                 new_sums[u], s + u + 1, n_new, heap_d, meta, kernel)
+                                 new_sums[u], s + u + 1, n_new, new_thresholds, new_norms,
+                                 meta, kernel)
                 idx = _emit_sums(update_array, t, idx, max_updates, p, thresh_p, old_c,
-                                 old_sums[u], 0, n_old, heap_d, meta, kernel)
+                                 old_sums[u], 0, n_old, old_thresholds, old_norms, meta,
+                                 kernel)
             s += TILE_ROWS
         for j in range(s, n_new):
             if idx >= max_updates:

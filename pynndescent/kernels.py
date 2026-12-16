@@ -108,10 +108,16 @@ def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
     ``(target, ~other, d)`` (see :func:`pynndescent.utils.decode_update`), so
     the other endpoint's owner never sorts or reads them.
     """
+    return _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances[q, 0])
+
+
+@numba.njit(fastmath=True, inline="always")
+def _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, dist_thresh_q):
+    """:func:`_emit` with q's heap threshold already read."""
     # Branch-free: the slot at idx is always written (callers guarantee room)
     # and only kept, by advancing idx, when some side can take the update.
     to_p = d < dist_thresh_p
-    to_q = d < heap_distances[q, 0]
+    to_q = d < dist_thresh_q
     target = p if to_p else q
     other = q if to_p else p
     other = other if (to_p and to_q) else ~other
