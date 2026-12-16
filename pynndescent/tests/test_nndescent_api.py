@@ -535,6 +535,13 @@ def test_query_indices_and_return_distances_false(index, queries):
 	np.testing.assert_array_equal(index.query_indices(queries[:8], k=4), with_distances)
 
 
+@pytest.mark.parametrize("method", ["query", "query_indices"])
+def test_query_rejects_more_neighbors_than_indexed_points(index, data, queries, method):
+	query = getattr(index, method)
+	with pytest.raises(ValueError, match="number of indexed points"):
+		query(queries[:1], k=len(data) + 1)
+
+
 def test_query_error_paths(index):
 	with pytest.raises(ValueError):
 		index.query(np.zeros((3, 5), dtype=np.float32))
