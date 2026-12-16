@@ -177,7 +177,7 @@ def _t_cluster(j, block_starts, n_features, params, *pieces):
         gidx, dist = _cluster_graph(
             ids, vecs, j, params["n_neighbors"], params["build_width"],
             params["seed"], params["n_jobs"], params["brute_force_threshold"],
-            params["nndescent_kwds"],
+            params["nndescent_kwds"], params["metric"],
         )
     if params["verbose"]:
         print(ts(), f"cluster {j}: {ids.shape[0]} rows built in {time.time() - t0:.1f}s")
@@ -538,6 +538,7 @@ def build(
         dict(
             n_neighbors=k,
             build_width=config["build_width"],
+            metric=config["metric"],
             seed=config["random_state"],
             n_jobs=ops.cluster_threads(n_jobs),
             brute_force_threshold=config["brute_force_threshold"],

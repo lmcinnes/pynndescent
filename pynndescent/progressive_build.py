@@ -26,6 +26,8 @@ The returned graph has exact distances.
 import numba
 import numpy as np
 
+from pynndescent import leader_join
+from pynndescent.leader_join import _prefetch_point
 from pynndescent.distances import alternative_dot, squared_euclidean
 from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot_u8
 from pynndescent.kernels import (
@@ -52,8 +54,6 @@ from pynndescent.utils import (
     candidate_order,
     deheap_sort,
     make_heap,
-    prefetch_element,
-    prefetch_row,
     sort_updates_by_block,
     tau_rand_int,
     checked_flagged_heap_push,
@@ -114,8 +114,9 @@ def progressive_build_applies(kernel, data):
 
 def _aligned_empty(shape, dtype):
     n_bytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
-    buffer = np.empty(n_bytes + CACHE_LINE, dtype=np.uint8)
-    offset = -buffer.ctypes.data % CACHE_LINE
+    alignment = 2 * CACHE_LINE
+    buffer = np.empty(n_bytes + alignment, dtype=np.uint8)
+    offset = -buffer.ctypes.data % alignment
     return buffer[offset : offset + n_bytes].view(dtype).reshape(shape)
 
 
@@ -323,14 +324,6 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
     return idx
 
 
-@numba.njit(inline="always")
-def _prefetch_point(codes, weights, meta, q, lines, with_weights):
-    prefetch_row(codes, q, lines)
-    prefetch_element(meta, q, 0)
-    if with_weights:
-        prefetch_row(weights[q], 0, lines)
-
-
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes, weights,
@@ -509,7 +502,7 @@ def _init_random_exact(n_neighbors, data, heap, rng_state, kernel):
         if heap[0][i, 0] < 0.0:
             for j in range(n_neighbors - np.sum(heap[0][i] >= 0.0)):
                 idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
-                while idx == i:
+                while data.shape[0] > 1 and idx == i:
                     idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
                 if kernel == KERNEL_SQEUCLIDEAN:
                     d = squared_euclidean(data[idx], data[i])
@@ -534,16 +527,24 @@ def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
 def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel, n_iters,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
-                           exact_iters=None, codes=None, propagation_width=0):
+                           exact_iters=None, codes=None, propagation_width=0,
+                           leaders=False, quantized=True):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
 
+    Leader initialization shares the same driver. With quantized=False it
+    starts directly in float32 and there is no precision handoff.
+
     Returns the deheap-sorted ``(indices, distances)`` graph, with exact distances.
     """
+    if not leaders and not quantized:
+        raise ValueError("float-only initialization requires leader leaves")
+    if leaders and kernel != KERNEL_ALT_DOT:
+        raise ValueError("leader leaves require a normalized dot-product kernel")
     n = data.shape[0]
     k = n_neighbors
-    width = min(n - 1, max(k, int(round(approx_width * k))))
+    width = min(n - 1, max(k, int(round(approx_width * k)))) if quantized else k
     if kernel == KERNEL_SQEUCLIDEAN:
         join_candidates = _join_candidates_sqeuclidean
         join_leaves = _join_leaves_sqeuclidean
@@ -553,24 +554,31 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         join_leaves = _join_leaves_alternative_dot
         rescore = _rescore_alternative_dot
 
-    codes, weights, meta = encode_sq8_build(data, kernel, codes)
-    lines = default_prefetch_lines(codes)
+    if quantized:
+        codes, weights, meta = encode_sq8_build(data, kernel, codes)
+        lines = default_prefetch_lines(codes)
     heap = make_heap(n, width)
     offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
     n_updates = np.zeros(n_threads, dtype=np.int32)
 
-    # Leaf join on the codes
-    leaf_block_size = n_threads * 64
-    max_leaf = leaf_array.shape[1]
-    per_thread = int(leaf_block_size * max_leaf * (max_leaf - 1) / (2 * n_threads)) + 1
-    updates = np.zeros((n_threads, per_thread, 3), dtype=np.float32)
-    sorted_updates = np.empty((n_threads, 2 * per_thread, 3), dtype=np.float32)
-    for b in range(leaf_array.shape[0] // leaf_block_size + 1):
-        block = leaf_array[b * leaf_block_size : (b + 1) * leaf_block_size]
-        join_leaves(updates, n_updates, block, heap[1], codes, weights, meta, lines,
-                    n_threads)
-        _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads)
-    del updates, sorted_updates
+    if leaders:
+        if quantized:
+            leader_join.join_leaves(heap, leaf_array, n_threads, sq8=(codes, weights, meta, lines))
+        else:
+            leader_join.join_leaves(heap, leaf_array, n_threads, data=data)
+    else:
+        # Leaf join on the codes
+        leaf_block_size = n_threads * 64
+        max_leaf = leaf_array.shape[1]
+        per_thread = int(leaf_block_size * max_leaf * (max_leaf - 1) / (2 * n_threads)) + 1
+        updates = np.zeros((n_threads, per_thread, 3), dtype=np.float32)
+        sorted_updates = np.empty((n_threads, 2 * per_thread, 3), dtype=np.float32)
+        for b in range(leaf_array.shape[0] // leaf_block_size + 1):
+            block = leaf_array[b * leaf_block_size : (b + 1) * leaf_block_size]
+            join_leaves(updates, n_updates, block, heap[1], codes, weights, meta, lines,
+                        n_threads)
+            _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads)
+        del updates, sorted_updates
     _init_random_exact(width, data, heap, rng_state, kernel)
 
     # NN-descent; workspace sized for the wider approximate heap
@@ -583,10 +591,14 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         sorted_updates = np.empty((n_threads, 2 * per_thread, 3), dtype=np.float32)
     else:
         sorted_updates = np.empty((1, 1, 3), dtype=np.float32)
-    new_i = np.full((n, max_candidates), -1, dtype=np.int32)
-    new_p = np.full((n, max_candidates), np.inf, dtype=np.float32)
-    old_i = np.full((n, max_candidates), -1, dtype=np.int32)
-    old_p = np.full((n, max_candidates), np.inf, dtype=np.float32)
+
+    def reservoir(dtype, fill):
+        values = _aligned_empty((n, max_candidates), dtype)
+        values.fill(fill)
+        return values
+
+    new_i, old_i = reservoir(np.int32, -1), reservoir(np.int32, -1)
+    new_p, old_p = reservoir(np.float32, np.inf), reservoir(np.float32, np.inf)
     active = np.ones(n, dtype=np.uint8)
     degree = min(propagation_width or width, width)
     reverse_dst = np.empty(n * degree, dtype=np.int32)
@@ -595,7 +607,16 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
 
     if approx_iters is None:
         approx_iters = n_iters
-    approximate = True
+    approximate = quantized
+    # Leaf masks are valid only at the precision used to score the leaves.
+    # The packed new and old lists must fit a single 64-bit position mask.
+    memberships = None
+    if leaders and max_candidates <= 32 and n_iters:
+        memberships = leader_join.leaf_memberships(leaf_array, n)
+        scratch = np.zeros((n_threads, leader_join.N_BINS), np.uint64)
+    cap = CANDIDATE_CAP_MULTIPLIER * max_candidates
+    if leaders:
+        cap = min(cap, CANDIDATE_CAP_MULTIPLIER * (propagation_width or k))
     n_exact = 0
     for it in range(n_iters):
         if approximate and it >= approx_iters:
@@ -609,6 +630,8 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             heap = (out_i, out_d, out_f)
             approximate = False
             del codes, weights, meta
+        if memberships is not None and (it >= leader_join.FILTER_ROUNDS or approximate != quantized):
+            memberships = scratch = None
         if not approximate:
             if exact_iters is not None and n_exact >= exact_iters:
                 break
@@ -618,14 +641,21 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         new_c, old_c = build_candidates_owner(
             heap, max_candidates, rng_state, n_threads, new_i, new_p, old_i, old_p, active,
             reverse_dst, reverse_src, bucket_bounds,
-            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            cap,
             np.int64(it + 1) * np.int64(7919) + rng_state[0], propagation_width,
         )
         order = candidate_order(active, leaves, it)
         c = 0
         for s in range(0, len(order), block_size):
             block = order[s : s + block_size]
-            if approximate:
+            if memberships is not None:
+                if approximate:
+                    leader_join.join_sq8(updates, n_updates, new_c, old_c, heap[1], codes,
+                                         weights, meta, lines, block, memberships, scratch)
+                else:
+                    leader_join.join_float(updates, n_updates, new_c, old_c, heap[1], data,
+                                           data, data, 0, block, memberships, scratch)
+            elif approximate:
                 join_candidates(updates, n_updates, new_c, old_c, heap[1], codes,
                                 weights, meta, lines, n_threads, block)
             else:

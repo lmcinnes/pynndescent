@@ -98,6 +98,54 @@ def _four_alt_dot(x, data, q0, q1, q2, q3):
     )
 
 
+@numba.njit(inline="always", fastmath=True)
+def dot4x4_float(x, row, a, b):
+    """Each input vector feeds four independent float32 reductions."""
+    p0, q0 = x[row[a]], x[row[b]]
+    p1, q1 = x[row[a + 1]], x[row[b + 1]]
+    p2, q2 = x[row[a + 2]], x[row[b + 2]]
+    p3, q3 = x[row[a + 3]], x[row[b + 3]]
+    s00 = s01 = s02 = s03 = np.float32(0)
+    s10 = s11 = s12 = s13 = np.float32(0)
+    s20 = s21 = s22 = s23 = np.float32(0)
+    s30 = s31 = s32 = s33 = np.float32(0)
+    for j in range(x.shape[1]):
+        s00 += p0[j] * q0[j]
+        s01 += p0[j] * q1[j]
+        s02 += p0[j] * q2[j]
+        s03 += p0[j] * q3[j]
+        s10 += p1[j] * q0[j]
+        s11 += p1[j] * q1[j]
+        s12 += p1[j] * q2[j]
+        s13 += p1[j] * q3[j]
+        s20 += p2[j] * q0[j]
+        s21 += p2[j] * q1[j]
+        s22 += p2[j] * q2[j]
+        s23 += p2[j] * q3[j]
+        s30 += p3[j] * q0[j]
+        s31 += p3[j] * q1[j]
+        s32 += p3[j] * q2[j]
+        s33 += p3[j] * q3[j]
+    return (
+        s00,
+        s01,
+        s02,
+        s03,
+        s10,
+        s11,
+        s12,
+        s13,
+        s20,
+        s21,
+        s22,
+        s23,
+        s30,
+        s31,
+        s32,
+        s33,
+    )
+
+
 @numba.njit(fastmath=True, inline="always")
 def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
     """Emit the update (p, q, d) for the endpoints whose heaps it can enter.

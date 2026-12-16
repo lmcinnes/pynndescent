@@ -942,7 +942,7 @@ def test_transformer_default_options():
 	assert params["n_neighbors"] == 30
 	assert params["metric"] == "euclidean"
 	assert params["early_termination_value"] == 0.001
-	assert params["tree_init"] is True
+	assert params["tree_init"] == "auto"
 
 
 def test_transformer_requires_fit():

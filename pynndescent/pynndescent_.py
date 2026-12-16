@@ -75,6 +75,8 @@ from pynndescent.kernels import (
     _emit,
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
+from pynndescent.leader_init import make_leader_leaves, resolve_tree_init
+from pynndescent import leader_join
 from pynndescent.progressive_build import (
     TREE_MULTIPLIER,
     TREE_PROJECTION_MIN_DIMENSION,
@@ -653,7 +655,7 @@ DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
-    propagation_width=0,
+    propagation_width=0, leaders=False,
 ):
     """NN-descent with the fastest available kernels.
 
@@ -663,7 +665,7 @@ def run_nn_descent(
     from ``progressive_build.MIN_DIMENSION`` features up.
     """
     kernel = select_kernel(dist, data)
-    if (
+    quantized = (
         progressive is not False
         and rp_tree_init
         and init_graph[0].shape[0] == 1
@@ -674,11 +676,12 @@ def run_nn_descent(
             (progressive is True and data.shape[1] <= MAX_CODE_BYTES)
             or progressive_build_applies(kernel, data)
         )
-    ):
+    )
+    if quantized or leaders:
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
             leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
-            propagation_width=propagation_width,
+            propagation_width=propagation_width, leaders=leaders, quantized=quantized,
         )
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
@@ -1225,8 +1228,15 @@ class NNDescent:
         embeddings); if more than two thirds of the features would be kept no
         projection is used. None (the default) searches every feature.
 
-    tree_init: bool (optional, default=True)
-        Whether to use random projection trees for initialization.
+    tree_init: "auto", "leaders", True or False (optional, default="auto")
+        Use overlapping leaders for dense cosine or dot data, random projection
+        trees (True), or random initialization (False). "auto" chooses leaders
+        for at least one million rows on those metrics with default tree
+        settings. Otherwise it selects random projection trees. Leaders use
+        two levels of overlapping spherical partitions, independent of the
+        search tree. This can reduce build time at some cost in recall.
+        Supplying an initial graph or setting n_trees=0 disables both
+        partitioning methods.
 
     init_graph: np.ndarray (optional, default=None)
         2D array of indices of candidate neighbours of the shape
@@ -1260,8 +1270,9 @@ class NNDescent:
     max_candidates: int (optional, default=None)
         Limit on each of the new and old candidate lists after combining
         forward and reverse neighbours. Defaults to the smaller of 60 and
-        the propagation width. Set it explicitly to hold the sampling
-        budget fixed when changing propagation_width.
+        the propagation width. Leader builds round widths 30 and 31 up to
+        32 slots, retaining the original occurrence cap. Set max_candidates
+        explicitly to hold the list capacity fixed.
 
     max_rptree_depth: int (optional, default=200)
         Maximum depth of random projection trees used for initializing NN-descent.
@@ -1295,7 +1306,7 @@ class NNDescent:
         but will remove information that might otherwise be useful.
 
     progressive_build: "auto", True or False (optional, default="auto")
-        Whether to build the graph progressively: the RP-tree leaf join and the
+        Whether to build the graph progressively. The initial leaf join and the
         first NN-descent iterations run on 8-bit scalar-quantized codes (scored
         with integer dot products, several times faster than float32 on wide
         data) with somewhat wider neighbour lists, which are then re-scored
@@ -1362,7 +1373,7 @@ class NNDescent:
         search_tree_leaf_size=None,
         max_search_tree_depth=None,
         quantization=None,
-        tree_init=True,
+        tree_init="auto",
         init_graph=None,
         init_dist=None,
         random_state=None,
@@ -1429,6 +1440,10 @@ class NNDescent:
                 raise ValueError("propagation_width is only supported for dense data")
         self.propagation_width = propagation_width
 
+        self.tree_init = resolve_tree_init(
+            tree_init, data, metric, n_trees, leaf_size, max_rptree_depth,
+            tree_codes, init_graph, issparse(data),
+        )
         if n_trees is None:
             n_trees = max(3, min(12, int(round(2.0 * np.log10(data.shape[0])))))
         if n_iters is None:
@@ -1511,11 +1526,6 @@ class NNDescent:
 
         self._raw_data = data
 
-        if not tree_init or n_trees == 0 or init_graph is not None:
-            self.tree_init = False
-        else:
-            self.tree_init = True
-
         self.random_state = random_state
 
         current_random_state = check_random_state(self.random_state)
@@ -1596,7 +1606,10 @@ class NNDescent:
 
         if self.tree_init:
             if verbose:
-                print(ts(), "Building RP forest with", str(n_trees), "trees")
+                if self.tree_init == "leaders":
+                    print(ts(), "Building overlapping leader partitions")
+                else:
+                    print(ts(), "Building RP forest with", str(n_trees), "trees")
             leaf_array = self._build_init_forest(
                 data, n_trees, self.rng_state, current_random_state
             )
@@ -1698,8 +1711,13 @@ class NNDescent:
         width = self._build_width
         limit = int(self.propagation_width or self.n_neighbors)
         max_candidates = self.max_candidates
+        leaders = self.tree_init == "leaders" and rp_tree_init
         if max_candidates is None:
             max_candidates = min(60, limit)
+            if leaders and 30 <= limit <= 32:
+                # Use the entire 128-byte row. The occurrence cap still
+                # follows the requested propagation width.
+                max_candidates = 32
         graph = run_nn_descent(
             self._raw_data,
             width,
@@ -1716,6 +1734,7 @@ class NNDescent:
             progressive=self.progressive_build,
             codes=getattr(self, "_tree_codes", None),
             propagation_width=limit if limit < width else 0,
+            leaders=leaders,
         )
         if width == self.n_neighbors:
             return graph
@@ -1723,7 +1742,15 @@ class NNDescent:
         return tuple(a[:, : self.n_neighbors].copy() for a in graph)
 
     def _build_init_forest(self, data, n_trees, rng_state, random_state):
-        """Build the NN-descent initialisation forest and return its leaf array."""
+        """Build the selected NN-descent partitions and return their leaves."""
+        if self.tree_init == "leaders":
+            seed = (
+                int(self.random_state)
+                if isinstance(self.random_state, numbers.Integral)
+                else int(random_state.randint(0, 2**31))
+            )
+            self._rp_forest = make_leader_leaves(data, seed)
+            return self._rp_forest
         if self._bit_trees:
             self._rp_forest = make_forest(
                 data,
@@ -4436,7 +4463,12 @@ class NNDescent:
             init_from_neighbor_graph(
                 current_graph, self._neighbor_graph[0], self._neighbor_graph[1]
             )
-            init_rp_tree(self._raw_data, self._distance_func, current_graph, leaf_array, n_threads=numba.get_num_threads())
+            if self.tree_init == "leaders":
+                leader_join.join_leaves(current_graph, leaf_array, numba.get_num_threads(),
+                                        data=self._raw_data)
+            else:
+                init_rp_tree(self._raw_data, self._distance_func, current_graph, leaf_array,
+                             n_threads=numba.get_num_threads())
 
             self._neighbor_graph = self._build_dense_graph(current_graph, leaf_array, False)
 
@@ -4576,8 +4608,15 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         cost for the search. Values should be in the range 0.0 to 0.5, but
         should probably not exceed 0.3 without good reason.
 
-    tree_init: bool (optional, default=True)
-        Whether to use random projection trees for initialization.
+    tree_init: "auto", "leaders", True or False (optional, default="auto")
+        Use overlapping leaders for dense cosine or dot data, random projection
+        trees (True), or random initialization (False). "auto" chooses leaders
+        for at least one million rows on those metrics with default tree
+        settings. Otherwise it selects random projection trees. Leaders use
+        two levels of overlapping spherical partitions, independent of the
+        search tree. This can reduce build time at some cost in recall.
+        Supplying an initial graph or setting n_trees=0 disables both
+        partitioning methods.
 
     random_state: int, RandomState instance or None, optional (default: None)
         If int, random_state is the seed used by the random number generator;
@@ -4665,7 +4704,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         pruning_degree_multiplier=1.5,
         diversify_prob=1.0,
         n_search_trees=None,
-        tree_init=True,
+        tree_init="auto",
         random_state=None,
         n_jobs=None,
         low_memory=True,

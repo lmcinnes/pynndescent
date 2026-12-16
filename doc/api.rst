@@ -15,12 +15,33 @@ PyNNDescent
 Tuning dense graph construction
 -------------------------------
 
+The default ``tree_init="auto"`` chooses :doc:`overlapping_leaders` for
+dense cosine and dot-product data with at least one million rows. Setting
+``n_trees``, ``leaf_size``, a nondefault ``max_rptree_depth``, or an explicit
+``tree_codes`` boolean keeps the RP forest. An initial graph or
+``n_trees=0`` bypasses both initializers. The search tree is built separately.
+
+To compare the initializers on a dense embedding matrix ``X``, use
+
+.. code-block:: python
+
+   from pynndescent import NNDescent
+
+   leaders = NNDescent(X, metric="cosine", tree_init="leaders", random_state=42)
+   forest = NNDescent(X, metric="cosine", tree_init=True, random_state=42)
+
+Leaders can reduce time and memory spent scoring initial neighbours.
+Approximate assignments and filtering of previously compared pairs can
+change recall. Check recall on a sample when choosing between the two.
+
 Three parameters control how much work each NN-descent round does.
 ``n_neighbors`` sets the output width. ``propagation_width`` determines which
 outgoing neighbours can contribute to the forward and reverse candidate
 lists. ``max_candidates`` caps each of the new and old lists after sampling.
 By default the propagation width follows ``n_neighbors``, and the candidate
-cap is the smaller of 60 and the propagation width.
+cap is the smaller of 60 and the propagation width. Leader builds use
+32 candidate slots for propagation widths 30 and 31, retaining the
+occurrence limit associated with the requested width.
 
 For a small output, a wider queue gives the algorithm more ways to reach
 nearby points. The extra entries are discarded before the index is stored.
@@ -49,6 +70,13 @@ Out-of-core graph construction
 For data too large to hold in memory, :func:`build_knn_graph` builds the k-NN graph
 by splitting the data into overlapping clusters, building each with
 :class:`NNDescent`, and merging the results.
+
+For cosine, the choice of initializer is made separately inside each
+shard. With a build width of at most 32, the automatic threshold is
+100,000 rows per shard. Larger build widths use the million-row threshold.
+Use ``nndescent_kwds={"tree_init": "leaders"}`` to request leaders for
+smaller cosine shards. Small clusters that use exact search are unaffected.
+The outer clustering, memory budget and merge are unchanged.
 
 .. autofunction:: pynndescent.out_of_core.build_knn_graph
 
