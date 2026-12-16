@@ -809,6 +809,32 @@ def test_count_new_occurrences_matches_reference(n_threads):
 	np.testing.assert_array_equal(occ, _reference_occurrences(indices, flags))
 
 
+@pytest.mark.parametrize("n_threads", [1, 3, 8])
+def test_count_new_occurrences_reuses_reverse_buckets(n_threads):
+	rs = np.random.RandomState(700 + n_threads)
+	n, k = 53, 8
+	idx, _, flags = _random_knn_graph(rs, n, k, flag_probability=1.0)
+	occ = np.empty(n, np.int32)
+	src = np.empty(n * k, np.int32)
+	dst = np.empty_like(src)
+	bounds = np.zeros((n_threads, n_threads + 1), np.int64)
+	step = n // n_threads + 1
+	for old in (False, True):
+		flags[0, 0] = 0 if old else 1
+		flags[-1, -1] = 2
+		found = U.count_new_occurrences(idx, flags, n_threads, occ, dst, bounds, src)
+		assert found == old
+		np.testing.assert_array_equal(occ, _reference_occurrences(idx, flags))
+		for t in range(n_threads):
+			for b in range(n_threads):
+				start, end = bounds[t, b:b+2]
+				got = list(zip(src[start:end], dst[start:end]))
+				want = [(i, v) for i in range(t*step, min((t+1)*step, n))
+				        for v, f in zip(idx[i], flags[i]) if f == 1 and v >= 0
+				        and v // step == b and b != t]
+				assert got == want
+
+
 def _hub_graph(rs, n, k, hub):
 	"""A kNN-style graph where every row lists ``hub`` as a new neighbour."""
 	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=1.0)

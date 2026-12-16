@@ -790,26 +790,40 @@ def _keep_candidate(a, b, occurrences, cap, seed):
 
 @numba.njit(parallel=True, locals={"idx": numba.types.int64, "owner": numba.types.int64})
 def count_new_occurrences(current_indices, current_flags, n_threads, occurrences,
-                          reverse_dst, bucket_bounds):
+                          reverse_dst, bucket_bounds, reverse_src=None):
     """occurrences[b]: how many new-candidate lists b could enter this iteration,
     i.e. new entries listing b (forward) plus new entries in b's own row
     (reverse). Cross-block counts go through the same owner buckets as
-    :func:`build_candidates_owner`'s reverse edges."""
+    :func:`build_candidates_owner`'s reverse edges. Keep both endpoints when
+    requested, and report whether any old edges need a second pass."""
     n_vertices, n_neighbors = current_indices.shape
     block_size = n_vertices // n_threads + 1
+    have_old = np.zeros(n_threads, dtype=np.uint8)
     for t in numba.prange(n_threads):
+        old = 0
         for b in range(n_threads + 1):
             bucket_bounds[t, b] = 0
-        for i in range(t * block_size, min((t + 1) * block_size, n_vertices)):
+        lo = t * block_size
+        hi = min(lo + block_size, n_vertices)
+        for i in range(lo, hi):
+            occurrences[i] = 0
+        for i in range(lo, hi):
             c = 0
             for j in range(n_neighbors):
                 idx = current_indices[i, j]
-                if idx >= 0 and current_flags[i, j] == 1:
+                if idx < 0:
+                    continue
+                if current_flags[i, j] == 1:
                     c += 1
                     owner = idx // block_size
-                    if owner != t:
+                    if owner == t:
+                        occurrences[idx] += 1
+                    else:
                         bucket_bounds[t, owner + 1] += 1
-            occurrences[i] = c
+                elif current_flags[i, j] == 0:
+                    old = 1
+            occurrences[i] += c
+        have_old[t] = old
     total = 0
     for t in range(n_threads):
         for b in range(n_threads):
@@ -827,20 +841,15 @@ def count_new_occurrences(current_indices, current_flags, n_threads, occurrences
                     if owner != t:
                         k = cursor[owner]
                         reverse_dst[k] = idx
+                        if reverse_src is not None:
+                            reverse_src[k] = i
                         cursor[owner] = k + 1
-    # owners add the forward counts: local ones by a scan of their own rows,
-    # cross-block ones from their buckets
+    # Each owner has already counted its local entries.
     for b in numba.prange(n_threads):
-        lo = b * block_size
-        hi = min((b + 1) * block_size, n_vertices)
-        for i in range(lo, hi):
-            for j in range(n_neighbors):
-                idx = current_indices[i, j]
-                if idx >= lo and idx < hi and current_flags[i, j] == 1:
-                    occurrences[idx] += 1
         for t in range(n_threads):
             for k in range(bucket_bounds[t, b], bucket_bounds[t, b + 1]):
                 occurrences[reverse_dst[k]] += 1
+    return have_old.any()
 
 
 @numba.njit(parallel=True, cache=True)
@@ -929,10 +938,11 @@ def build_candidates_owner(
         restrict_propagation(current_graph[1], current_flags, propagation_width)
     capped = cap > 0.0
     occurrences = np.zeros(n_vertices if capped else 1, dtype=np.int32)
+    have_old = True
     if capped:
-        count_new_occurrences(
+        have_old = count_new_occurrences(
             current_indices, current_flags, n_threads, occurrences, reverse_dst,
-            bucket_bounds,
+            bucket_bounds, reverse_src,
         )
 
     for i in numba.prange(n_vertices):
@@ -943,7 +953,7 @@ def build_candidates_owner(
                 old_candidate_indices[i, k] = -1
                 old_candidate_priority[i, k] = np.inf
 
-    for phase in range(2):
+    for phase in range(2 if have_old else 1):
         # phase 0 gathers new candidates (flag 1); phase 1 gathers old ones (flag 0)
         # for active vertices only.
         want_flag = 1 - phase
@@ -954,33 +964,32 @@ def build_candidates_owner(
             cand_idx = old_candidate_indices
             cand_pri = old_candidate_priority
 
-        # 1. count cross-block reverse edges per destination block
-        for t in numba.prange(n_threads):
-            for b in range(n_threads + 1):
-                bucket_bounds[t, b] = 0
-            row_start = t * block_size
-            row_end = min(row_start + block_size, n_vertices)
-            for i in range(row_start, row_end):
-                for j in range(n_neighbors):
-                    idx = current_indices[i, j]
-                    if idx >= 0 and current_flags[i, j] == want_flag:
-                        owner = idx // block_size
-                        if owner != t and (phase == 0 or active[idx]):
-                            if (
-                                phase == 1
-                                or not capped
-                                or _keep_candidate(idx, i, occurrences, cap, seed)
-                            ):
+        # The capped new pass already routed every reverse edge when
+        # counting occurrences. Filter these buckets as the owner reads them.
+        reuse = phase == 0 and capped
+        if not reuse:
+            # 1. count cross-block reverse edges per destination block
+            for t in numba.prange(n_threads):
+                for b in range(n_threads + 1):
+                    bucket_bounds[t, b] = 0
+                row_start = t * block_size
+                row_end = min(row_start + block_size, n_vertices)
+                for i in range(row_start, row_end):
+                    for j in range(n_neighbors):
+                        idx = current_indices[i, j]
+                        if idx >= 0 and current_flags[i, j] == want_flag:
+                            owner = idx // block_size
+                            if owner != t and (phase == 0 or active[idx]):
                                 bucket_bounds[t, owner + 1] += 1
 
-        # 2. prefix sum: bucket (t, b) occupies bucket_bounds[t, b]:bucket_bounds[t, b + 1]
-        total = 0
-        for t in range(n_threads):
-            for b in range(n_threads):
-                count = bucket_bounds[t, b + 1]
-                bucket_bounds[t, b] = total
-                total += count
-            bucket_bounds[t, n_threads] = total
+            # 2. prefix sum: bucket (t, b) occupies bucket_bounds[t, b]:bucket_bounds[t, b + 1]
+            total = 0
+            for t in range(n_threads):
+                for b in range(n_threads):
+                    count = bucket_bounds[t, b + 1]
+                    bucket_bounds[t, b] = total
+                    total += count
+                bucket_bounds[t, n_threads] = total
 
         # 3. scan own rows: push local edges, scatter cross-block reverse edges
         for t in numba.prange(n_threads):
@@ -1000,16 +1009,13 @@ def build_candidates_owner(
                     elif not capped or _keep_candidate(i, idx, occurrences, cap, seed):
                         d = tau_rand(local_rng_state)
                         _push_candidate(cand_pri, cand_idx, i, d, idx)
-                    if phase == 0 and capped and not _keep_candidate(
-                        idx, i, occurrences, cap, seed
-                    ):
-                        continue
                     if phase == 0 or active[idx]:
                         owner = idx // block_size
                         if owner == t:
-                            d = tau_rand(local_rng_state)
-                            _push_candidate(cand_pri, cand_idx, idx, d, i)
-                        else:
+                            if not reuse or _keep_candidate(idx, i, occurrences, cap, seed):
+                                d = tau_rand(local_rng_state)
+                                _push_candidate(cand_pri, cand_idx, idx, d, i)
+                        elif not reuse:
                             k = cursor[owner]
                             reverse_dst[k] = idx
                             reverse_src[k] = i
@@ -1021,6 +1027,12 @@ def build_candidates_owner(
             for t in range(n_threads):
                 end = bucket_bounds[t, b + 1]
                 for k in range(bucket_bounds[t, b], end):
+                    # Reject before drawing the random priority, preserving
+                    # the RNG stream and the original producer order.
+                    if reuse and not _keep_candidate(
+                        reverse_dst[k], reverse_src[k], occurrences, cap, seed
+                    ):
+                        continue
                     d = tau_rand(local_rng_state)
                     _push_candidate(cand_pri, cand_idx, reverse_dst[k], d, reverse_src[k])
 
@@ -1038,10 +1050,11 @@ def build_candidates_owner(
                 if current_flags[i, j] != 1:
                     continue
                 idx = current_indices[i, j]
+                found = False
                 for k in range(max_candidates):
-                    if new_candidate_indices[i, k] == idx:
-                        current_flags[i, j] = 0
-                        break
+                    found |= new_candidate_indices[i, k] == idx
+                if found:
+                    current_flags[i, j] = 0
         if capped:
             # occurrences dropped by the cap are not retried later
             for j in range(n_neighbors):
