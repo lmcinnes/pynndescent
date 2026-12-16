@@ -76,8 +76,11 @@ from pynndescent.kernels import (
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
 from pynndescent.progressive_build import (
+    MIN_DIMENSION,
+    SHORT_MIN_DIMENSION,
     TREE_MULTIPLIER,
     TREE_PROJECTION_MIN_DIMENSION,
+    default_single_pass_rounds,
     progressive_build_applies,
     progressive_nn_descent,
     project_for_trees,
@@ -637,14 +640,16 @@ DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
-    adaptive_handoff=False, initial_single_pass_rounds=0, stats=None,
+    initial_single_pass_rounds=None, stats=None, progressive_min_dimension=MIN_DIMENSION,
 ):
     """NN-descent with the fastest available kernels.
 
-    With ``progressive`` ("auto", True or False) and a fresh build from an RP
-    forest on dense float32 squared euclidean / alternative dot data, the
-    early phases run on 8-bit codes (see ``progressive_build``); "auto" does so
-    from ``progressive_build.MIN_DIMENSION`` features up.
+    With ``progressive`` ("auto", True, "sq8" or False) and a fresh build from
+    an RP forest on dense float32 squared euclidean / alternative dot data,
+    the early phases run on 8-bit codes (see ``progressive_build``); "auto"
+    does so from ``progressive_min_dimension`` features up.
+    ``initial_single_pass_rounds=None`` picks
+    ``progressive_build.default_single_pass_rounds``.
     """
     kernel = select_kernel(dist, data)
     if (
@@ -655,14 +660,18 @@ def run_nn_descent(
         and leaf_array.shape[1] > 1
         and kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
         and (
-            (progressive is True and data.shape[1] <= MAX_CODE_BYTES)
-            or progressive_build_applies(kernel, data)
+            (progressive in (True, "sq8") and data.shape[1] <= MAX_CODE_BYTES)
+            or (
+                progressive == "auto"
+                and progressive_build_applies(kernel, data, progressive_min_dimension)
+            )
         )
     ):
+        if initial_single_pass_rounds is None:
+            initial_single_pass_rounds = default_single_pass_rounds(data, n_iters)
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
             leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
-            adaptive_handoff=adaptive_handoff,
             initial_single_pass_rounds=initial_single_pass_rounds, stats=stats,
         )
     if kernel == KERNEL_SQEUCLIDEAN:
@@ -1272,7 +1281,7 @@ class NNDescent:
         result in a significantly smaller index, particularly useful for saving,
         but will remove information that might otherwise be useful.
 
-    progressive_build: "auto", True or False (optional, default="auto")
+    progressive_build: "auto", True, "sq8" or False (optional, default="auto")
         Whether to build the graph progressively: the RP-tree leaf join and the
         first NN-descent iterations run on 8-bit scalar-quantized codes (scored
         with integer dot products, several times faster than float32 on wide
@@ -1280,13 +1289,18 @@ class NNDescent:
         exactly and refined with float32 NN-descent. The final graph has exact
         distances and typically equal or better recall. It applies to dense
         float32 data with euclidean, cosine or dot metrics and tree
-        initialisation; "auto" uses it from 512 features up, where it is
-        faster (around 25% at 784 features, 45% at 4096). It needs about half
-        the data's memory again during the build. The initialisation forest
+        initialisation; "auto" uses it from 100 features up for euclidean and
+        cosine metrics (4-24% faster than float32 from 100 to 384 features,
+        with better recall) and from 512 features up for dot and mips (around
+        25% faster at 784 features, 45% at 4096). Below 512 features it starts
+        with single-pass candidate sampling (see
+        ``initial_single_pass_rounds``). It needs about half the data's memory
+        again during the build. The initialisation forest
         then decides its splits on the same codes (see ``tree_codes``); with
         ``tree_codes=False``, from 1024 features up it is instead built on a
         128-dimensional random projection of the data, with 1.5 times as many
-        trees. ``False`` keeps the original build throughout.
+        trees. ``False`` keeps the original build throughout; ``True`` or
+        ``"sq8"`` uses it at any width.
 
     tree_codes: "auto", True or False (optional, default="auto")
         Whether to decide the sides of the initialisation forest's splits on
@@ -1299,18 +1313,13 @@ class NNDescent:
         forest is built on the full-dimensional codes rather than a random
         projection.
 
-    adaptive_handoff: bool (optional, default=False)
-        Experimental. For progressive builds below 512 features with at least
-        three iterations: sample new candidates once each in the first two
-        rounds (see ``initial_single_pass_rounds``), then switch to float32
-        early if exact rescoring of a sample of neighbour lists shows the
-        codes have done their job, and stop the float32 refinement once a
-        round's insertions fall to a sixth of the graph's edges.
-
-    initial_single_pass_rounds: int (optional, default=0)
-        Experimental. In the first this many NN-descent rounds every new
-        neighbour gets one round as a candidate; missed ones are not retried.
-        Reverse candidates are favoured for points few others nominate.
+    initial_single_pass_rounds: int or None (optional, default=None)
+        In the first this many rounds of a progressive build, every new
+        neighbour gets one round as a candidate and missed ones are not
+        retried, which saves candidate work while most edges are new; reverse
+        candidates are favoured for points few others nominate. ``None`` uses
+        two rounds below 512 features (with at least three iterations) and
+        none otherwise; ``0`` keeps ordinary sampling throughout.
 
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
@@ -1373,8 +1382,7 @@ class NNDescent:
         quantization_dims=None,
         progressive_build="auto",
         tree_codes="auto",
-        adaptive_handoff=False,
-        initial_single_pass_rounds=0,
+        initial_single_pass_rounds=None,
     ):
 
         if n_neighbors < 1:
@@ -1467,23 +1475,24 @@ class NNDescent:
                     f"variance in (0, 1), got {quantization_dims!r}"
                 )
         self.quantization_dims = quantization_dims
-        if progressive_build not in ("auto", True, False):
+        if progressive_build not in ("auto", True, False, "sq8"):
             raise ValueError(
-                f"progressive_build must be 'auto', True or False, got {progressive_build!r}"
+                "progressive_build must be 'auto', True, 'sq8' or False, got "
+                f"{progressive_build!r}"
             )
         self.progressive_build = progressive_build
-        if int(initial_single_pass_rounds) != initial_single_pass_rounds or initial_single_pass_rounds < 0:
+        if initial_single_pass_rounds is not None and (
+            isinstance(initial_single_pass_rounds, bool)
+            or int(initial_single_pass_rounds) != initial_single_pass_rounds
+            or initial_single_pass_rounds < 0
+        ):
             raise ValueError(
-                "initial_single_pass_rounds must be a non-negative integer, got "
+                "initial_single_pass_rounds must be None or a non-negative integer, got "
                 f"{initial_single_pass_rounds!r}"
             )
-        if adaptive_handoff and initial_single_pass_rounds:
-            raise ValueError(
-                "adaptive_handoff chooses its own single-pass rounds; leave "
-                "initial_single_pass_rounds at 0"
-            )
-        self.adaptive_handoff = bool(adaptive_handoff)
-        self.initial_single_pass_rounds = int(initial_single_pass_rounds)
+        self.initial_single_pass_rounds = (
+            None if initial_single_pass_rounds is None else int(initial_single_pass_rounds)
+        )
         # Schedule of a progressive build (see progressive_build.progressive_nn_descent)
         self._build_stats = {}
         if tree_codes not in ("auto", True, False):
@@ -1691,9 +1700,9 @@ class NNDescent:
                 verbose=verbose,
                 progressive=self.progressive_build,
                 codes=getattr(self, "_tree_codes", None),
-                adaptive_handoff=self.adaptive_handoff,
                 initial_single_pass_rounds=self.initial_single_pass_rounds,
                 stats=self._build_stats,
+                progressive_min_dimension=self._progressive_min_dimension(),
             )
             if hasattr(self, "_tree_codes"):
                 del self._tree_codes
@@ -1792,7 +1801,17 @@ class NNDescent:
         # on their own, encoding costs about what the faster forest saves.
         progressive = getattr(self, "progressive_build", "auto")
         kernel = select_kernel(self._distance_func, data)
-        return progressive is True or progressive_build_applies(kernel, data)
+        return progressive in (True, "sq8") or progressive_build_applies(
+            kernel, data, self._progressive_min_dimension()
+        )
+
+    def _progressive_min_dimension(self):
+        """Features from which an "auto" build is progressive: fewer for
+        euclidean and cosine (see progressive_build.SHORT_MIN_DIMENSION) than
+        for MIPS and dot."""
+        if self.metric in ("euclidean", "l2", "sqeuclidean", "cosine"):
+            return SHORT_MIN_DIMENSION
+        return MIN_DIMENSION
 
     def _projected_trees(self, data):
         """Whether to build the initialisation forest on a random projection:
@@ -4617,7 +4636,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         With ``"sq8"`` or ``"sq4"`` quantization, search over codes of the
         data's top principal components (see :class:`NNDescent`).
 
-    progressive_build: "auto", True or False (optional, default="auto")
+    progressive_build: "auto", True, "sq8" or False (optional, default="auto")
         Whether to run the early phases of index construction on 8-bit codes
         (see :class:`NNDescent`).
 

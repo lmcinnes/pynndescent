@@ -221,10 +221,14 @@ build then switches to exact distances to refine the graph. The final graph
 has exact distances, and typically recall that is as good or better.
 
 You don't need to do anything to make use of this. With the default
-``progressive_build="auto"`` it is used for Euclidean, cosine and dot
-distances on data with 512 or more features, which is where it pays off. It
-makes building an index about 25% faster for 784 dimensional data, and about
-45% faster at 4096 dimensions. From 1024 features up the random projection
+``progressive_build="auto"`` it is used for Euclidean and cosine distances on
+data with 100 or more features, and for dot and inner product distances from
+512 features, which is where it pays off. It makes building an index about
+25% faster for 784 dimensional data, about 45% faster at 4096 dimensions, and
+4-24% faster from 100 to 384 dimensions, with slightly better recall. Below
+512 features the first two rounds also sample each new candidate only once
+(``initial_single_pass_rounds``), which saves work while most of the graph is
+still changing. From 1024 features up the random projection
 forest used to initialise the graph is also built on a lower dimensional
 random projection of the data, which is several times faster with no loss of
 graph quality. The progressive build does need about half as much memory again

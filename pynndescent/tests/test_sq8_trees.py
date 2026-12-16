@@ -112,13 +112,16 @@ def test_tree_codes_selection(monkeypatch):
         return original(data)
 
     monkeypatch.setattr(pynnd, "sq8_build_codes", recording)
-    # "auto" follows the progressive build (from 512 features up)
-    NNDescent(_clustered(1500, 160), n_neighbors=5, random_state=0)
+    # "auto" follows the progressive build (euclidean from 100 features up,
+    # mips from 512)
+    NNDescent(_clustered(1500, 64), n_neighbors=5, random_state=0)
+    NNDescent(_clustered(1500, 160), n_neighbors=5, random_state=0, metric="mips")
     assert calls == []
+    NNDescent(_clustered(1500, 160), n_neighbors=5, random_state=0)
     NNDescent(_clustered(1500, 576), n_neighbors=5, random_state=0)
-    assert calls == [(1500, 576)]
-    NNDescent(_clustered(1500, 160), n_neighbors=5, random_state=0, progressive_build=True)
-    assert calls == [(1500, 576), (1500, 160)]
+    assert calls == [(1500, 160), (1500, 576)]
+    NNDescent(_clustered(1500, 64), n_neighbors=5, random_state=0, progressive_build=True)
+    assert calls == [(1500, 160), (1500, 576), (1500, 64)]
     del calls[:]
     NNDescent(_clustered(1500, 576), n_neighbors=5, random_state=0, tree_codes=False)
     NNDescent(_clustered(1500, 576), n_neighbors=5, random_state=0, progressive_build=False)

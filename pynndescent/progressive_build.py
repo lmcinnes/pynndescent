@@ -60,8 +60,9 @@ from pynndescent.utils import (
     CANDIDATE_CAP_MULTIPLIER,
 )
 
-# Below this many features the faster SQ8 distances do not pay for the wider
-# approximate heaps (at 256 features the build was 11-15% slower).
+# Progressive "auto" builds for dot and MIPS start at this many features
+# (euclidean and cosine at SHORT_MIN_DIMENSION); builds below it start with
+# single-pass candidate sampling (SHORT_SINGLE_PASS_ROUNDS).
 MIN_DIMENSION = 512
 APPROX_WIDTH = 1.25
 # SQ8 iterations before switching to float32; None runs them until the update
@@ -97,14 +98,31 @@ def project_for_trees(data, seed, n_threads, dims=TREE_DIMENSION):
     return out
 
 
-def progressive_build_applies(kernel, data):
+# Euclidean and cosine builds are progressive from this many features (with
+# single-pass sampling in their first rounds below MIN_DIMENSION): on six
+# 100-384 feature datasets this was 4-24% faster than float32 with better
+# graph recall, while from 25 to 64 features it was up to 13% slower. MIPS
+# (augmented euclidean) and dot keep MIN_DIMENSION.
+SHORT_MIN_DIMENSION = 100
+# Single-pass rounds that progressive builds below MIN_DIMENSION start with.
+SHORT_SINGLE_PASS_ROUNDS = 2
+
+
+def progressive_build_applies(kernel, data, min_dimension=MIN_DIMENSION):
     """Whether ``progressive_nn_descent`` supports (and helps) this build."""
     return (
         kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
         and data.ndim == 2
-        and MIN_DIMENSION <= data.shape[1] <= MAX_CODE_BYTES
+        and min_dimension <= data.shape[1] <= MAX_CODE_BYTES
         and data.shape[0] > 1
     )
+
+
+def default_single_pass_rounds(data, n_iters):
+    """Single-pass rounds for a progressive build when not given explicitly."""
+    if data.shape[1] < MIN_DIMENSION and n_iters >= 3:
+        return SHORT_SINGLE_PASS_ROUNDS
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -841,70 +859,6 @@ def _init_random_exact(n_neighbors, data, heap, rng_state, kernel):
 # --------------------------------------------------------------------------
 
 
-# Adaptive precision handoff for short vectors (lmcinnes/rinnd#10). After two
-# SQ8 rounds, a sample of heaps is rescored exactly; if exact distances would
-# promote much of the spare heap width into the top k while the frontier is
-# shrinking, the codes have done their job and the build switches to float32.
-HANDOFF_SAMPLE_ROWS = 256
-HANDOFF_PROMOTION = 0.25
-# Rounds of single-pass candidate sampling the adaptive schedule starts with.
-HANDOFF_SINGLE_PASS_ROUNDS = 2
-# After an early switch with few insertions, re-flag this many of each point's
-# nearest rescored neighbours as new so the first float round has work.
-REFRESH_EDGES = 3
-
-
-def handoff_promotions(heap, data, k, kernel):
-    """Fraction of the spare heap slots (beyond k, at most k of them) that
-    exact distances promote into the top k, over ``HANDOFF_SAMPLE_ROWS``
-    evenly spaced full heaps; None if no sampled heap is full. Ties break by
-    id. This measures disagreement within the retained lists only."""
-    n, width = heap[0].shape
-    if width <= k or k == 0:
-        return None
-    m = min(HANDOFF_SAMPLE_ROWS, n)
-    rows = ((2 * np.arange(m, dtype=np.int64) + 1) * n) // (2 * m)
-    ids = heap[0][rows]
-    full = (ids >= 0).all(axis=1)
-    if not full.any():
-        return None
-    rows, ids, approx = rows[full], ids[full], heap[1][rows][full]
-    x = data[rows].astype(np.float64)[:, None, :]
-    y = data[ids].astype(np.float64)
-    if kernel == KERNEL_SQEUCLIDEAN:
-        exact = ((y - x) ** 2).sum(axis=-1)
-    else:
-        exact = -(y * x).sum(axis=-1)
-    moved = 0
-    for r in range(rows.shape[0]):
-        kept = np.zeros(width, dtype=bool)
-        kept[np.lexsort((ids[r], approx[r]))[:k]] = True
-        moved += int((~kept[np.lexsort((ids[r], exact[r]))[:k]]).sum())
-    return moved / (rows.shape[0] * min(width - k, k))
-
-
-def _switch_sq8(inserted, slots, promoted):
-    """Switch after round two: a shrinking frontier with fewer insertions than
-    heap slots, and enough promotions by exact rescoring."""
-    return (
-        len(inserted) == 2
-        and inserted[1] < inserted[0]
-        and inserted[1] < slots
-        and promoted is not None
-        and promoted >= HANDOFF_PROMOTION
-    )
-
-
-def _finish_early(inserted, code_rounds, slots, switched):
-    """After an early switch, stop float refinement once a round's insertions
-    fall to a sixth of the heap slots. Never extends the iteration budget."""
-    if not switched or code_rounds != 2 or len(inserted) <= code_rounds:
-        return False
-    if inserted[1] >= inserted[0]:
-        return False
-    return inserted[-1] <= slots // 6
-
-
 def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
     if n_threads > 1:
         sort_updates_by_block(updates, n_updates, sorted_updates, offsets, n, n_threads)
@@ -915,36 +869,21 @@ def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
 def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel, n_iters,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
-                           exact_iters=None, codes=None, adaptive_handoff=False,
-                           initial_single_pass_rounds=0, stats=None):
+                           exact_iters=None, codes=None, initial_single_pass_rounds=0,
+                           stats=None):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
 
-    ``initial_single_pass_rounds`` rounds start with single-pass candidate
-    sampling (see :func:`pynndescent.utils.build_candidates_owner`).
-    ``adaptive_handoff`` (below ``MIN_DIMENSION`` features with at least three
-    iterations) uses two single-pass rounds and decides after the second
-    whether to switch to float32 early (:func:`handoff_promotions`). ``stats``,
+    The first ``initial_single_pass_rounds`` rounds use single-pass candidate
+    sampling (see :func:`pynndescent.utils.build_candidates_owner`). ``stats``,
     a dict, receives per-round insertions and the schedule taken.
 
     Returns the deheap-sorted ``(indices, distances)`` graph, with exact distances.
     """
     n = data.shape[0]
     k = n_neighbors
-    adaptive_handoff = (
-        adaptive_handoff
-        and initial_single_pass_rounds == 0
-        and data.shape[1] < MIN_DIMENSION
-        and n_iters > 2
-    )
-    if adaptive_handoff:
-        initial_single_pass_rounds = HANDOFF_SINGLE_PASS_ROUNDS
-    slots = n * k
     inserted = []
-    promoted = None
-    switched_early = False
-    refreshed = 0
     width = min(n - 1, max(k, int(round(approx_width * k))))
     if kernel == KERNEL_SQEUCLIDEAN:
         join_candidates = _join_candidates_sqeuclidean
@@ -1016,13 +955,6 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             out_f = np.empty((n, k), dtype=np.uint8)
             rescore(heap[0], heap[2], data, k, leaf_order(leaf_array, n), out_i, out_d,
                     out_f, n_threads, default_prefetch_lines(data))
-            if adaptive_handoff and it <= initial_single_pass_rounds and inserted[-1] < n:
-                # Single-pass rounds left few new edges: restart refinement
-                # from each point's nearest rescored neighbours (the heap is
-                # laid out in descending order).
-                refreshed = min(REFRESH_EDGES, k)
-                for j in range(refreshed):
-                    out_f[:, k - 1 - j] = out_i[:, k - 1 - j] >= 0
             heap = (out_i, out_d, out_f)
             approximate = False
             del codes, weights, meta
@@ -1053,16 +985,6 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         inserted.append(c)
         if approximate:
             code_rounds += 1
-            if adaptive_handoff and code_rounds == 2:
-                promoted = handoff_promotions(heap, data, k, kernel)
-                if _switch_sq8(inserted, slots, promoted):
-                    switched_early = True
-                    approx_iters = it + 1
-                    continue
-        elif _finish_early(inserted, code_rounds, slots, switched_early):
-            if verbose:
-                print("\tAdaptive handoff: refinement converged after", it + 1, "iterations")
-            break
         # Approximate update counts do not reflect exact convergence: only stop
         # early once on exact distances (converging on the codes just switches).
         if c <= delta * k * n:
@@ -1083,9 +1005,6 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     if stats is not None:
         stats.update(
             progressive_bits=8, approximate_width=width, approximate_iterations=code_rounds,
-            inserted=inserted, adaptive_handoff=adaptive_handoff,
-            initial_single_pass_rounds=initial_single_pass_rounds,
-            handoff_promoted_fraction=promoted, handoff_early_switch=switched_early,
-            rescore_refresh=refreshed,
+            inserted=inserted, initial_single_pass_rounds=initial_single_pass_rounds,
         )
     return deheap_sort(heap[0], heap[1])
