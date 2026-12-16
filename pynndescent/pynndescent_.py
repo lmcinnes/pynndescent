@@ -45,6 +45,7 @@ from pynndescent.utils import (
     deheap_sort,
     new_build_candidates,
     build_candidates_owner,
+    candidate_order,
     ts,
     simple_heap_push,
     checked_flagged_heap_push,
@@ -76,6 +77,7 @@ from pynndescent.hybrid_forest import make_hybrid_leaf_array
 from pynndescent.progressive_build import (
     TREE_MULTIPLIER,
     TREE_PROJECTION_MIN_DIMENSION,
+    leaf_order,
     progressive_build_applies,
     progressive_nn_descent,
     project_for_trees,
@@ -268,43 +270,40 @@ def process_candidates(
     current_graph,
     new_candidate_neighbors,
     old_candidate_neighbors,
-    n_blocks,
     block_size,
     n_threads,
     update_array,
     n_updates_per_thread,
     sorted_updates,
     block_offsets,
+    order,
     kernel=0,
 ):
-    """Process candidate neighbors using array-based update generation.
+    """Join pivot blocks, then apply their updates to the full graph.
 
-    This is more efficient than the list-based approach because:
-    1. No dynamic memory allocation during parallel loops
-    2. Better cache locality with contiguous array storage
-    3. Each thread writes to its own section of the array
+    The batched kernels gather compact rows in the requested pivot order.
+    Generic metrics continue to consume contiguous blocks of reservoirs.
     """
     c = 0
     n_vertices = new_candidate_neighbors.shape[0]
-    for i in range(n_blocks + 1):
-        block_start = i * block_size
-        block_end = min(n_vertices, (i + 1) * block_size)
-
-        new_candidate_block = new_candidate_neighbors[block_start:block_end]
-        old_candidate_block = old_candidate_neighbors[block_start:block_end]
-
+    n_pivots = n_vertices if kernel == 0 else len(order)
+    for start in range(0, n_pivots, block_size):
+        end = start + block_size
         if kernel != 0:
             generate_graph_update_array_batched(
                 update_array,
                 n_updates_per_thread,
-                new_candidate_block,
-                old_candidate_block,
+                new_candidate_neighbors,
+                old_candidate_neighbors,
                 current_graph,
                 data,
                 kernel,
                 n_threads,
+                order[start:end],
             )
         else:
+            new_candidate_block = new_candidate_neighbors[start:end]
+            old_candidate_block = old_candidate_neighbors[start:end]
             generate_graph_update_array(
                 update_array,
                 n_updates_per_thread,
@@ -351,21 +350,18 @@ def nn_descent_internal(
     delta=0.001,
     verbose=False,
     kernel=0,
+    propagation_width=0,
+    leaf_array=None,
 ):
     n_vertices = data.shape[0]
     block_size = 16384
-    n_blocks = n_vertices // block_size
+    leaves = np.empty(0, dtype=np.int64)
+    if kernel != 0 and leaf_array is not None and leaf_array.shape[1] > 1:
+        leaves = leaf_order(leaf_array, n_vertices)
 
-    # Pre-allocate update arrays for efficiency
-    # Estimate max updates: each candidate pair can generate one update
-    max_updates_per_thread = (
-        int(
-            (max_candidates**2 + max_candidates * (max_candidates - 1) / 2)
-            * block_size
-            / n_threads
-        )
-        + 1024
-    )
+    # Each worker joins at most block_size // n_threads + 1 rows.
+    rows = min(block_size, n_vertices) // n_threads + 1
+    max_updates_per_thread = rows * (max_candidates * (3 * max_candidates - 1) // 2)
     update_array = np.empty((n_threads, max_updates_per_thread, 3), dtype=np.float32)
     n_updates_per_thread = np.zeros(n_threads, dtype=np.int32)
     # Each update is written to at most two destination blocks.
@@ -389,8 +385,9 @@ def nn_descent_internal(
     )
     active = np.ones(n_vertices, dtype=np.uint8)
     # Cross-block reverse edges, bucketed by owning thread (at most one per edge).
-    reverse_dst = np.empty(n_vertices * n_neighbors, dtype=np.int32)
-    reverse_src = np.empty(n_vertices * n_neighbors, dtype=np.int32)
+    degree = min(propagation_width or n_neighbors, n_neighbors)
+    reverse_dst = np.empty(n_vertices * degree, dtype=np.int32)
+    reverse_src = np.empty_like(reverse_dst)
     bucket_bounds = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
 
     for n in range(n_iters):
@@ -412,21 +409,26 @@ def nn_descent_internal(
             bucket_bounds,
             CANDIDATE_CAP_MULTIPLIER * max_candidates,
             np.int64(n + 1) * np.int64(7919) + rng_state[0],
+            propagation_width,
         )
 
+        order = (
+            candidate_order(active, leaves, n)
+            if kernel != 0 else np.empty(0, dtype=np.int32)
+        )
         c = process_candidates(
             data,
             dist,
             current_graph,
             new_candidate_neighbors,
             old_candidate_neighbors,
-            n_blocks,
             block_size,
             n_threads,
             update_array,
             n_updates_per_thread,
             sorted_updates,
             block_offsets,
+            order,
             kernel,
         )
 
@@ -451,11 +453,12 @@ def nn_descent(
     low_memory=True,
     verbose=False,
     kernel=0,
+    propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
         init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
-        numba.get_num_threads(),
+        numba.get_num_threads(), propagation_width,
     )
 
 
@@ -463,7 +466,7 @@ def nn_descent(
 @numba.njit()
 def nn_descent_with_threads(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     if init_graph[0].shape[0] == 1:  # EMPTY_GRAPH
         current_graph = make_heap(data.shape[0], n_neighbors)
@@ -492,6 +495,8 @@ def nn_descent_with_threads(
         delta=delta,
         verbose=verbose,
         kernel=kernel,
+        propagation_width=propagation_width,
+        leaf_array=leaf_array,
     )
 
     return deheap_sort(current_graph[0], current_graph[1])
@@ -501,48 +506,48 @@ def nn_descent_with_threads(
 @numba.njit(cache=True)
 def nn_descent_squared_euclidean(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.squared_euclidean,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads,
+        kernel, n_threads, propagation_width,
     )
 
 
 @numba.njit(cache=True)
 def nn_descent_alternative_dot(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.alternative_dot,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads,
+        kernel, n_threads, propagation_width,
     )
 
 
 @numba.njit(cache=True)
 def nn_descent_proxy_inner_product(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.proxy_inner_product,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads,
+        kernel, n_threads, propagation_width,
     )
 
 
 @numba.njit(cache=True)
 def nn_descent_alternative_inner_product(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates,
         pynnd_dist.alternative_inner_product, n_iters, delta, init_graph,
-        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width,
     )
 
 
@@ -553,6 +558,7 @@ DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
+    propagation_width=0,
 ):
     """NN-descent with the fastest available kernels.
 
@@ -577,6 +583,7 @@ def run_nn_descent(
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
             leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
+            propagation_width=propagation_width,
         )
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
@@ -590,10 +597,12 @@ def run_nn_descent(
         return nn_descent(
             data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
             init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
+            propagation_width,
         )
     return cached_nn_descent(
         data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
         rp_tree_init, leaf_array, low_memory, verbose, kernel, numba.get_num_threads(),
+        propagation_width,
     )
 
 
@@ -1145,13 +1154,20 @@ class NNDescent:
         Whether to use a lower memory, but more computationally expensive
         approach to index construction.
 
+    propagation_width: int (optional, default=None)
+        Number of outgoing neighbours per point used to build candidate
+        lists on dense data. A smaller width than n_neighbors keeps the
+        full result heap but only its closest entries can propose forward
+        or reverse candidates. A larger width retains extra neighbours
+        during construction, then discards them after sorting. Both can
+        change build time and recall. None uses n_neighbors. Progressive
+        builds retain their extra SQ8 headroom before exact rescoring.
+
     max_candidates: int (optional, default=None)
-        Internally each "self-join" keeps a maximum number of candidates (
-        nearest neighbors and reverse nearest neighbors) to be considered.
-        This value controls this aspect of the algorithm. Larger values will
-        provide more accurate search results later, but potentially at
-        non-negligible computation cost in building the index. Don't tweak
-        this value unless you know what you're doing.
+        Limit on each of the new and old candidate lists after combining
+        forward and reverse neighbours. Defaults to the smaller of 60 and
+        the propagation width. Set it explicitly to hold the sampling
+        budget fixed when changing propagation_width.
 
     max_rptree_depth: int (optional, default=200)
         Maximum depth of random projection trees used for initializing NN-descent.
@@ -1272,6 +1288,7 @@ class NNDescent:
         quantization_dims=None,
         progressive_build="auto",
         tree_codes="auto",
+        propagation_width=None,
     ):
 
         if n_neighbors < 1:
@@ -1295,6 +1312,18 @@ class NNDescent:
         else:
             data = check_array(data, dtype=np.float32, accept_sparse="csr", order="C")
             self._input_dtype = np.float32
+
+        if propagation_width is not None:
+            if (
+                isinstance(propagation_width, (bool, np.bool_))
+                or not isinstance(propagation_width, (int, np.integer))
+                or propagation_width < 1
+                or propagation_width >= data.shape[0]
+            ):
+                raise ValueError("propagation_width must be a positive integer below n_samples")
+            if issparse(data):
+                raise ValueError("propagation_width is only supported for dense data")
+        self.propagation_width = propagation_width
 
         if n_trees is None:
             n_trees = max(3, min(12, int(round(2.0 * np.log10(data.shape[0])))))
@@ -1471,14 +1500,12 @@ class NNDescent:
             self._rp_forest = None
             leaf_array = np.array([[-1]])
 
-        if self.max_candidates is None:
-            effective_max_candidates = min(60, self.n_neighbors)
-        else:
-            effective_max_candidates = self.max_candidates
-
         if isspmatrix_csr(self._raw_data) or isinstance(self._raw_data, csr_array):
 
             self._is_sparse = True
+            effective_max_candidates = self.max_candidates
+            if effective_max_candidates is None:
+                effective_max_candidates = min(60, self.n_neighbors)
 
             if not self._raw_data.has_sorted_indices:
                 self._raw_data.sort_indices()
@@ -1532,7 +1559,7 @@ class NNDescent:
             else:
                 if init_graph.shape[0] != self._raw_data.shape[0]:
                     raise ValueError("Init graph size does not match dataset size!")
-                _init_graph = make_heap(init_graph.shape[0], self.n_neighbors)
+                _init_graph = make_heap(init_graph.shape[0], self._build_width)
                 if init_dist is None:
                     _init_graph = initalize_heap_from_graph_indices(
                         _init_graph, init_graph, data, self._distance_func
@@ -1549,22 +1576,7 @@ class NNDescent:
             if verbose:
                 print(ts(), "NN descent for", str(n_iters), "iterations")
 
-            self._neighbor_graph = run_nn_descent(
-                self._raw_data,
-                self.n_neighbors,
-                self.rng_state,
-                effective_max_candidates,
-                self._distance_func,
-                self.n_iters,
-                self.delta,
-                low_memory=self.low_memory,
-                rp_tree_init=True,
-                init_graph=_init_graph,
-                leaf_array=leaf_array,
-                verbose=verbose,
-                progressive=self.progressive_build,
-                codes=getattr(self, "_tree_codes", None),
-            )
+            self._neighbor_graph = self._build_dense_graph(_init_graph, leaf_array, True)
             if hasattr(self, "_tree_codes"):
                 del self._tree_codes
 
@@ -1576,6 +1588,38 @@ class NNDescent:
             )
 
         numba.set_num_threads(self._original_num_threads)
+
+    @property
+    def _build_width(self):
+        return max(self.n_neighbors, int(self.propagation_width or 0))
+
+    def _build_dense_graph(self, init_graph, leaf_array, rp_tree_init):
+        width = self._build_width
+        limit = int(self.propagation_width or self.n_neighbors)
+        max_candidates = self.max_candidates
+        if max_candidates is None:
+            max_candidates = min(60, limit)
+        graph = run_nn_descent(
+            self._raw_data,
+            width,
+            self.rng_state,
+            max_candidates,
+            self._distance_func,
+            self.n_iters,
+            self.delta,
+            low_memory=self.low_memory,
+            rp_tree_init=rp_tree_init,
+            init_graph=init_graph,
+            leaf_array=leaf_array,
+            verbose=self.verbose,
+            progressive=self.progressive_build,
+            codes=getattr(self, "_tree_codes", None),
+            propagation_width=limit if limit < width else 0,
+        )
+        if width == self.n_neighbors:
+            return graph
+        # Release the wider buffers before preparing the search graph.
+        return tuple(a[:, : self.n_neighbors].copy() for a in graph)
 
     def _build_init_forest(self, data, n_trees, rng_state, random_state):
         """Build the NN-descent initialisation forest and return its leaf array."""
@@ -1790,6 +1834,7 @@ class NNDescent:
         d.setdefault("rerank_precision", "float32")
         d.setdefault("quantization_dims", None)
         d.setdefault("progressive_build", "auto")
+        d.setdefault("propagation_width", None)
         d.setdefault("angular_trees", False)
         d.setdefault("bit_metric", False)
         d.setdefault("_is_proxy_distance", False)
@@ -4217,31 +4262,13 @@ class NNDescent:
             )
             # update() joins on float32 data only; drop the forest's codes
             self.__dict__.pop("_tree_codes", None)
-            current_graph = make_heap(self._raw_data.shape[0], self.n_neighbors)
+            current_graph = make_heap(self._raw_data.shape[0], self._build_width)
             init_from_neighbor_graph(
                 current_graph, self._neighbor_graph[0], self._neighbor_graph[1]
             )
             init_rp_tree(self._raw_data, self._distance_func, current_graph, leaf_array, n_threads=numba.get_num_threads())
 
-            if self.max_candidates is None:
-                effective_max_candidates = min(60, self.n_neighbors)
-            else:
-                effective_max_candidates = self.max_candidates
-
-            self._neighbor_graph = run_nn_descent(
-                self._raw_data,
-                self.n_neighbors,
-                self.rng_state,
-                effective_max_candidates,
-                self._distance_func,
-                self.n_iters,
-                self.delta,
-                init_graph=current_graph,
-                low_memory=self.low_memory,
-                rp_tree_init=False,
-                leaf_array=np.array([[-1], [-1]]),
-                verbose=self.verbose,
-            )
+            self._neighbor_graph = self._build_dense_graph(current_graph, leaf_array, False)
 
             # Remove search graph and search function
             # and rerun prepare if it was graph_data previously
@@ -4402,13 +4429,12 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         with excessive memory use for your dataset consider setting this
         to True.
 
-    max_candidates: int (optional, default=20)
-        Internally each "self-join" keeps a maximum number of candidates (
-        nearest neighbors and reverse nearest neighbors) to be considered.
-        This value controls this aspect of the algorithm. Larger values will
-        provide more accurate search results later, but potentially at
-        non-negligible computation cost in building the index. Don't tweak
-        this value unless you know what you're doing.
+    propagation_width: int (optional, default=None)
+        Dense construction width passed to NNDescent. The transformer
+        requests n_neighbors + 1 entries internally to allow for self.
+
+    max_candidates: int (optional, default=None)
+        Limit per new and old candidate list, as in NNDescent.
 
     n_iters: int (optional, default=None)
         The maximum number of NN-descent iterations to perform. The
@@ -4483,6 +4509,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         rerank_precision="float32",
         quantization_dims=None,
         progressive_build="auto",
+        propagation_width=None,
     ):
 
         self.n_neighbors = n_neighbors
@@ -4507,6 +4534,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         self.rerank_precision = rerank_precision
         self.quantization_dims = quantization_dims
         self.progressive_build = progressive_build
+        self.propagation_width = propagation_width
 
     def fit(self, X, compress_index=True):
         """Fit the PyNNDescent transformer to build KNN graphs with
@@ -4565,6 +4593,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
             rerank_precision=self.rerank_precision,
             quantization_dims=self.quantization_dims,
             progressive_build=self.progressive_build,
+            propagation_width=self.propagation_width,
         )
 
         return self

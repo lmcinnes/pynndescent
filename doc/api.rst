@@ -12,6 +12,37 @@ PyNNDescent
 .. autoclass:: pynndescent.pynndescent_.PyNNDescentTransformer
    :members:
 
+Tuning dense graph construction
+-------------------------------
+
+Three parameters control how much work each NN-descent round does.
+``n_neighbors`` sets the output width. ``propagation_width`` determines which
+outgoing neighbours can contribute to the forward and reverse candidate
+lists. ``max_candidates`` caps each of the new and old lists after sampling.
+By default the propagation width follows ``n_neighbors``, and the candidate
+cap is the smaller of 60 and the propagation width.
+
+For a small output, a wider queue gives the algorithm more ways to reach
+nearby points. The extra entries are discarded before the index is stored.
+For a large output, a narrower queue lets the algorithm keep every improving
+result in the full heap while only the closest entries propagate. This can
+save work at some cost in recall. For example, with a dense matrix ``X``,
+
+.. code-block:: python
+
+   from pynndescent import NNDescent
+
+   small = NNDescent(
+       X, n_neighbors=15, propagation_width=22, max_candidates=22, random_state=42
+   )
+   large = NNDescent(
+       X, n_neighbors=100, propagation_width=50, max_candidates=30, random_state=42
+   )
+
+To measure the effect on your data, compare each build to one that omits
+``propagation_width`` while keeping ``max_candidates`` and ``random_state``
+fixed. The public ``neighbor_graph`` includes self in its first column.
+
 Out-of-core graph construction
 ------------------------------
 

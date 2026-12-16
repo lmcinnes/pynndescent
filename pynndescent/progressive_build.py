@@ -36,6 +36,7 @@ from pynndescent.kernels import (
     _four_sqeuclidean,
     alt_dot_from_dot,
     generate_graph_update_array_batched,
+    pack_candidates,
 )
 from pynndescent.quantized_search import (
     _code_statistics,
@@ -48,6 +49,7 @@ from pynndescent.utils import (
     apply_graph_update_array,
     apply_sorted_graph_update_array,
     build_candidates_owner,
+    candidate_order,
     deheap_sort,
     make_heap,
     prefetch_element,
@@ -332,35 +334,23 @@ def _prefetch_point(codes, weights, meta, q, lines, with_weights):
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes, weights,
-                            meta, lines, rows_per_thread, kernel):
-    block_size = new_block.shape[0]
-    max_new = new_block.shape[1]
+                            meta, lines, rows_per_thread, kernel, order):
+    row = np.empty(new_block.shape[1] + old_block.shape[1], dtype=np.int32)
     max_updates = update_array.shape[1]
     idx = 0
-    for r in range(rows_per_thread):
-        i = t * rows_per_thread + r
-        if i >= block_size or idx >= max_updates:
+    for r in range(t * rows_per_thread, min((t + 1) * rows_per_thread, len(order))):
+        if idx >= max_updates:
             break
-        # Row i's candidates are joined all-pairs: fetch them once up front.
-        for j in range(max_new):
-            q = new_block[i, j]
-            if q >= 0:
-                _prefetch_point(codes, weights, meta, q, lines, True)
-        for j in range(old_block.shape[1]):
-            q = old_block[i, j]
-            if q >= 0:
-                _prefetch_point(codes, weights, meta, q, lines, False)
-        for j in range(max_new):
+        i = order[r]
+        n_new, end = pack_candidates(new_block[i], old_block[i], row)
+        for j in range(end):
+            _prefetch_point(codes, weights, meta, row[j], lines, j < n_new)
+        for j in range(n_new):
             if idx >= max_updates:
                 break
-            p = new_block[i, j]
-            if p < 0:
-                continue
-            thresh_p = heap_d[p, 0]
-            idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, new_block[i],
+            p = row[j]
+            idx = _join_row(update_array, t, idx, max_updates, p, heap_d[p, 0], row[:end],
                             j + 1, heap_d, codes, weights, meta, kernel)
-            idx = _join_row(update_array, t, idx, max_updates, p, thresh_p, old_block[i], 0,
-                            heap_d, codes, weights, meta, kernel)
     return idx
 
 
@@ -395,24 +385,24 @@ def _join_leaves_thread(t, update_array, leaf_block, heap_d, codes, weights, met
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_candidates_sqeuclidean(update_array, n_updates_per_thread, new_block, old_block,
-                                 heap_d, codes, weights, meta, lines, n_threads):
-    rows_per_thread = new_block.shape[0] // n_threads + 1
+                                 heap_d, codes, weights, meta, lines, n_threads, order):
+    rows_per_thread = len(order) // n_threads + 1
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_candidates_thread(
             t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
-            rows_per_thread, 1,
+            rows_per_thread, 1, order,
         )
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _join_candidates_alternative_dot(update_array, n_updates_per_thread, new_block,
                                      old_block, heap_d, codes, weights, meta, lines,
-                                     n_threads):
-    rows_per_thread = new_block.shape[0] // n_threads + 1
+                                     n_threads, order):
+    rows_per_thread = len(order) // n_threads + 1
     for t in numba.prange(n_threads):
         n_updates_per_thread[t] = _join_candidates_thread(
             t, update_array, new_block, old_block, heap_d, codes, weights, meta, lines,
-            rows_per_thread, 2,
+            rows_per_thread, 2, order,
         )
 
 
@@ -503,6 +493,8 @@ def leaf_order(leaf_array, n):
                 seen[q] = 1
                 order[m] = q
                 m += 1
+                if m == n:
+                    return order
     for q in range(n):
         if not seen[q]:
             order[m] = q
@@ -542,7 +534,7 @@ def _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads):
 def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel, n_iters,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
-                           exact_iters=None, codes=None):
+                           exact_iters=None, codes=None, propagation_width=0):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
@@ -583,9 +575,9 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
 
     # NN-descent; workspace sized for the wider approximate heap
     block_size = 16384
-    n_blocks = n // block_size
-    per_thread = int((max_candidates**2 + max_candidates * (max_candidates - 1) / 2)
-                     * block_size / n_threads) + 1024
+    leaves = leaf_order(leaf_array, n)
+    rows = min(block_size, n) // n_threads + 1
+    per_thread = rows * (max_candidates * (3 * max_candidates - 1) // 2)
     updates = np.empty((n_threads, per_thread, 3), dtype=np.float32)
     if n_threads > 1:
         sorted_updates = np.empty((n_threads, 2 * per_thread, 3), dtype=np.float32)
@@ -596,8 +588,9 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     old_i = np.full((n, max_candidates), -1, dtype=np.int32)
     old_p = np.full((n, max_candidates), np.inf, dtype=np.float32)
     active = np.ones(n, dtype=np.uint8)
-    reverse_dst = np.empty(n * width, dtype=np.int32)
-    reverse_src = np.empty(n * width, dtype=np.int32)
+    degree = min(propagation_width or width, width)
+    reverse_dst = np.empty(n * degree, dtype=np.int32)
+    reverse_src = np.empty_like(reverse_dst)
     bucket_bounds = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
 
     if approx_iters is None:
@@ -611,7 +604,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             out_i = np.empty((n, k), dtype=np.int32)
             out_d = np.empty((n, k), dtype=np.float32)
             out_f = np.empty((n, k), dtype=np.uint8)
-            rescore(heap[0], heap[2], data, k, leaf_order(leaf_array, n), out_i, out_d,
+            rescore(heap[0], heap[2], data, k, leaves, out_i, out_d,
                     out_f, n_threads)
             heap = (out_i, out_d, out_f)
             approximate = False
@@ -626,18 +619,18 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             heap, max_candidates, rng_state, n_threads, new_i, new_p, old_i, old_p, active,
             reverse_dst, reverse_src, bucket_bounds,
             CANDIDATE_CAP_MULTIPLIER * max_candidates,
-            np.int64(it + 1) * np.int64(7919) + rng_state[0],
+            np.int64(it + 1) * np.int64(7919) + rng_state[0], propagation_width,
         )
+        order = candidate_order(active, leaves, it)
         c = 0
-        for b in range(n_blocks + 1):
-            s, e = b * block_size, min(n, (b + 1) * block_size)
+        for s in range(0, len(order), block_size):
+            block = order[s : s + block_size]
             if approximate:
-                join_candidates(updates, n_updates, new_c[s:e], old_c[s:e], heap[1], codes,
-                                weights, meta, lines, n_threads)
+                join_candidates(updates, n_updates, new_c, old_c, heap[1], codes,
+                                weights, meta, lines, n_threads, block)
             else:
-                generate_graph_update_array_batched(updates, n_updates, new_c[s:e],
-                                                    old_c[s:e], heap, data, kernel,
-                                                    n_threads)
+                generate_graph_update_array_batched(updates, n_updates, new_c, old_c,
+                                                    heap, data, kernel, n_threads, block)
             c += _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads)
         # Approximate update counts do not reflect exact convergence: only stop
         # early once on exact distances (converging on the codes just switches).
@@ -653,7 +646,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         out_i = np.empty((n, k), dtype=np.int32)
         out_d = np.empty((n, k), dtype=np.float32)
         out_f = np.empty((n, k), dtype=np.uint8)
-        rescore(heap[0], heap[2], data, k, leaf_order(leaf_array, n), out_i, out_d, out_f,
+        rescore(heap[0], heap[2], data, k, leaves, out_i, out_d, out_f,
                 n_threads)
         heap = (out_i, out_d, out_f)
     return deheap_sort(heap[0], heap[1])

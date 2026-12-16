@@ -162,6 +162,7 @@ or via pip:
    :caption: Background
 
    how_pynndescent_works
+   overlapping_leaders
    performance
    performance_0_7
 

@@ -843,6 +843,37 @@ def count_new_occurrences(current_indices, current_flags, n_threads, occurrences
                 occurrences[reverse_dst[k]] += 1
 
 
+@numba.njit(parallel=True, cache=True)
+def restrict_propagation(distances, flags, width):
+    """Restrict both forward and reverse proposals without shrinking the heap.
+
+    1 is new, 0 is already sampled, 2 is retained for output only. A dormant
+    edge promoted by exact rescoring must get a chance to propagate.
+    """
+    for i in numba.prange(len(flags)):
+        slots = np.argpartition(distances[i], width - 1)
+        for j in range(width):
+            k = slots[j]
+            if flags[i, k] == 2:
+                flags[i, k] = 1
+        for j in range(width, len(slots)):
+            flags[i, slots[j]] = 2
+
+
+@numba.njit(cache=True)
+def candidate_order(active, leaves, iteration):
+    """Visit active pivots in first-tree order for the busy middle joins."""
+    order = np.empty(len(active), dtype=np.int32)
+    count = 0
+    use_leaves = 1 <= iteration <= 2 and len(leaves) == len(active)
+    for j in range(len(active)):
+        i = leaves[j] if use_leaves else j
+        if active[i]:
+            order[count] = i
+            count += 1
+    return order[:count]
+
+
 @numba.njit(
     parallel=True,
     cache=True,
@@ -863,6 +894,7 @@ def build_candidates_owner(
     bucket_bounds,
     cap=0.0,
     seed=0,
+    propagation_width=0,
 ):
     """Owner-computes candidate construction with an active set.
 
@@ -881,7 +913,8 @@ def build_candidates_owner(
     be (-1, inf) and ``active`` all ones.
 
     ``reverse_dst`` and ``reverse_src`` need room for n_vertices * n_neighbors
-    entries; ``bucket_bounds`` has shape (n_threads, n_threads + 1).
+    entries, or n_vertices * propagation_width if restricting the outgoing
+    edges. ``bucket_bounds`` has shape (n_threads, n_threads + 1).
 
     With ``cap > 0`` each new-candidate occurrence is subject to
     :func:`_keep_candidate` (see ``CANDIDATE_CAP_MULTIPLIER``), hashed with
@@ -892,6 +925,8 @@ def build_candidates_owner(
     n_vertices = current_indices.shape[0]
     n_neighbors = current_indices.shape[1]
     block_size = n_vertices // n_threads + 1
+    if 0 < propagation_width < n_neighbors:
+        restrict_propagation(current_graph[1], current_flags, propagation_width)
     capped = cap > 0.0
     occurrences = np.zeros(n_vertices if capped else 1, dtype=np.int32)
     if capped:
@@ -1000,6 +1035,8 @@ def build_candidates_owner(
     for i in numba.prange(n_vertices):
         if active[i]:
             for j in range(n_neighbors):
+                if current_flags[i, j] != 1:
+                    continue
                 idx = current_indices[i, j]
                 for k in range(max_candidates):
                     if new_candidate_indices[i, k] == idx:

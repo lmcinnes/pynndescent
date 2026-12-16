@@ -183,6 +183,27 @@ def _join_row(
     return idx
 
 
+@numba.njit(inline="always")
+def pack_candidates(new, old, row):
+    """Stable new then old IDs. A new ID joins the entire suffix after it.
+
+    Reservoirs are heaps, so -1 holes can be anywhere. Keep the two parts
+    distinct even when an ID occurs in both (the join skips self pairs).
+    """
+    n_new = 0
+    for q in new:
+        if q >= 0:
+            row[n_new] = q
+            n_new += 1
+    end = n_new
+    if n_new:
+        for q in old:
+            if q >= 0:
+                row[end] = q
+                end += 1
+    return n_new, end
+
+
 @numba.njit(
     parallel=True,
     fastmath=True,
@@ -198,62 +219,30 @@ def generate_graph_update_array_batched(
     data,
     kernel,
     n_threads,
+    order=None,
 ):
-    """Batched equivalent of ``utils.generate_graph_update_array`` for kernels 1 and 2."""
+    """Join the specified pivots, or all rows of a contiguous block."""
     heap_distances = current_graph[1]
-    block_size = new_candidate_block.shape[0]
-    max_new_candidates = new_candidate_block.shape[1]
+    block_size = new_candidate_block.shape[0] if order is None else len(order)
+    width = new_candidate_block.shape[1] + old_candidate_block.shape[1]
     rows_per_thread = (block_size // n_threads) + 1
 
     for t in numba.prange(n_threads):
+        row = np.empty(width, dtype=np.int32)
         idx = 0
         max_updates = update_array.shape[1]
-
-        for r in range(rows_per_thread):
-            i = t * rows_per_thread + r
-            if i >= block_size or idx >= max_updates:
+        for r in range(t * rows_per_thread, min((t + 1) * rows_per_thread, block_size)):
+            if idx >= max_updates:
                 break
-
-            for j in range(max_new_candidates):
+            i = r if order is None else order[r]
+            n_new, end = pack_candidates(new_candidate_block[i], old_candidate_block[i], row)
+            for j in range(n_new):
                 if idx >= max_updates:
                     break
-
-                p = new_candidate_block[i, j]
-                if p < 0:
-                    continue
-
-                data_p = data[p]
-                dist_thresh_p = heap_distances[p, 0]
-
-                # new-new pairs start at j + 1 (and _join_row skips q == p) to
-                # avoid self-loops, matching the pairwise implementation
+                p = row[j]
                 idx = _join_row(
-                    update_array,
-                    t,
-                    idx,
-                    max_updates,
-                    p,
-                    data_p,
-                    dist_thresh_p,
-                    new_candidate_block[i],
-                    j + 1,
-                    heap_distances,
-                    data,
-                    kernel,
-                )
-                idx = _join_row(
-                    update_array,
-                    t,
-                    idx,
-                    max_updates,
-                    p,
-                    data_p,
-                    dist_thresh_p,
-                    old_candidate_block[i],
-                    0,
-                    heap_distances,
-                    data,
-                    kernel,
+                    update_array, t, idx, max_updates, p, data[p], heap_distances[p, 0],
+                    row[:end], j + 1, heap_distances, data, kernel,
                 )
 
         n_updates_per_thread[t] = idx
