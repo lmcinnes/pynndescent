@@ -267,11 +267,28 @@ def _clipped_column_ranges(data):
 # --------------------------------------------------------------------------
 
 
-@numba.njit(inline="always", fastmath=True)
-def _to_distance(kernel, d, meta, q):
+# The distance of an integer code sum is computed without fastmath, so every
+# join (tiled or not) rounds it the same way; with fastmath LLVM may reorder it
+# differently in each context, and the heaps then differ by ulps. fastmath is
+# set explicitly: numba otherwise inherits it from the (fastmath) caller that
+# first compiles the function, so the cached code depends on that caller.
+@numba.njit(cache=True, fastmath=False)
+def _sq8_sqeuclidean(off, sc, s, norm_q):
+    return (off + sc * np.float32(s)) + norm_q
+
+
+@numba.njit(cache=True, fastmath=False)
+def _sq8_alt_dot(off, sc, s):
+    return alt_dot_from_dot(np.float32(1.0) - (off + sc * np.float32(s)))
+
+
+@numba.njit(inline="always")
+def _to_distance(kernel, off, sc, s, meta, q):
     if kernel == KERNEL_SQEUCLIDEAN:
-        return d + meta[q, 0]
-    return alt_dot_from_dot(np.float32(1.0) - d)
+        return _sq8_sqeuclidean(off, sc, s, meta[q, 0])
+    return _sq8_alt_dot(off, sc, s)
+
+
 
 
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
@@ -303,10 +320,10 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
             q2 = cands[k + 2]
             q3 = cands[k + 3]
             s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-            d0 = _to_distance(kernel, off + sc * np.float32(s0), meta, q0)
-            d1 = _to_distance(kernel, off + sc * np.float32(s1), meta, q1)
-            d2 = _to_distance(kernel, off + sc * np.float32(s2), meta, q2)
-            d3 = _to_distance(kernel, off + sc * np.float32(s3), meta, q3)
+            d0 = _to_distance(kernel, off, sc, s0, meta, q0)
+            d1 = _to_distance(kernel, off, sc, s1, meta, q1)
+            d2 = _to_distance(kernel, off, sc, s2, meta, q2)
+            d3 = _to_distance(kernel, off, sc, s3, meta, q3)
             idx = _emit(update_array, t, idx, p, q0, d0, thresh_p, heap_d)
             idx = _emit(update_array, t, idx, p, q1, d1, thresh_p, heap_d)
             idx = _emit(update_array, t, idx, p, q2, d2, thresh_p, heap_d)
@@ -316,7 +333,7 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
             q = cands[k]
             if q >= 0 and q != p:
                 s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off + sc * np.float32(s), meta, q)
+                d = _to_distance(kernel, off, sc, s, meta, q)
                 idx = _emit(update_array, t, idx, p, q, d, thresh_p, heap_d)
             k += 1
     return idx
@@ -469,10 +486,10 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
                 q2 = row[k + 2]
                 q3 = row[k + 3]
                 s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-                d0 = _to_distance(kernel, off + sc * np.float32(s0), meta, q0)
-                d1 = _to_distance(kernel, off + sc * np.float32(s1), meta, q1)
-                d2 = _to_distance(kernel, off + sc * np.float32(s2), meta, q2)
-                d3 = _to_distance(kernel, off + sc * np.float32(s3), meta, q3)
+                d0 = _to_distance(kernel, off, sc, s0, meta, q0)
+                d1 = _to_distance(kernel, off, sc, s1, meta, q1)
+                d2 = _to_distance(kernel, off, sc, s2, meta, q2)
+                d3 = _to_distance(kernel, off, sc, s3, meta, q3)
                 _push_both(indices, distances, flags, p, q0, d0)
                 _push_both(indices, distances, flags, p, q1, d1)
                 _push_both(indices, distances, flags, p, q2, d2)
@@ -481,7 +498,7 @@ def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, line
             else:
                 q = row[k]
                 s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off + sc * np.float32(s), meta, q)
+                d = _to_distance(kernel, off, sc, s, meta, q)
                 _push_both(indices, distances, flags, p, q, d)
                 k += 1
 
