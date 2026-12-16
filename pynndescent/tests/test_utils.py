@@ -896,6 +896,30 @@ def test_build_candidates_owner_matches_reference_sets(n_threads):
 	np.testing.assert_array_equal(graph[2], expected_flags)
 
 
+@pytest.mark.parametrize("n_threads", [1, 3])
+def test_build_candidates_owner_single_pass_retires_every_edge(n_threads):
+	"""Single pass samples the same candidate sets (given room) and clears
+	every flag, keeping every heap entry."""
+	rs = np.random.RandomState(20 + n_threads)
+	n, k = 26, 5
+	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=0.4)
+	exp_new, exp_old = _reference_candidates(indices, flags)
+	graph = (indices.copy(), distances.copy(), flags.copy())
+	ws = _owner_workspace(n, 2 * n, k, n_threads)
+	new_c, old_c = U.build_candidates_owner(
+		graph, 2 * n, _new_state(2), n_threads,
+		ws["new_idx"], ws["new_pri"], ws["old_idx"], ws["old_pri"],
+		ws["active"], ws["reverse_dst"], ws["reverse_src"], ws["bounds"],
+		0.0, 0, True,
+	)
+	for v in range(n):
+		assert _row_set(new_c[v]) == exp_new[v]
+		if exp_new[v]:
+			assert _row_set(old_c[v]) == exp_old[v]
+	assert not graph[2].any()
+	np.testing.assert_array_equal(graph[0], indices)
+
+
 def test_build_candidates_owner_workspace_reuse_across_calls():
 	"""Check build candidates owner workspace reuse across calls."""
 	rs = np.random.RandomState(5)

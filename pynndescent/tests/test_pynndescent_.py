@@ -2398,6 +2398,65 @@ def test_progressive_build_validation():
         NNDescent(_clustered(200, 300), n_neighbors=5, progressive_build="yes")
 
 
+def test_handoff_promotions_counts_membership_changes():
+    from pynndescent.kernels import KERNEL_SQEUCLIDEAN
+    from pynndescent.progressive_build import handoff_promotions
+
+    data = np.array([[0.0], [1.0], [4.0], [5.0], [2.0]], dtype=np.float32)
+    # Only row 0 is full. Approximate ties prefer 1 and 2; the exact top two
+    # are 1 and 4, so one of the two spare slots is promoted.
+    indices = np.full((5, 4), -1, dtype=np.int32)
+    indices[0] = [3, 2, 4, 1]
+    distances = np.full((5, 4), np.inf, dtype=np.float32)
+    distances[0] = 1.0
+    heap = (indices, distances, np.zeros((5, 4), dtype=np.uint8))
+    assert handoff_promotions(heap, data, 2, KERNEL_SQEUCLIDEAN) == 0.5
+    assert handoff_promotions(heap, data, 4, KERNEL_SQEUCLIDEAN) is None
+    indices[0, 0] = -1
+    assert handoff_promotions(heap, data, 2, KERNEL_SQEUCLIDEAN) is None
+
+
+def test_handoff_switch_and_finish_rules():
+    from pynndescent.progressive_build import _finish_early, _switch_sq8
+
+    assert _switch_sq8([80, 40], 100, 0.25)
+    assert not _switch_sq8([80, 40], 100, 0.24)
+    assert not _switch_sq8([80, 40], 100, None)
+    assert not _switch_sq8([80, 90], 100, 0.8)  # growing frontier
+    assert not _switch_sq8([120, 100], 100, 0.8)  # more insertions than slots
+    assert not _finish_early([700, 600, 201], 2, 1200, True)
+    assert _finish_early([700, 600, 200], 2, 1200, True)
+    assert not _finish_early([700, 600, 1], 2, 1200, False)
+    assert not _finish_early([700, 600, 1], 3, 1200, True)
+    assert not _finish_early([600, 700, 1], 2, 1200, True)
+
+
+@pytest.mark.parametrize("options", [
+    dict(adaptive_handoff=True), dict(initial_single_pass_rounds=2),
+])
+def test_progressive_build_schedules_keep_recall(options):
+    data = _clustered(3000, 64)
+    k = 15
+    true_ind = NearestNeighbors(n_neighbors=k).fit(data).kneighbors(data)[1]
+
+    def recall(index):
+        ind = index.neighbor_graph[0]
+        return np.mean([np.intersect1d(a, b).shape[0] / k for a, b in zip(ind, true_ind)])
+
+    base = NNDescent(data, n_neighbors=k, random_state=1, progressive_build=True)
+    index = NNDescent(data, n_neighbors=k, random_state=1, progressive_build=True, **options)
+    assert index._build_stats["initial_single_pass_rounds"] == 2
+    assert recall(index) >= recall(base) - 0.01
+
+
+def test_progressive_schedule_validation():
+    with pytest.raises(ValueError, match="initial_single_pass_rounds"):
+        NNDescent(_clustered(200, 30), n_neighbors=5, initial_single_pass_rounds=-1)
+    with pytest.raises(ValueError, match="adaptive_handoff"):
+        NNDescent(_clustered(200, 30), n_neighbors=5, adaptive_handoff=True,
+                  initial_single_pass_rounds=2)
+
+
 def test_projected_trees_for_wide_data(monkeypatch):
     import pynndescent.pynndescent_ as pynnd
 

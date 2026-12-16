@@ -863,6 +863,7 @@ def build_candidates_owner(
     bucket_bounds,
     cap=0.0,
     seed=0,
+    single_pass=False,
 ):
     """Owner-computes candidate construction with an active set.
 
@@ -886,6 +887,13 @@ def build_candidates_owner(
     With ``cap > 0`` each new-candidate occurrence is subject to
     :func:`_keep_candidate` (see ``CANDIDATE_CAP_MULTIPLIER``), hashed with
     ``seed``, which callers should vary between iterations.
+
+    With ``single_pass`` (from lmcinnes/rinnd#10) every new edge gets this one
+    round as a new candidate: afterwards all flags are cleared, rather than
+    only those of the sampled edges, so missed edges are not retried. A
+    reverse offer takes priority ``(1 - u) / 2`` from its edge's forward draw
+    ``u`` (smaller wins), so an edge with a weak forward offer gets a strong
+    reverse one; this favours points that few others nominate.
     """
     current_indices = current_graph[0]
     current_flags = current_graph[2]
@@ -894,6 +902,9 @@ def build_candidates_owner(
     block_size = n_vertices // n_threads + 1
     capped = cap > 0.0
     occurrences = np.zeros(n_vertices if capped else 1, dtype=np.int32)
+    # reverse offers' priorities, carried through the buckets in single-pass mode
+    reverse_priority = np.empty(n_vertices * n_neighbors if single_pass else 1,
+                                dtype=np.float32)
     if capped:
         count_new_occurrences(
             current_indices, current_flags, n_threads, occurrences, reverse_dst,
@@ -972,12 +983,15 @@ def build_candidates_owner(
                     idx = current_indices[i, j]
                     if idx < 0 or current_flags[i, j] != want_flag:
                         continue
+                    forward = np.float32(0.0)
+                    if single_pass:
+                        forward = tau_rand(local_rng_state)
                     if phase == 1:
                         if active[i]:
-                            d = tau_rand(local_rng_state)
+                            d = forward if single_pass else tau_rand(local_rng_state)
                             _push_candidate(cand_pri, cand_idx, i, d, idx)
                     elif not capped or _keep_candidate(i, idx, occurrences, cap, seed):
-                        d = tau_rand(local_rng_state)
+                        d = forward if single_pass else tau_rand(local_rng_state)
                         _push_candidate(cand_pri, cand_idx, i, d, idx)
                     if phase == 0 and capped and not _keep_candidate(
                         idx, i, occurrences, cap, seed
@@ -986,12 +1000,17 @@ def build_candidates_owner(
                     if phase == 0 or active[idx]:
                         owner = idx // block_size
                         if owner == t:
-                            d = tau_rand(local_rng_state)
+                            if single_pass:
+                                d = (np.float32(1.0) - forward) * np.float32(0.5)
+                            else:
+                                d = tau_rand(local_rng_state)
                             _push_candidate(cand_pri, cand_idx, idx, d, i)
                         else:
                             k = cursor[owner]
                             reverse_dst[k] = idx
                             reverse_src[k] = i
+                            if single_pass:
+                                reverse_priority[k] = (np.float32(1.0) - forward) * np.float32(0.5)
                             cursor[owner] = k + 1
 
         # 4. each owner drains the buckets addressed to it, in producer order
@@ -1000,7 +1019,10 @@ def build_candidates_owner(
             for t in range(n_threads):
                 end = bucket_bounds[t, b + 1]
                 for k in range(bucket_bounds[t, b], end):
-                    d = tau_rand(local_rng_state)
+                    if single_pass:
+                        d = reverse_priority[k]
+                    else:
+                        d = tau_rand(local_rng_state)
                     _push_candidate(cand_pri, cand_idx, reverse_dst[k], d, reverse_src[k])
 
         if phase == 0:
@@ -1012,6 +1034,11 @@ def build_candidates_owner(
                 active[i] = has_new
 
     for i in numba.prange(n_vertices):
+        if single_pass:
+            # every new edge has had its round
+            for j in range(n_neighbors):
+                current_flags[i, j] = 0
+            continue
         if active[i]:
             for j in range(n_neighbors):
                 idx = current_indices[i, j]

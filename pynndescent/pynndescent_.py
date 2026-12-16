@@ -637,6 +637,7 @@ DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
+    adaptive_handoff=False, initial_single_pass_rounds=0, stats=None,
 ):
     """NN-descent with the fastest available kernels.
 
@@ -661,6 +662,8 @@ def run_nn_descent(
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
             leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
+            adaptive_handoff=adaptive_handoff,
+            initial_single_pass_rounds=initial_single_pass_rounds, stats=stats,
         )
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
@@ -1296,6 +1299,19 @@ class NNDescent:
         forest is built on the full-dimensional codes rather than a random
         projection.
 
+    adaptive_handoff: bool (optional, default=False)
+        Experimental. For progressive builds below 512 features with at least
+        three iterations: sample new candidates once each in the first two
+        rounds (see ``initial_single_pass_rounds``), then switch to float32
+        early if exact rescoring of a sample of neighbour lists shows the
+        codes have done their job, and stop the float32 refinement once a
+        round's insertions fall to a sixth of the graph's edges.
+
+    initial_single_pass_rounds: int (optional, default=0)
+        Experimental. In the first this many NN-descent rounds every new
+        neighbour gets one round as a candidate; missed ones are not retried.
+        Reverse candidates are favoured for points few others nominate.
+
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
         batches of queries on multicore machines, but results in performance degradation
@@ -1357,6 +1373,8 @@ class NNDescent:
         quantization_dims=None,
         progressive_build="auto",
         tree_codes="auto",
+        adaptive_handoff=False,
+        initial_single_pass_rounds=0,
     ):
 
         if n_neighbors < 1:
@@ -1454,6 +1472,20 @@ class NNDescent:
                 f"progressive_build must be 'auto', True or False, got {progressive_build!r}"
             )
         self.progressive_build = progressive_build
+        if int(initial_single_pass_rounds) != initial_single_pass_rounds or initial_single_pass_rounds < 0:
+            raise ValueError(
+                "initial_single_pass_rounds must be a non-negative integer, got "
+                f"{initial_single_pass_rounds!r}"
+            )
+        if adaptive_handoff and initial_single_pass_rounds:
+            raise ValueError(
+                "adaptive_handoff chooses its own single-pass rounds; leave "
+                "initial_single_pass_rounds at 0"
+            )
+        self.adaptive_handoff = bool(adaptive_handoff)
+        self.initial_single_pass_rounds = int(initial_single_pass_rounds)
+        # Schedule of a progressive build (see progressive_build.progressive_nn_descent)
+        self._build_stats = {}
         if tree_codes not in ("auto", True, False):
             raise ValueError(
                 f"tree_codes must be 'auto', True or False, got {tree_codes!r}"
@@ -1659,6 +1691,9 @@ class NNDescent:
                 verbose=verbose,
                 progressive=self.progressive_build,
                 codes=getattr(self, "_tree_codes", None),
+                adaptive_handoff=self.adaptive_handoff,
+                initial_single_pass_rounds=self.initial_single_pass_rounds,
+                stats=self._build_stats,
             )
             if hasattr(self, "_tree_codes"):
                 del self._tree_codes
