@@ -2425,25 +2425,6 @@ def test_single_pass_rounds_keep_recall():
     assert recall(index) >= recall(base) - 0.01
 
 
-@pytest.mark.parametrize("progressive_build", [False, True])
-@pytest.mark.parametrize("cap", [1.5, None])
-def test_degree_weighting_keeps_recall(progressive_build, cap):
-    data = _clustered(3000, 128)
-    k = 15
-    true_ind = NearestNeighbors(n_neighbors=k).fit(data).kneighbors(data)[1]
-
-    def recall(index):
-        ind = index.neighbor_graph[0]
-        return np.mean([np.intersect1d(a, b).shape[0] / k for a, b in zip(ind, true_ind)])
-
-    base = NNDescent(data, n_neighbors=k, random_state=1, progressive_build=progressive_build)
-    index = NNDescent(data, n_neighbors=k, random_state=1, progressive_build=progressive_build,
-                      degree_weighting=True, candidate_cap_multiplier=cap)
-    assert recall(index) >= recall(base) - 0.01
-    with pytest.raises(ValueError, match="candidate_cap_multiplier"):
-        NNDescent(data[:100], n_neighbors=5, candidate_cap_multiplier=0)
-
-
 def test_projected_trees_for_wide_data(monkeypatch):
     import pynndescent.pynndescent_ as pynnd
 

@@ -788,106 +788,6 @@ def _keep_candidate(a, b, occurrences, cap, seed):
     return u * occ < cap
 
 
-# Degree weighting (lmcinnes/rinnd#10): each round, estimate in-degrees from
-# one heap row in every 2**DEGREE_SAMPLE_BITS (at a rotating offset) and give
-# a candidate the sampling priority draw * (2 + count) (smaller wins), so
-# points that few others list get more chances to join local joins. In rounds
-# DEGREE_FILTER_ROUNDS an old candidate is also dropped from a vertex's join
-# when its own new candidates largely cover the vertex's new candidates
-# (see prune_old_candidates).
-DEGREE_SAMPLE_BITS = 3
-DEGREE_FILTER_ROUNDS = (2, 3)
-# 56 sketch bins and the popcount in the top byte of one uint64
-SKETCH_BINS = 56
-# Drop when the sketches overlap by this many quarter bits beyond chance.
-SKETCH_EXCESS_QUARTER_BITS = 12
-
-
-@numba.njit(inline="always")
-def _mix32(x):
-    x = np.uint32(x)
-    return np.uint32((x ^ (x >> np.uint32(16))) * np.uint32(0x9E3779B1))
-
-
-@numba.njit(cache=True)
-def sample_in_degree_counts(indices, round_number, counts):
-    """counts[q]: how many sampled heap rows list q (saturating at 255)."""
-    n, width = indices.shape
-    counts[:] = 0
-    bits = DEGREE_SAMPLE_BITS
-    salt = np.uint32(np.uint32(round_number) * np.uint32(0x85EBCA6B))
-    for block in range((n + (1 << bits) - 1) >> bits):
-        h = np.uint32((np.uint32(block) ^ salt) * np.uint32(0x9E3779B1))
-        row = (block << bits) + np.int64(h >> np.uint32(32 - bits))
-        if row >= n:
-            continue
-        for j in range(width):
-            q = indices[row, j]
-            if q >= 0 and counts[q] < 255:
-                counts[q] += 1
-
-
-@numba.njit(inline="always")
-def _sketch_bit(v):
-    return np.uint64(1) << np.uint64(
-        (np.uint64(_mix32(v)) * np.uint64(SKETCH_BINS)) >> np.uint64(32)
-    )
-
-
-@numba.njit(parallel=True, cache=True)
-def prune_old_candidates(new_candidates, old_candidates, sketches):
-    """Drop old candidates q of vertex h that are new candidates of h, or
-    whose new candidates cover h's beyond chance (a 56-bin sketch overlap,
-    corrected for the expected overlap of random sets): joining q with h's
-    new candidates would mostly repeat pairs q's own join makes. Kept entries
-    move to the front of each old list, in order."""
-    n, width = new_candidates.shape
-    low = (np.uint64(1) << np.uint64(SKETCH_BINS)) - np.uint64(1)
-    for h in numba.prange(n):
-        bits = np.uint64(0)
-        for j in range(width):
-            v = new_candidates[h, j]
-            if v >= 0:
-                bits |= _sketch_bit(v)
-        count = np.uint64(0)
-        x = bits
-        while x:
-            x &= x - np.uint64(1)
-            count += np.uint64(1)
-        sketches[h] = bits | (count << np.uint64(SKETCH_BINS))
-    threshold = np.uint64(SKETCH_EXCESS_QUARTER_BITS * (SKETCH_BINS // 4))
-    for h in numba.prange(n):
-        context = sketches[h] & low
-        count = sketches[h] >> np.uint64(SKETCH_BINS)
-        if count == 0:
-            continue
-        kept = 0
-        for j in range(old_candidates.shape[1]):
-            q = old_candidates[h, j]
-            if q < 0:
-                continue
-            packed = sketches[q]
-            x = context & packed & low
-            overlap = np.uint64(0)
-            while x:
-                x &= x - np.uint64(1)
-                overlap += np.uint64(1)
-            covered = overlap * np.uint64(SKETCH_BINS) >= threshold + count * (
-                packed >> np.uint64(SKETCH_BINS)
-            )
-            duplicate = False
-            if context & _sketch_bit(q):
-                for t in range(width):
-                    if new_candidates[h, t] == q:
-                        duplicate = True
-                        break
-            if not (covered or duplicate):
-                old_candidates[h, kept] = q
-                kept += 1
-        for j in range(kept, old_candidates.shape[1]):
-            old_candidates[h, j] = -1
-
-
 @numba.njit(parallel=True, locals={"idx": numba.types.int64, "owner": numba.types.int64})
 def count_new_occurrences(current_indices, current_flags, n_threads, occurrences,
                           reverse_dst, bucket_bounds):
@@ -964,7 +864,6 @@ def build_candidates_owner(
     cap=0.0,
     seed=0,
     single_pass=False,
-    degree_counts=None,
 ):
     """Owner-computes candidate construction with an active set.
 
@@ -995,10 +894,6 @@ def build_candidates_owner(
     reverse offer takes priority ``(1 - u) / 2`` from its edge's forward draw
     ``u`` (smaller wins), so an edge with a weak forward offer gets a strong
     reverse one; this favours points that few others nominate.
-
-    With ``degree_counts`` (see :func:`sample_in_degree_counts`) a candidate
-    c's priority is scaled by ``2 + degree_counts[c]``, favouring points with
-    few incoming edges.
     """
     current_indices = current_graph[0]
     current_flags = current_graph[2]
@@ -1006,7 +901,6 @@ def build_candidates_owner(
     n_neighbors = current_indices.shape[1]
     block_size = n_vertices // n_threads + 1
     capped = cap > 0.0
-    weighted = degree_counts is not None
     occurrences = np.zeros(n_vertices if capped else 1, dtype=np.int32)
     # reverse offers' priorities, carried through the buckets in single-pass mode
     reverse_priority = np.empty(n_vertices * n_neighbors if single_pass else 1,
@@ -1095,13 +989,9 @@ def build_candidates_owner(
                     if phase == 1:
                         if active[i]:
                             d = forward if single_pass else tau_rand(local_rng_state)
-                            if weighted:
-                                d *= np.float32(2.0) + np.float32(degree_counts[idx])
                             _push_candidate(cand_pri, cand_idx, i, d, idx)
                     elif not capped or _keep_candidate(i, idx, occurrences, cap, seed):
                         d = forward if single_pass else tau_rand(local_rng_state)
-                        if weighted:
-                            d *= np.float32(2.0) + np.float32(degree_counts[idx])
                         _push_candidate(cand_pri, cand_idx, i, d, idx)
                     if phase == 0 and capped and not _keep_candidate(
                         idx, i, occurrences, cap, seed
@@ -1114,8 +1004,6 @@ def build_candidates_owner(
                                 d = (np.float32(1.0) - forward) * np.float32(0.5)
                             else:
                                 d = tau_rand(local_rng_state)
-                            if weighted:
-                                d *= np.float32(2.0) + np.float32(degree_counts[i])
                             _push_candidate(cand_pri, cand_idx, idx, d, i)
                         else:
                             k = cursor[owner]
@@ -1135,8 +1023,6 @@ def build_candidates_owner(
                         d = reverse_priority[k]
                     else:
                         d = tau_rand(local_rng_state)
-                    if weighted:
-                        d *= np.float32(2.0) + np.float32(degree_counts[reverse_src[k]])
                     _push_candidate(cand_pri, cand_idx, reverse_dst[k], d, reverse_src[k])
 
         if phase == 0:

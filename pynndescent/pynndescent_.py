@@ -62,9 +62,6 @@ from pynndescent.utils import (
     sparse_initalize_heap_from_graph_indices,
     EMPTY_GRAPH,
     CANDIDATE_CAP_MULTIPLIER,
-    DEGREE_FILTER_ROUNDS,
-    prune_old_candidates,
-    sample_in_degree_counts,
 )
 
 from pynndescent.kernels import (
@@ -441,8 +438,6 @@ def nn_descent_internal(
     delta=0.001,
     verbose=False,
     kernel=0,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER,
-    degree_weighting=False,
 ):
     n_vertices = data.shape[0]
     block_size = 16384
@@ -484,34 +479,27 @@ def nn_descent_internal(
     reverse_dst = np.empty(n_vertices * n_neighbors, dtype=np.int32)
     reverse_src = np.empty(n_vertices * n_neighbors, dtype=np.int32)
     bucket_bounds = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
-    cap = cap_multiplier * max_candidates
-    degree_counts = np.zeros(n_vertices if degree_weighting else 1, dtype=np.uint8)
-    sketches = np.empty(n_vertices if degree_weighting else 1, dtype=np.uint64)
 
     for n in range(n_iters):
         if verbose:
             print("\t", n + 1, " / ", n_iters)
 
-        seed = np.int64(n + 1) * np.int64(7919) + rng_state[0]
-        if degree_weighting:
-            sample_in_degree_counts(current_graph[0], n + 1, degree_counts)
-            new_candidate_neighbors, old_candidate_neighbors = build_candidates_owner(
-                current_graph, max_candidates, rng_state, n_threads,
-                new_candidate_indices, new_candidate_priority, old_candidate_indices,
-                old_candidate_priority, active, reverse_dst, reverse_src, bucket_bounds,
-                cap, seed, False, degree_counts,
-            )
-            if n + 1 >= DEGREE_FILTER_ROUNDS[0] and n + 1 <= DEGREE_FILTER_ROUNDS[1]:
-                prune_old_candidates(
-                    new_candidate_neighbors, old_candidate_neighbors, sketches
-                )
-        else:
-            new_candidate_neighbors, old_candidate_neighbors = build_candidates_owner(
-                current_graph, max_candidates, rng_state, n_threads,
-                new_candidate_indices, new_candidate_priority, old_candidate_indices,
-                old_candidate_priority, active, reverse_dst, reverse_src, bucket_bounds,
-                cap, seed,
-            )
+        new_candidate_neighbors, old_candidate_neighbors = build_candidates_owner(
+            current_graph,
+            max_candidates,
+            rng_state,
+            n_threads,
+            new_candidate_indices,
+            new_candidate_priority,
+            old_candidate_indices,
+            old_candidate_priority,
+            active,
+            reverse_dst,
+            reverse_src,
+            bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(n + 1) * np.int64(7919) + rng_state[0],
+        )
 
         c = process_candidates(
             data,
@@ -550,13 +538,11 @@ def nn_descent(
     low_memory=True,
     verbose=False,
     kernel=0,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER,
-    degree_weighting=False,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
         init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
-        numba.get_num_threads(), cap_multiplier, degree_weighting,
+        numba.get_num_threads(),
     )
 
 
@@ -565,7 +551,6 @@ def nn_descent(
 def nn_descent_with_threads(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER, degree_weighting=False,
 ):
     if init_graph[0].shape[0] == 1:  # EMPTY_GRAPH
         current_graph = make_heap(data.shape[0], n_neighbors)
@@ -594,8 +579,6 @@ def nn_descent_with_threads(
         delta=delta,
         verbose=verbose,
         kernel=kernel,
-        cap_multiplier=cap_multiplier,
-        degree_weighting=degree_weighting,
     )
 
     return deheap_sort(current_graph[0], current_graph[1])
@@ -606,12 +589,11 @@ def nn_descent_with_threads(
 def nn_descent_squared_euclidean(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER, degree_weighting=False,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.squared_euclidean,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads, cap_multiplier, degree_weighting,
+        kernel, n_threads,
     )
 
 
@@ -619,12 +601,11 @@ def nn_descent_squared_euclidean(
 def nn_descent_alternative_dot(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER, degree_weighting=False,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.alternative_dot,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads, cap_multiplier, degree_weighting,
+        kernel, n_threads,
     )
 
 
@@ -632,12 +613,11 @@ def nn_descent_alternative_dot(
 def nn_descent_proxy_inner_product(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER, degree_weighting=False,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.proxy_inner_product,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads, cap_multiplier, degree_weighting,
+        kernel, n_threads,
     )
 
 
@@ -645,13 +625,11 @@ def nn_descent_proxy_inner_product(
 def nn_descent_alternative_inner_product(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
-    cap_multiplier=CANDIDATE_CAP_MULTIPLIER, degree_weighting=False,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates,
         pynnd_dist.alternative_inner_product, n_iters, delta, init_graph,
-        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, cap_multiplier,
-        degree_weighting,
+        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
     )
 
 
@@ -663,7 +641,6 @@ def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
     rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
     initial_single_pass_rounds=None, stats=None, progressive_min_dimension=MIN_DIMENSION,
-    degree_weighting=False, candidate_cap_multiplier=CANDIDATE_CAP_MULTIPLIER,
 ):
     """NN-descent with the fastest available kernels.
 
@@ -696,10 +673,7 @@ def run_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
             leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
             initial_single_pass_rounds=initial_single_pass_rounds, stats=stats,
-            degree_weighting=degree_weighting,
-            candidate_cap_multiplier=candidate_cap_multiplier,
         )
-    cap = 0.0 if candidate_cap_multiplier is None else float(candidate_cap_multiplier)
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
     elif kernel == KERNEL_ALT_DOT:
@@ -711,13 +685,11 @@ def run_nn_descent(
     else:
         return nn_descent(
             data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
-            init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel, cap,
-            bool(degree_weighting),
+            init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
         )
     return cached_nn_descent(
         data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
         rp_tree_init, leaf_array, low_memory, verbose, kernel, numba.get_num_threads(),
-        cap, bool(degree_weighting),
     )
 
 
@@ -1349,18 +1321,6 @@ class NNDescent:
         two rounds below 512 features (with at least three iterations) and
         none otherwise; ``0`` keeps ordinary sampling throughout.
 
-    degree_weighting: bool (optional, default=False)
-        Experimental. Favour candidate neighbours with few incoming edges
-        (estimated from a sample of the graph each round) when sampling the
-        candidates of each NN-descent round, and in rounds two and three skip
-        old candidates whose own candidates largely repeat a point's new ones.
-
-    candidate_cap_multiplier: float or None (optional, default=1.5)
-        Points that could become new candidates of more than this many times
-        ``max_candidates`` points in a round are sampled less often (their
-        local joins would mostly repeat pairs joined elsewhere). ``None``
-        disables the cap.
-
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
         batches of queries on multicore machines, but results in performance degradation
@@ -1423,8 +1383,6 @@ class NNDescent:
         progressive_build="auto",
         tree_codes="auto",
         initial_single_pass_rounds=None,
-        degree_weighting=False,
-        candidate_cap_multiplier=CANDIDATE_CAP_MULTIPLIER,
     ):
 
         if n_neighbors < 1:
@@ -1535,13 +1493,6 @@ class NNDescent:
         self.initial_single_pass_rounds = (
             None if initial_single_pass_rounds is None else int(initial_single_pass_rounds)
         )
-        if candidate_cap_multiplier is not None and not candidate_cap_multiplier > 0:
-            raise ValueError(
-                "candidate_cap_multiplier must be None or positive, got "
-                f"{candidate_cap_multiplier!r}"
-            )
-        self.degree_weighting = bool(degree_weighting)
-        self.candidate_cap_multiplier = candidate_cap_multiplier
         # Schedule of a progressive build (see progressive_build.progressive_nn_descent)
         self._build_stats = {}
         if tree_codes not in ("auto", True, False):
@@ -1752,8 +1703,6 @@ class NNDescent:
                 initial_single_pass_rounds=self.initial_single_pass_rounds,
                 stats=self._build_stats,
                 progressive_min_dimension=self._progressive_min_dimension(),
-                degree_weighting=self.degree_weighting,
-                candidate_cap_multiplier=self.candidate_cap_multiplier,
             )
             if hasattr(self, "_tree_codes"):
                 del self._tree_codes
