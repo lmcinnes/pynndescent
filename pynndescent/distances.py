@@ -84,6 +84,54 @@ def squared_euclidean(x, y):
     return result
 
 
+@numba.njit(fastmath=False)
+def nan_euclidean(x, y):
+    r"""Euclidean distance ignoring missing (NaN) coordinates.
+
+    Scales the squared Euclidean distance over coordinates present in both
+    vectors by the ratio of total features to present pairs, matching
+    ``sklearn.metrics.pairwise.nan_euclidean_distances``.
+
+    .. math::
+        D(x, y) = \sqrt{\frac{d}{|\mathcal{P}|} \sum_{i \in \mathcal{P}} (x_i - y_i)^2}
+
+    Returns ``np.nan`` if no coordinates are present in both vectors.
+    """
+    result = 0.0
+    present = 0
+    dim = x.shape[0]
+    for i in range(dim):
+        if not (np.isnan(x[i]) or np.isnan(y[i])):
+            diff = x[i] - y[i]
+            result += diff * diff
+            present += 1
+
+    if present == 0:
+        return np.nan
+    return np.sqrt((dim / present) * result)
+
+
+@numba.njit(fastmath=False, cache=True)
+def nan_squared_euclidean(x, y):
+    r"""Squared Euclidean distance ignoring missing (NaN) coordinates.
+
+    Returns ``np.inf`` when no coordinates are present in both vectors so
+    incomparable pairs are not admitted into neighbor heaps.
+    """
+    result = 0.0
+    present = 0
+    dim = x.shape[0]
+    for i in range(dim):
+        if not (np.isnan(x[i]) or np.isnan(y[i])):
+            diff = x[i] - y[i]
+            result += diff * diff
+            present += 1
+
+    if present == 0:
+        return np.inf
+    return (dim / present) * result
+
+
 @numba.njit(fastmath=True)
 def standardised_euclidean(x, y, sigma=_mock_ones):
     r"""Euclidean distance standardised against a vector of standard
@@ -2247,6 +2295,7 @@ named_distances = {
     "euclidean": euclidean,
     "l2": euclidean,
     "sqeuclidean": squared_euclidean,
+    "nan_euclidean": nan_euclidean,
     "manhattan": manhattan,
     "taxicab": manhattan,
     "l1": manhattan,
@@ -2313,6 +2362,7 @@ named_distances = {
 fast_distance_alternatives = {
     "euclidean": {"dist": squared_euclidean, "correction": np.sqrt},
     "l2": {"dist": squared_euclidean, "correction": np.sqrt},
+    "nan_euclidean": {"dist": nan_squared_euclidean, "correction": np.sqrt},
     "cosine": {"dist": alternative_cosine, "correction": correct_alternative_cosine},
     "dot": {"dist": alternative_dot, "correction": correct_alternative_cosine},
     "inner_product": {
