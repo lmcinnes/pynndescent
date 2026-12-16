@@ -46,6 +46,7 @@ from pynndescent.utils import (
     deheap_sort,
     new_build_candidates,
     build_candidates_owner,
+    leaf_tree_ranges,
     ts,
     simple_heap_push,
     checked_flagged_heap_push,
@@ -228,7 +229,51 @@ def generate_leaf_updates(
     parallel=True,
     fastmath=True,
 )
+def init_rp_tree_direct(data, dist, current_graph, leaf_array, tree_ranges):
+    """Leaf join writing straight into the heaps, one tree at a time.
+
+    ``tree_ranges`` comes from :func:`pynndescent.utils.leaf_tree_ranges`:
+    within a tree each point is in one leaf, so threads own whole leaves.
+    Each heap gets the pushes of the bucketed path in the same order, and the
+    ``d < threshold`` checks match the emit filter (which also skips NaNs).
+    """
+    indices = current_graph[0]
+    priorities = current_graph[1]
+    flags = current_graph[2]
+    max_leaf_size = leaf_array.shape[1]
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            for i in range(max_leaf_size):
+                p = leaf_array[leaf, i]
+                if p < 0:
+                    break
+                for j in range(i + 1, max_leaf_size):
+                    q = leaf_array[leaf, j]
+                    if q < 0:
+                        break
+                    d = dist(data[p], data[q])
+                    if d < priorities[p, 0]:
+                        checked_flagged_heap_push(
+                            priorities[p], indices[p], flags[p], d, q, np.uint8(1)
+                        )
+                    if d < priorities[q, 0]:
+                        checked_flagged_heap_push(
+                            priorities[q], indices[q], flags[q], d, p, np.uint8(1)
+                        )
+
+
+@numba.njit(
+    locals={"d": numba.float32, "p": numba.int32, "q": numba.int32},
+    cache=False,
+    parallel=True,
+    fastmath=True,
+)
 def init_rp_tree(data, dist, current_graph, leaf_array, n_threads=8):
+    tree_ranges = leaf_tree_ranges(leaf_array, current_graph[0].shape[0])
+    if tree_ranges.shape[0] > 0:
+        init_rp_tree_direct(data, dist, current_graph, leaf_array, tree_ranges)
+        return
+
     n_leaves = leaf_array.shape[0]
     block_size = n_threads * 64
     n_blocks = n_leaves // block_size

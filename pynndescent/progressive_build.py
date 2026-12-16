@@ -49,6 +49,7 @@ from pynndescent.utils import (
     apply_sorted_graph_update_array,
     build_candidates_owner,
     deheap_sort,
+    leaf_tree_ranges,
     make_heap,
     prefetch_element,
     prefetch_row,
@@ -461,6 +462,81 @@ def _join_leaves_alternative_dot(update_array, n_updates_per_thread, leaf_block,
         )
 
 
+@numba.njit(inline="always", fastmath=True)
+def _push_both(indices, distances, flags, p, q, d):
+    # The same checks as _emit: a side is pushed only if d is below its root.
+    if d < distances[p, 0]:
+        checked_flagged_heap_push(distances[p], indices[p], flags[p], d, q, np.uint8(1))
+    if d < distances[q, 0]:
+        checked_flagged_heap_push(distances[q], indices[q], flags[q], d, p, np.uint8(1))
+
+
+@numba.njit(inline="always", fastmath=True, boundscheck=False,
+            locals={"p": numba.int32, "q": numba.int32})
+def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, lines, kernel):
+    """All pairs of one leaf (``row`` truncated at its first -1), pushed
+    straight into both heaps in the order :func:`_join_leaves_thread` emits them."""
+    length = row.shape[0]
+    for i in range(length):
+        _prefetch_point(codes, weights, meta, row[i], lines, True)
+    for i in range(length - 1):
+        p = row[i]
+        w = weights[p]
+        off = meta[p, 1]
+        sc = meta[p, 2]
+        k = i + 1
+        while k < length:
+            if k + 4 <= length:
+                q0 = row[k]
+                q1 = row[k + 1]
+                q2 = row[k + 2]
+                q3 = row[k + 3]
+                s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
+                d0 = _to_distance(kernel, off + sc * np.float32(s0), meta[q0, 0])
+                d1 = _to_distance(kernel, off + sc * np.float32(s1), meta[q1, 0])
+                d2 = _to_distance(kernel, off + sc * np.float32(s2), meta[q2, 0])
+                d3 = _to_distance(kernel, off + sc * np.float32(s3), meta[q3, 0])
+                _push_both(indices, distances, flags, p, q0, d0)
+                _push_both(indices, distances, flags, p, q1, d1)
+                _push_both(indices, distances, flags, p, q2, d2)
+                _push_both(indices, distances, flags, p, q3, d3)
+                k += 4
+            else:
+                q = row[k]
+                s = dot_u8(codes, q, w)
+                d = _to_distance(kernel, off + sc * np.float32(s), meta[q, 0])
+                _push_both(indices, distances, flags, p, q, d)
+                k += 1
+
+
+@numba.njit(inline="always")
+def _leaf_length(row):
+    for i in range(row.shape[0]):
+        if row[i] < 0:
+            return i
+    return row.shape[0]
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_direct_sqeuclidean(tree_ranges, leaf_array, indices, distances, flags,
+                                    codes, weights, meta, lines):
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            row = leaf_array[leaf]
+            _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
+                              weights, meta, lines, 1)
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_direct_alternative_dot(tree_ranges, leaf_array, indices, distances, flags,
+                                        codes, weights, meta, lines):
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            row = leaf_array[leaf]
+            _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
+                              weights, meta, lines, 2)
+
+
 # --------------------------------------------------------------------------
 # Switch to exact distances
 # --------------------------------------------------------------------------
@@ -578,10 +654,12 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     if kernel == KERNEL_SQEUCLIDEAN:
         join_candidates = _join_candidates_sqeuclidean
         join_leaves = _join_leaves_sqeuclidean
+        join_leaves_direct = _join_leaves_direct_sqeuclidean
         rescore = _rescore_sqeuclidean
     else:
         join_candidates = _join_candidates_alternative_dot
         join_leaves = _join_leaves_alternative_dot
+        join_leaves_direct = _join_leaves_direct_alternative_dot
         rescore = _rescore_alternative_dot
 
     codes, weights, meta = encode_sq8_build(data, kernel, codes)
@@ -590,18 +668,24 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     offsets = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
     n_updates = np.zeros(n_threads, dtype=np.int32)
 
-    # Leaf join on the codes
-    leaf_block_size = n_threads * 64
-    max_leaf = leaf_array.shape[1]
-    per_thread = int(leaf_block_size * max_leaf * (max_leaf - 1) / (2 * n_threads)) + 1
-    updates = np.zeros((n_threads, per_thread, 3), dtype=np.float32)
-    sorted_updates = np.empty((n_threads, 2 * per_thread, 3), dtype=np.float32)
-    for b in range(leaf_array.shape[0] // leaf_block_size + 1):
-        block = leaf_array[b * leaf_block_size : (b + 1) * leaf_block_size]
-        join_leaves(updates, n_updates, block, heap[1], codes, weights, meta, lines,
-                    n_threads)
-        _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads)
-    del updates, sorted_updates
+    # Leaf join on the codes: straight into the heaps when the leaves split
+    # into trees (see utils.leaf_tree_ranges), otherwise through updates.
+    tree_ranges = leaf_tree_ranges(leaf_array, n)
+    if tree_ranges.shape[0] > 0:
+        join_leaves_direct(tree_ranges, leaf_array, heap[0], heap[1], heap[2], codes,
+                           weights, meta, lines)
+    else:
+        leaf_block_size = n_threads * 64
+        max_leaf = leaf_array.shape[1]
+        per_thread = int(leaf_block_size * max_leaf * (max_leaf - 1) / (2 * n_threads)) + 1
+        updates = np.zeros((n_threads, per_thread, 3), dtype=np.float32)
+        sorted_updates = np.empty((n_threads, 2 * per_thread, 3), dtype=np.float32)
+        for b in range(leaf_array.shape[0] // leaf_block_size + 1):
+            block = leaf_array[b * leaf_block_size : (b + 1) * leaf_block_size]
+            join_leaves(updates, n_updates, block, heap[1], codes, weights, meta, lines,
+                        n_threads)
+            _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads)
+        del updates, sorted_updates
     _init_random_exact(width, data, heap, rng_state, kernel)
 
     # NN-descent; workspace sized for the wider approximate heap

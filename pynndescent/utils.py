@@ -1168,6 +1168,51 @@ def decode_update(p_bits, q_bits):
     return p, q, True
 
 
+@numba.njit(cache=True)
+def leaf_tree_ranges(leaf_array, n_vertices):
+    """Row ranges of ``leaf_array`` that each partition ``range(n_vertices)``.
+
+    A forest's leaf array lists every point once per tree. When the rows split
+    into consecutive trees like that, the points of a leaf are in no other
+    leaf of its tree, so one thread can join a leaf and write both directions
+    straight into the heaps of its points: there is nothing to buffer, sort or
+    apply, and each heap still sees its pushes in leaf order. Each row is read
+    up to its first negative entry. Returns an empty (0, 2) array if the rows
+    do not split into whole trees (a duplicate within a tree, an id out of
+    range, or a trailing partial tree), and callers then fall back to
+    bucketed updates.
+    """
+    failed = np.empty((0, 2), dtype=np.int64)
+    if n_vertices <= 0:
+        return failed
+    # Alternate the mark between trees: a complete tree sets every entry.
+    seen = np.zeros(n_vertices, dtype=np.int8)
+    mark = np.int8(1)
+    ranges = np.empty((leaf_array.shape[0], 2), dtype=np.int64)
+    n_trees = 0
+    start = 0
+    count = 0
+    for i in range(leaf_array.shape[0]):
+        for j in range(leaf_array.shape[1]):
+            v = leaf_array[i, j]
+            if v < 0:
+                break
+            if v >= n_vertices or seen[v] == mark:
+                return failed
+            seen[v] = mark
+            count += 1
+        if count == n_vertices:
+            ranges[n_trees, 0] = start
+            ranges[n_trees, 1] = i + 1
+            n_trees += 1
+            start = i + 1
+            count = 0
+            mark = -mark
+    if count != 0:
+        return failed
+    return ranges[:n_trees].copy()
+
+
 # Graph updates are applied by the thread that owns the destination vertex.
 # Ownership is dealt out in stripes of 2**OWNER_STRIPE_SHIFT consecutive
 # vertices, hashed to threads, rather than one contiguous block per thread: on data whose order
