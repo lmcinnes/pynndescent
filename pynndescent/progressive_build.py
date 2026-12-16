@@ -58,6 +58,9 @@ from pynndescent.utils import (
     tau_rand_int,
     checked_flagged_heap_push,
     CANDIDATE_CAP_MULTIPLIER,
+    DEGREE_FILTER_ROUNDS,
+    prune_old_candidates,
+    sample_in_degree_counts,
 )
 
 # Progressive "auto" builds for dot and MIPS start at this many features
@@ -870,14 +873,19 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
                            delta, leaf_array, n_threads, verbose=False,
                            approx_iters=APPROX_ITERS, approx_width=APPROX_WIDTH,
                            exact_iters=None, codes=None, initial_single_pass_rounds=0,
-                           stats=None):
+                           stats=None, degree_weighting=False,
+                           candidate_cap_multiplier=CANDIDATE_CAP_MULTIPLIER):
     """NN-descent with the leaf join and up to ``approx_iters`` iterations (None:
     until convergence) on SQ8 codes, with heaps ``approx_width`` times wider,
     then float32 to convergence (or for at most ``exact_iters`` iterations).
 
     The first ``initial_single_pass_rounds`` rounds use single-pass candidate
-    sampling (see :func:`pynndescent.utils.build_candidates_owner`). ``stats``,
-    a dict, receives per-round insertions and the schedule taken.
+    sampling (see :func:`pynndescent.utils.build_candidates_owner`).
+    ``degree_weighting`` favours candidates with few sampled incoming edges
+    and filters redundant old candidates in early rounds (see
+    ``utils.DEGREE_FILTER_ROUNDS``); ``candidate_cap_multiplier`` (None for
+    no cap) caps frequent new candidates. ``stats``, a dict, receives
+    per-round insertions and the schedule taken.
 
     Returns the deheap-sorted ``(indices, distances)`` graph, with exact distances.
     """
@@ -940,6 +948,10 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     reverse_dst = np.empty(n * width, dtype=np.int32)
     reverse_src = np.empty(n * width, dtype=np.int32)
     bucket_bounds = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
+    cap = 0.0 if candidate_cap_multiplier is None else candidate_cap_multiplier * max_candidates
+    if degree_weighting:
+        degree_counts = np.zeros(n, dtype=np.uint8)
+        sketches = np.empty(n, dtype=np.uint64)
 
     if approx_iters is None:
         approx_iters = n_iters
@@ -964,13 +976,17 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             n_exact += 1
         if verbose:
             print("\t", it + 1, " / ", n_iters, "(sq8)" if approximate else "")
+        if degree_weighting:
+            sample_in_degree_counts(heap[0], it + 1, degree_counts)
         new_c, old_c = build_candidates_owner(
             heap, max_candidates, rng_state, n_threads, new_i, new_p, old_i, old_p, active,
-            reverse_dst, reverse_src, bucket_bounds,
-            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            reverse_dst, reverse_src, bucket_bounds, cap,
             np.int64(it + 1) * np.int64(7919) + rng_state[0],
             it < initial_single_pass_rounds,
+            degree_counts if degree_weighting else None,
         )
+        if degree_weighting and it + 1 in DEGREE_FILTER_ROUNDS:
+            prune_old_candidates(new_c, old_c, sketches)
         c = 0
         for b in range(n_blocks + 1):
             s, e = b * block_size, min(n, (b + 1) * block_size)
@@ -1006,5 +1022,6 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         stats.update(
             progressive_bits=8, approximate_width=width, approximate_iterations=code_rounds,
             inserted=inserted, initial_single_pass_rounds=initial_single_pass_rounds,
+            degree_weighting=degree_weighting, candidate_cap_multiplier=candidate_cap_multiplier,
         )
     return deheap_sort(heap[0], heap[1])

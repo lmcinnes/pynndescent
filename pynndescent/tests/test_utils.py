@@ -920,6 +920,30 @@ def test_build_candidates_owner_single_pass_retires_every_edge(n_threads):
 	np.testing.assert_array_equal(graph[0], indices)
 
 
+def test_sample_in_degree_counts_samples_one_row_per_block():
+	indices = np.tile(np.array([2, -1, 0], dtype=np.int32), (32, 1))
+	counts = np.full(32, 7, dtype=np.uint8)
+	for round_number in range(1, 4):
+		U.sample_in_degree_counts(indices, round_number, counts)
+		# one row in each of the four blocks of eight; holes are not counted
+		assert counts[0] == counts[2] == 4
+		assert counts.sum() == 8
+
+
+def test_prune_old_candidates_drops_duplicates_and_covered_partners():
+	n, width = 80, 10
+	new = np.full((n, width), -1, dtype=np.int32)
+	old = np.full((n, width), -1, dtype=np.int32)
+	shared = np.arange(10, 20, dtype=np.int32)
+	new[0] = shared
+	new[50] = shared  # 50's new candidates repeat 0's: joining them repeats pairs
+	new[60, :5] = np.arange(30, 35)  # disjoint from 0's
+	old[0, :4] = [12, 50, 60, 70]  # 12 is also a new candidate; 70 has none
+	U.prune_old_candidates(new, old, np.empty(n, dtype=np.uint64))
+	np.testing.assert_array_equal(old[0, :3], [60, 70, -1])
+	assert (old[0, 2:] == -1).all()
+
+
 def test_build_candidates_owner_workspace_reuse_across_calls():
 	"""Check build candidates owner workspace reuse across calls."""
 	rs = np.random.RandomState(5)
