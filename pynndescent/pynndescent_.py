@@ -4456,7 +4456,7 @@ class NNDescent:
                 self.prepare(query_sample=query_sample, query_neighbors=query_neighbors)
 
 
-class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
+class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
     """PyNNDescentTransformer for fast approximate nearest neighbor transformer.
     It uses the NNDescent algorithm, and is thus
     very flexible and supports a wide variety of distances, including
@@ -4811,3 +4811,9 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         self.index_.compress_index()
 
         return result
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        # The transform output is float32 for float32 and float64 input.
+        tags.transformer_tags.preserves_dtype = ["float32"]
+        return tags
