@@ -40,6 +40,24 @@ def _row_top_s(values, s):
     return _row_top_s_offset(values, np.zeros(values.shape[1], dtype=np.float32), s)
 
 
+@numba.njit(inline="always")
+def _select_row(row, offsets, bi, bv):
+    """Fill sorted scratch buffers, breaking ties by the first column."""
+    w = len(bi)
+    bi.fill(-1)
+    bv.fill(np.inf)
+    for j in range(len(row)):
+        v = row[j] + offsets[j]
+        if v < bv[w - 1]:
+            pos = w - 1
+            while pos > 0 and bv[pos - 1] > v:
+                bv[pos] = bv[pos - 1]
+                bi[pos] = bi[pos - 1]
+                pos -= 1
+            bv[pos] = v
+            bi[pos] = j
+
+
 @numba.njit(parallel=True, cache=True)
 def _row_top_s_offset(values, offsets, s):
     """``_row_top_s`` of ``values + offsets[None, :]``, without forming the sum."""
@@ -51,23 +69,33 @@ def _row_top_s_offset(values, offsets, s):
     next_val = np.empty(n, dtype=np.float32)
     w = min(s + 1, c)
     for i in numba.prange(n):
-        bi = np.full(w, -1, dtype=np.int32)
-        bv = np.full(w, np.inf, dtype=np.float32)
-        for j in range(c):
-            v = values[i, j] + offsets[j]
-            if v < bv[w - 1]:
-                pos = w - 1
-                while pos > 0 and bv[pos - 1] > v:
-                    bv[pos] = bv[pos - 1]
-                    bi[pos] = bi[pos - 1]
-                    pos -= 1
-                bv[pos] = v
-                bi[pos] = j
+        bi = np.empty(w, dtype=np.int32)
+        bv = np.empty(w, dtype=np.float32)
+        _select_row(values[i], offsets, bi, bv)
         for t in range(s):
             out_idx[i, t] = bi[t]
             out_val[i, t] = bv[t]
         next_val[i] = bv[w - 1] if w > s else np.inf
     return out_idx, out_val, next_val
+
+
+@numba.njit(parallel=True, cache=True)
+def _top_s_counts(values, offsets, s, workers):
+    """Count assignments without storing every row's labels, scores or gaps."""
+    n, c = values.shape
+    if s < 1 or s > c or offsets.shape[0] != c:
+        raise ValueError("top-s selection needs 1 <= s <= column count and one offset per column")
+    counts = np.zeros((workers, c), dtype=np.int64)
+    chunk = (n + workers - 1) // workers
+    for t in numba.prange(workers):
+        bi = np.empty(s, dtype=np.int32)
+        bv = np.empty(s, dtype=np.float32)
+        for i in range(t * chunk, min((t + 1) * chunk, n)):
+            _select_row(values[i], offsets, bi, bv)
+            for j in bi:
+                if j >= 0:
+                    counts[t, j] += 1
+    return counts.sum(axis=0)
 
 
 @numba.njit(parallel=True, cache=True)
@@ -490,6 +518,7 @@ def balance_offsets(
         g = float(np.mean(gaps[np.isfinite(gaps)])) or 1.0
 
     counts = _bincount_2d(idx, k)
+    workers = numba.get_num_threads()
     for it in range(n_iter):
         if counts.max() <= target * (1.0 + tol):
             break
@@ -498,8 +527,7 @@ def balance_offsets(
         lam = np.maximum(lam + (eta * g * ratio).astype(np.float32), 0.0).astype(
             np.float32
         )
-        idx, _, _ = _row_top_s_offset(base, lam, spill)
-        counts = _bincount_2d(idx, k)
+        counts = _top_s_counts(base, lam, spill, workers)
         if verbose and it % 50 == 0:
             print(f"balance_offsets: iter {it}, max share {counts.max() / n:.4f}")
 

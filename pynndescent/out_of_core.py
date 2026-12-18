@@ -182,6 +182,19 @@ class BlockStore:
         for i in range(self.n_blocks):
             yield self.read_block(i)
 
+    def _input_digest(self, validate):
+        """Hash the float32 rows in order, before cosine normalization."""
+        digest = hashlib.sha256()
+        for start in range(0, self.n_rows, self.block_size):
+            stop = min(start + self.block_size, self.n_rows)
+            rows = np.ascontiguousarray(self._rows(start, stop), dtype=np.float32)
+            if validate:
+                _check_finite(rows)
+                if self.normalize and not np.all(np.any(rows, axis=1)):
+                    raise ValueError("Out-of-core cosine distance requires nonzero rows")
+            digest.update(rows)
+        return digest.hexdigest()
+
     def take(self, ids):
         """Rows at increasing global ``ids``, as float32."""
         ids = np.asarray(ids, dtype=np.int64)
@@ -293,6 +306,29 @@ class _WorkDir:
     def read_json(self, name):
         with open(self.sub(name)) as f:
             return json.load(f)
+
+    def results(self, report):
+        return (
+            np.load(self.sub("indices.npy"), mmap_mode="r"),
+            np.load(self.sub("distances.npy"), mmap_mode="r"),
+            report,
+        )
+
+    def completed(self, config, refine_probes, final_cfg):
+        """Check every required phase, including any interrupted rebuild."""
+        phases = ["final", "phase1", "phase2a", "phase2b", "phase3", "phase4"]
+        if config["preflight_queries"]:
+            phases.append("phase0")
+        if refine_probes:
+            phases.append("phase5")
+        if not all(self.is_done(name) for name in phases):
+            return False
+        if refine_probes and self.read_json("phase5.json") != {"refine_probes": refine_probes}:
+            return False
+        return (
+            self.read_json("final.json") == final_cfg
+            and os.path.isfile(self.sub("report.json"))
+        )
 
     def write_json(self, name, obj):
         tmp = self.sub(name + ".tmp")
@@ -1030,10 +1066,11 @@ def build_knn_graph(
                 config["random_state"] = old["random_state"]
         elif root.exists() and any(root.iterdir()):
             raise ValueError("Use an empty work_dir or an existing PyNNDescent build")
-        digest = hashlib.sha256()
-        for _, block in store.iter_blocks():
-            digest.update(block)
-        config["data_digest"] = digest.hexdigest()
+        # An existing build already validated these bytes. A different digest
+        # will be rejected before resuming. Validate replacements before reset.
+        config["data_digest"] = store._input_digest(
+            validate=overwrite or not config_path.is_file()
+        )
     temp_dir = None
     if work_dir is None:
         temp_dir = tempfile.mkdtemp(prefix="pynnd_ooc_")
@@ -1079,6 +1116,8 @@ def _run(
     verbose,
 ):
     wd = _WorkDir(work_dir)
+    graph_name = "refined" if refine_probes else "merged"
+    final_cfg = {"graph": graph_name, "include_self": bool(include_self)}
     if os.path.exists(wd.sub("config.json")):
         old = wd.read_json("config.json")
         if overwrite:
@@ -1088,6 +1127,10 @@ def _run(
                 f"{work_dir} holds a build with different settings or data; use a new "
                 "work_dir or overwrite=True"
             )
+        elif wd.completed(config, refine_probes, final_cfg):
+            # Avoid resampling, loading intermediate arrays or rewriting the
+            # metadata when all phases and the requested output already match.
+            return wd.results(wd.read_json("report.json"))
     wd.write_json("config.json", config)
     report = (
         wd.read_json("report.json") if os.path.exists(wd.sub("report.json")) else {}
@@ -1256,8 +1299,6 @@ def _run(
         report["timings"]["phase4"] = time.time() - t0
         wd.mark_done("phase4")
 
-    graph_name = "merged"
-
     # ---- phase 5: certify-and-query refinement (experimental) --------------
     if refine_probes > 0:
         p5 = {"refine_probes": int(refine_probes)}
@@ -1342,10 +1383,8 @@ def _run(
             report["timings"]["phase5"] = time.time() - t0
             wd.write_json("phase5.json", p5)
             wd.mark_done("phase5")
-        graph_name = "refined"
 
     # ---- finalize: public distances and self entries -----------------------
-    final_cfg = {"graph": graph_name, "include_self": bool(include_self)}
     if os.path.exists(wd.sub("final.json")):
         previous = wd.read_json("final.json")
         if previous["graph"] != graph_name:
@@ -1376,8 +1415,4 @@ def _run(
         wd.mark_done("final")
 
     wd.write_json("report.json", report)
-    return (
-        np.load(wd.sub("indices.npy"), mmap_mode="r"),
-        np.load(wd.sub("distances.npy"), mmap_mode="r"),
-        report,
-    )
+    return wd.results(report)

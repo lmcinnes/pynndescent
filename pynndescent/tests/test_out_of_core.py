@@ -78,6 +78,19 @@ def test_emeans_chunked_source_matches_in_memory(blobs, tmp_path):
     np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("spill", [1, 2, 3, 7])
+def test_balance_counts_match_ranked_assignments(spill):
+    from pynndescent.coarse import _top_s_counts
+
+    rng = np.random.default_rng(10)
+    # Deliberate ties, uneven work partitions and nonzero offsets.
+    values = rng.integers(0, 5, size=(103, 7)).astype(np.float32)
+    offsets = np.array([0, 1, 0, 2, 1, 0, 1], dtype=np.float32)
+    ranked = np.argsort(values + offsets, axis=1, kind="stable")[:, :spill]
+    expected = np.bincount(ranked.ravel(), minlength=7)
+    np.testing.assert_array_equal(_top_s_counts(values, offsets, spill, 3), expected)
+
+
 def test_balance_offsets_respects_cap(blobs):
     rng = np.random.RandomState(0)
     order = rng.permutation(blobs.shape[0])
@@ -221,6 +234,41 @@ def test_resume_and_config_guard(blobs, tmp_path):
     np.testing.assert_allclose(d1, d2)
     with pytest.raises(ValueError, match="different settings"):
         build_knn_graph(blobs, **dict(kw, spill=3))
+
+
+def test_checked_resume_skips_rebuilding_completed_graph(blobs, tmp_path, monkeypatch):
+    from pynndescent.out_of_core import _WorkDir
+
+    data = blobs[:200].copy()
+    kw = dict(n_neighbors=5, n_clusters=4, spill=2, random_state=5,
+              metric="cosine", work_dir=tmp_path, return_report=True)
+    ids, distances, report = build_knn_graph(data, **kw)
+    expected = ids.copy(), distances.copy()
+    del ids, distances
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("completed builds should not reprocess the rows or rewrite metadata")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BlockStore, "_finish", unexpected)
+        patch.setattr(_WorkDir, "write_json", unexpected)
+        shards = [np.asfortranarray(data[:50]), data[50:]]
+        ids, distances, again = build_knn_graph(shards, block_size=37, **kw)
+        np.testing.assert_array_equal(ids, expected[0])
+        np.testing.assert_array_equal(distances, expected[1])
+        assert again == report
+        del ids, distances
+    # Check the original input even when a rescaled row normalizes identically.
+    changed = data.copy()
+    changed[-1] *= 2
+    with pytest.raises(ValueError, match="different settings or data"):
+        build_knn_graph(changed, **kw)
+    changed[-1] = 0
+    with pytest.raises(ValueError, match="nonzero"):
+        build_knn_graph(changed, overwrite=True, **kw)
+    assert (tmp_path / "final.done").is_file()
+    ids, _, _ = build_knn_graph(data, include_self=False, **kw)
+    assert not (ids == np.arange(len(ids))[:, None]).any()
 
 
 def test_certified_rows_are_exact(blobs, tmp_path):
