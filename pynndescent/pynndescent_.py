@@ -14,7 +14,6 @@ from sklearn.preprocessing import normalize
 from sklearn.base import BaseEstimator, TransformerMixin
 from scipy.sparse import (
     csr_array,
-    coo_array,
     isspmatrix_csr,
     vstack as sparse_vstack,
     issparse,
@@ -4926,18 +4925,26 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
 
         if self.verbose:
             print(ts(), "Constructing neighbor matrix")
-        # Incomparable rows (e.g. no shared non-NaN features) have -1 padding.
-        rows = np.repeat(np.arange(indices.shape[0], dtype=np.int32), indices.shape[1])
+        # Build CSR directly so rows stay in distance order. Converting from
+        # COO sorts by column (vertex ID) and allocates a row ID per edge.
+        ptr_dtype = np.int64 if indices.size > np.iinfo(np.int32).max else np.int32
         cols = indices.ravel()
         values = distances.ravel()
         if cols.size and cols.min() < 0:
-            keep = cols >= 0
-            rows, cols, values = rows[keep], cols[keep], values[keep]
-        return coo_array(
-            (values, (rows, cols)),
+            # Some rows lack comparable neighbors and have -1 padding.
+            keep = indices >= 0
+            indptr = np.empty(n_samples_transform + 1, dtype=ptr_dtype)
+            indptr[0] = 0
+            np.cumsum(keep.sum(axis=1), out=indptr[1:])
+            cols, values = indices[keep], distances[keep]
+        else:
+            indptr = np.arange(n_samples_transform + 1, dtype=ptr_dtype)
+            indptr *= indices.shape[1]
+        return csr_array(
+            (values, cols, indptr),
             shape=(n_samples_transform, self.n_samples_fit),
             dtype=np.float32,
-        ).tocsr()
+        )
 
     def fit_transform(self, X, y=None, **fit_params):
         """Fit to graph_data, then transform it.

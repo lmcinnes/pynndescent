@@ -935,6 +935,7 @@ def test_transformer_transform_new_points(data, queries):
 	graph = transformer.transform(queries)
 	assert graph.shape == (60, 300)
 	assert (np.diff(graph.indptr) == 7).all()
+	assert (np.diff(graph.data.reshape(60, 7), axis=1) >= 0).all()
 	rows = [graph.indices[graph.indptr[i] : graph.indptr[i + 1]] for i in range(60)]
 	assert _recall(rows, _brute(queries, data, 7)) >= 0.9
 	true = cdist(queries, data)
@@ -943,6 +944,23 @@ def test_transformer_transform_new_points(data, queries):
 			graph.data[graph.indptr[i] : graph.indptr[i + 1]], true[i, rows[i]],
 			rtol=1e-4, atol=1e-5,
 		)
+
+
+def test_transformer_preserves_rank_and_drops_missing_neighbors():
+	class PaddedIndex:
+		neighbor_graph = (
+			np.array([[0, 2, 1], [1, -1, -1], [2, 0, -1]], dtype=np.int32),
+			np.array([[0, 1, 2], [0, np.inf, np.inf], [0, 1, np.inf]]),
+		)
+
+	transformer = PyNNDescentTransformer(n_neighbors=2)
+	transformer.n_samples_fit = 3
+	transformer.index_ = PaddedIndex()
+	graph = transformer.transform(None)
+	np.testing.assert_array_equal(graph.indptr, [0, 3, 4, 6])
+	np.testing.assert_array_equal(graph.indices, [0, 2, 1, 1, 2, 0])
+	np.testing.assert_array_equal(graph.data, [0, 1, 2, 0, 0, 1])
+	assert graph.dtype == np.float32
 
 
 def test_transformer_fit_compress_index_flag(data):
