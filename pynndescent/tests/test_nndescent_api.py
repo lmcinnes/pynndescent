@@ -874,6 +874,27 @@ def test_transformer_fit_compress_index_flag(data):
 	assert squeezed.index_.compressed is True
 
 
+def test_transformer_fit_ignores_y(data, queries):
+	y = np.arange(300) % 3
+	kwargs = dict(n_neighbors=5, random_state=0, n_jobs=1)
+	with_y = PyNNDescentTransformer(**kwargs).fit(data, y)
+	without_y = PyNNDescentTransformer(**kwargs).fit(data)
+	assert with_y.index_.compressed is True
+	graph_with_y = with_y.transform(queries)
+	graph_without_y = without_y.transform(queries)
+	np.testing.assert_array_equal(graph_with_y.indices, graph_without_y.indices)
+	np.testing.assert_array_equal(graph_with_y.data, graph_without_y.data)
+
+
+def test_transformer_compress_index_is_keyword_only(data):
+	kept = PyNNDescentTransformer(n_neighbors=5, random_state=0, n_jobs=1).fit(
+		data, None, compress_index=False
+	)
+	assert kept.index_.compressed is False
+	with pytest.raises(TypeError):
+		PyNNDescentTransformer(n_neighbors=5, random_state=0, n_jobs=1).fit(data, None, False)
+
+
 def test_transformer_passes_options_to_index(data, captured_nndescent):
 	"""Each transformer option reaches the NNDescent constructor (n_neighbors + 1, delta from early_termination_value); pins the current output."""
 	transformer = PyNNDescentTransformer(
