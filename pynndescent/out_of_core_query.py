@@ -1,5 +1,9 @@
 """k-NN queries against an out-of-core build, without holding its data in memory.
 
+Only open trusted work directories. Saved indexes contain Python pickles,
+which can execute code when loaded. Keep these files private to the builder
+and trusted readers.
+
 Two ways to search the rows of a :func:`~pynndescent.out_of_core.build_knn_graph`
 run:
 
@@ -49,24 +53,29 @@ batches only read what they touch.
 import json
 import os
 import pickle
+import re
 import time
 
 import numpy as np
 
 from pynndescent.coarse import power_values, _row_top_s
 from pynndescent.out_of_core import (
+    SUPPORTED_METRICS,
     _WorkDir,
+    _check_finite,
     _load_shard,
     _normalize_rows,
     _push_rows,
 )
-from pynndescent.utils import deheap_sort, make_heap, ts
+from pynndescent.utils import _check_count, deheap_sort, make_heap, ts
 
 
 def _existing_work_dir(work_dir):
     # _WorkDir creates its directories: a mistyped path must not leave any.
     if not os.path.isdir(work_dir):
         raise ValueError(f"{work_dir} is not a directory")
+    if any(os.path.islink(os.path.join(work_dir, part)) for part in ("global", "search")):
+        raise ValueError("Index directories must not be symbolic links")
     return _WorkDir(work_dir)
 
 
@@ -86,8 +95,11 @@ def _map_rows(path, random_access=False):
 
 def route(queries, centroids, offsets, n_probes):
     """The ``n_probes`` nearest clusters of each query, by power distance."""
-    vals = power_values(queries, centroids, offsets=offsets)
-    labels, _, _ = _row_top_s(vals, int(min(n_probes, centroids.shape[0])))
+    m = min(_check_count("n_probes", n_probes), len(centroids))
+    vals = power_values(_check_finite(queries), centroids, offsets=offsets)
+    labels, _, _ = _row_top_s(vals, m)
+    if np.any(labels < 0):
+        raise ValueError("Could not route all queries to finite power distances")
     return labels
 
 
@@ -106,7 +118,7 @@ def _cluster_index(vecs, ids, graph_idx, graph_dist, seed, n_jobs, index_kwds):
         init_graph=lidx,
         init_dist=np.asarray(graph_dist, dtype=np.float32),
         n_iters=0,
-        random_state=seed,
+        random_state=int(seed) % 2**32,
         n_jobs=n_jobs,
         **kwds,
     )
@@ -193,9 +205,9 @@ def prepare_partitions(
             del index
         with open(state_path, "wb") as f:
             pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+        wd.mark_done(name)
         if drop_shard_vectors:
             os.remove(wd.shard_vecs(j))
-        wd.mark_done(name)
         if verbose:
             print(ts(), f"search index {j}: {ids.shape[0]} rows")
     wd.mark_done("search")
@@ -242,6 +254,7 @@ def query_partitions(
     work_dir: str
         Work directory of a completed :func:`build_knn_graph` run (phase 3 done).
     queries: array of shape (n_queries, n_features)
+        Finite query rows with the same number of features as the indexed data.
     k: int (default 10)
         Neighbours per query, at most the build's ``n_neighbors``.
     n_probes: int (default 4)
@@ -275,6 +288,7 @@ def query_partitions(
     if not wd.is_done("phase3"):
         raise ValueError(f"{work_dir} holds no completed build (phase 3)")
     config = wd.read_json("config.json")
+    k = _check_count("k", k)
     if k > config["n_neighbors"]:
         raise ValueError(f"k must be at most the build's n_neighbors ({config['n_neighbors']})")
     metric = config["metric"]
@@ -288,10 +302,9 @@ def query_partitions(
     offsets = np.load(wd.sub("offsets.npy")) if route_with_offsets else None
     sizes = np.load(wd.sub("cluster_sizes.npy"))
     n_q = Q.shape[0]
-    m = int(min(n_probes, centroids.shape[0]))
-
     t0 = time.time()
-    labels = route(Q, centroids, offsets, m)
+    labels = route(Q, centroids, offsets, n_probes)
+    m = labels.shape[1]
     probe_idx = np.full((n_q, m, k), -1, dtype=np.int64)
     probe_dist = np.full((n_q, m, k), np.inf, dtype=np.float32)
 
@@ -373,7 +386,18 @@ _TREE_FILES = ("hyperplanes", "offsets", "children", "indices")
 
 
 def _global_dir(wd, name):
-    return wd.sub("global", name)
+    # Names also form the spec and completion marker, next to shared row files.
+    if (
+        not isinstance(name, str)
+        or not re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", name)
+        or name.lower() in {f"rows_{order}" for order in ROW_ORDERS}
+        or name.lower().endswith((".done", ".spec.json", ".npy"))
+    ):
+        raise ValueError("Invalid global index name. Use a single, non-reserved file name")
+    path = wd.sub("global", name)
+    if any(os.path.islink(path + ext) for ext in ("", ".done", ".spec.json")):
+        raise ValueError("Global index paths must not be symbolic links")
+    return path
 
 
 def _read_spec(path):
@@ -469,7 +493,7 @@ def _init_global_search_graph(
             print(ts(), f"global index: search trees ({entry})")
         index._search_forest, clusters = _entry_forest(
             index, entry, compute_global_degrees(rows), bounds, entry_sample,
-            int(index.rng_state[0]), verbose,
+            int(index.rng_state[0]) & 0x7FFFFFFF, verbose,
         )
         if verbose:
             print(ts(), "global index: diversify")
@@ -530,6 +554,8 @@ def _rows_files(wd, row_order):
     marker)``. Each order has its own, so that writing the rows in one order
     never rewrites a file an index may have memory-mapped (which Windows does
     not allow), and indexes of both orders can be kept."""
+    if row_order not in ROW_ORDERS:
+        raise ValueError(f"row_order must be one of {ROW_ORDERS}, got {row_order!r}")
     return (
         wd.sub("global", f"rows_{row_order}.npy"),
         wd.sub("global", f"order_{row_order}.npy"),
@@ -547,8 +573,6 @@ def _prepare_rows(wd, config, graph_name, row_order, verbose=False):
     cluster j's), each from that cluster's shard (so cosine rows are already
     normalized). Within a cluster they are in build id order (``"cluster"``) or
     in reverse Cuthill-McKee order of the k-NN graph (``"rcm"``)."""
-    if row_order not in ROW_ORDERS:
-        raise ValueError(f"row_order must be one of {ROW_ORDERS}, got {row_order!r}")
     rows_path, order_path, spec_path, marker = _rows_files(wd, row_order)
     N, d = config["n_rows"], config["n_features"]
     primary = np.asarray(np.load(wd.sub("labels.npy"), mmap_mode="r")[:, 0])
@@ -689,6 +713,7 @@ def _save_global_index(index, out_dir):
             np.concatenate([np.asarray(tree[f]) for tree in forest]),
         )
     stats = state.pop("_sq_code_statistics", None)
+    state["_has_code_statistics"] = stats is not None
     if stats is not None:
         np.save(os.path.join(out_dir, "code_means.npy"), stats[0])
         np.save(os.path.join(out_dir, "code_norms.npy"), stats[1])
@@ -768,8 +793,11 @@ def prepare_global(
     wd = _existing_work_dir(work_dir)
     if not wd.is_done("final"):
         raise ValueError(f"{work_dir} holds no completed build")
+    out_dir = _global_dir(wd, name)
     config = wd.read_json("config.json")
     graph_name = wd.read_json("final.json")["graph"]
+    if graph_name not in ("merged", "refined"):
+        raise ValueError("Invalid graph in final.json")
     os.makedirs(wd.sub("global"), exist_ok=True)
     if entry not in ENTRIES:
         raise ValueError(f"entry must be one of {ENTRIES}")
@@ -793,11 +821,7 @@ def prepare_global(
     if wd.is_done(marker) and _read_spec(spec_path) == spec:
         return
     wd.clear(marker)
-    out_dir = _global_dir(wd, name)
     os.makedirs(out_dir, exist_ok=True)
-    legacy = wd.sub("global", f"{name}.pkl")  # an index saved whole, before
-    if os.path.exists(legacy):
-        os.remove(legacy)
 
     # The final graph, renumbered to the row order.
     N = config["n_rows"]
@@ -968,6 +992,7 @@ class GlobalIndex:
         if not (prefetch is True or prefetch is False or prefetch == "auto"):
             raise ValueError(f"prefetch must be True, False or 'auto', got {prefetch!r}")
         wd = _existing_work_dir(work_dir)
+        d = _global_dir(wd, name)
         if not wd.is_done(f"global/{name}"):
             raise ValueError(f"{work_dir} has no global index {name!r}; run prepare_global")
         spec = _read_spec(wd.sub("global", f"{name}.spec.json")) or {}
@@ -985,7 +1010,6 @@ class GlobalIndex:
         config = wd.read_json("config.json")
         self.metric = config["metric"]
         self.n_features = config["n_features"]
-        d = _global_dir(wd, name)
         with open(os.path.join(d, "state.pkl"), "rb") as f:
             state = pickle.load(f)
 
@@ -1016,9 +1040,9 @@ class GlobalIndex:
             ("graph_indices", os.path.join(d, "graph_indices.npy")),
             ("vertex_order", order_path),
         ]
-        if os.path.exists(os.path.join(d, "code_norms.npy")):
-            parts.append(("code_norms", os.path.join(d, "code_norms.npy")))
-        if os.path.exists(os.path.join(d, "codes.npy")):
+        if state.get("quantization") is not None:
+            if state.pop("_has_code_statistics", False):
+                parts.append(("code_norms", os.path.join(d, "code_norms.npy")))
             parts.append(("codes", os.path.join(d, "codes.npy")))
         parts.append(("rows", rows_path))
         remaining = None if memory_budget is None else float(memory_budget) - fixed
@@ -1130,12 +1154,15 @@ class GlobalIndex:
             Q = Q[None, :]
         if Q.ndim != 2 or Q.shape[1] != self.n_features:
             raise ValueError(f"queries must have shape (n, {self.n_features})")
+        _check_finite(Q)
         if self.metric == "cosine":
             _normalize_rows(Q)
         idx, dist = self._search(Q, k, epsilon)
         dist = np.asarray(dist, dtype=np.float32)
-        if self.metric == "cosine":
-            dist = dist**2 / 2.0
+        if self.metric in ("sqeuclidean", "cosine"):
+            dist = dist**2
+            if self.metric == "cosine":
+                dist *= 0.5
         return idx.astype(np.int64), dist
 
 
@@ -1176,8 +1203,9 @@ class PartitionIndex:
         if self.metric == "cosine":
             _normalize_rows(Q)
         n_q = Q.shape[0]
-        m = int(min(n_probes, self.centroids.shape[0]))
-        labels = route(Q, self.centroids, self.offsets, m)
+        k = _check_count("k", k)
+        labels = route(Q, self.centroids, self.offsets, n_probes)
+        m = labels.shape[1]
         probe_idx = np.full((n_q, m, k), -1, dtype=np.int64)
         probe_dist = np.full((n_q, m, k), np.inf, dtype=np.float32)
         for i in range(n_q):
@@ -1201,8 +1229,15 @@ class PartitionIndex:
 def merge_probes(probe_idx, probe_dist, k, metric="euclidean", n_probes=None):
     """Merge per-probe results (squared euclidean) into each query's top ``k``,
     using the first ``n_probes`` probes; distances are returned in ``metric``."""
-    n_q, m, kk = probe_idx.shape
-    m = m if n_probes is None else int(min(n_probes, m))
+    k = _check_count("k", k)
+    if probe_idx.ndim != 3 or probe_dist.shape != probe_idx.shape:
+        raise ValueError("probe_idx and probe_dist must have matching 3-D shapes")
+    if metric not in SUPPORTED_METRICS:
+        raise ValueError(f"Unsupported metric: {metric!r}")
+    metric = SUPPORTED_METRICS[metric]
+    n_q, m, _ = probe_idx.shape
+    if n_probes is not None:
+        m = min(_check_count("n_probes", n_probes), m)
     h_idx, h_dist, _ = make_heap(n_q, k)
     rows = np.arange(n_q, dtype=np.int64)
     for r in range(m):

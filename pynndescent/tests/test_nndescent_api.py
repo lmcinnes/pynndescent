@@ -106,6 +106,39 @@ def test_too_few_points_warns_and_pads(data):
 	assert np.isinf(distances[:, 5:]).all()
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_single_row_graph_includes_self_once(data, sparse):
+	x = sp.csr_array(data[:1]) if sparse else data[:1]
+	with pytest.warns(UserWarning, match="n_neighbors"):
+		index = _build(x, n_neighbors=3, tree_init=False, progressive_build=False)
+	ids, distances = index.neighbor_graph
+	np.testing.assert_array_equal(ids, [[0, -1, -1]])
+	np.testing.assert_array_equal(distances, [[0.0, np.inf, np.inf]])
+
+
+@pytest.mark.parametrize("n", [1, 5])
+@pytest.mark.parametrize("tree_init, metric", [(True, "euclidean"), ("leaders", "cosine")])
+def test_progressive_build_pads_tiny_inputs(data, n, tree_init, metric):
+	x = np.abs(data[:n])
+	with pytest.warns(UserWarning, match="n_neighbors"):
+		index = _build(x, n_neighbors=n + 2, tree_init=tree_init, metric=metric,
+		               progressive_build="sq8")
+	ids, distances = index.neighbor_graph
+	np.testing.assert_array_equal(ids[:, 0], np.arange(n))
+	np.testing.assert_array_equal(np.sort(ids[:, :n]), np.tile(np.arange(n), (n, 1)))
+	np.testing.assert_array_equal(ids[:, n:], -1)
+	# Cosine maps the internal infinite distance to 1 - 2**(-inf).
+	np.testing.assert_array_equal(distances[:, n:], 1.0 if metric == "cosine" else np.inf)
+	np.testing.assert_allclose(distances[:, :n], np.sort(cdist(x, x, metric), axis=1),
+	                           rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("option", ["max_candidates", "leaf_size", "search_tree_leaf_size"])
+def test_invalid_build_sizes(data, option):
+	with pytest.raises(ValueError, match=option):
+		_build(data, **{option: 0})
+
+
 # ----------------------------------------------------------- constructor: metric
 
 
@@ -316,6 +349,30 @@ def test_init_graph_errors(data):
 	sparse_data = sp.random(40, 10, density=0.4, format="csr", random_state=0)
 	with pytest.raises(ValueError):
 		NNDescent(sparse_data, n_neighbors=5, init_graph=np.zeros((9, 5), dtype=np.int32))
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_init_graph_indices_are_checked_before_build(data, sparse):
+	x = sp.csr_array(data) if sparse else data
+	for invalid in (-2, len(data), 0.5):
+		graph = np.full((len(data), 3), invalid)
+		with pytest.raises(ValueError, match="init_graph"):
+			NNDescent(x, init_graph=graph)
+		with pytest.raises(ValueError, match="init_graph"):
+			NNDescent(x, init_graph=graph, init_dist=np.ones(graph.shape))
+
+
+def test_failed_build_restores_threads(data, monkeypatch):
+	before = numba.get_num_threads()
+
+	def fail(*args, **kwargs):
+		assert numba.get_num_threads() == 1
+		raise RuntimeError("forest failed")
+
+	monkeypatch.setattr(NNDescent, "_build_init_forest", fail)
+	with pytest.raises(RuntimeError, match="forest failed"):
+		_build(data, n_jobs=1)
+	assert numba.get_num_threads() == before
 
 
 def test_random_state_makes_builds_reproducible(data):
@@ -537,6 +594,9 @@ def test_query_indices_and_return_distances_false(index, queries):
 
 
 def test_query_error_paths(index):
+	for k in (0, False, 1.5):
+		with pytest.raises(ValueError, match="k must be"):
+			index.query_indices(np.zeros((2, 8), dtype=np.float32), k=k)
 	with pytest.raises(ValueError):
 		index.query(np.zeros((3, 5), dtype=np.float32))
 	with pytest.raises(ValueError):
@@ -602,6 +662,8 @@ def test_sparse_index_query_matches_brute_force(sparse_pair):
 def test_sparse_query_input_types_agree(sparse_pair):
 	train, test = sparse_pair
 	index = _build(train)
+	with pytest.raises(ValueError, match="features"):
+		index.query(test[:, :-1])
 	reference = index.query(test, k=5, epsilon=0.3)[0]
 	np.testing.assert_array_equal(
 		index.query(sp.csr_array(test), k=5, epsilon=0.3)[0], reference
@@ -755,6 +817,24 @@ def test_update_error_paths(data):
 		index.update(xs_updated=np.zeros((3, 2), dtype=np.float32), updated_indices=[0, 1, 2])
 	with pytest.raises(ValueError):
 		index.update(xs_fresh=np.zeros((2, 3), dtype=np.float32))
+
+
+def test_invalid_update_leaves_prepared_index_unchanged(data):
+	index = _build(data)
+	index.prepare()
+	before = index._raw_data.copy()
+	for bad in (-1, len(data)):
+		with pytest.raises(ValueError, match="updated_indices"):
+			index.update(xs_updated=data[:2], updated_indices=[0, bad])
+	with pytest.raises(ValueError, match="features"):
+		index.update(xs_updated=data[:2, :1], updated_indices=[0, 1])
+	with pytest.raises(ValueError, match="features"):
+		index.update(xs_fresh=data[:1, :3])
+	np.testing.assert_array_equal(index._raw_data, before)
+	index.compress_index()
+	with pytest.raises(ValueError, match="compressed"):
+		index.update(xs_fresh=data[:1])
+	np.testing.assert_array_equal(index._raw_data, before)
 
 
 # --------------------------------------------------------------------- pickling

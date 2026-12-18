@@ -23,6 +23,8 @@ All distances here are euclidean; cosine data must be L2-normalised first.
 import numpy as np
 import numba
 
+from pynndescent.utils import _check_count
+
 FLOAT32_EPS = np.finfo(np.float32).eps
 
 
@@ -42,6 +44,8 @@ def _row_top_s(values, s):
 def _row_top_s_offset(values, offsets, s):
     """``_row_top_s`` of ``values + offsets[None, :]``, without forming the sum."""
     n, c = values.shape
+    if s < 1 or s > c or offsets.shape[0] != c:
+        raise ValueError("top-s selection needs 1 <= s <= column count and one offset per column")
     out_idx = np.empty((n, s), dtype=np.int32)
     out_val = np.empty((n, s), dtype=np.float32)
     next_val = np.empty(n, dtype=np.float32)
@@ -261,7 +265,9 @@ def emeans(
         the float32 rows at positions ``idx``, in that order; it lets the sample
         stay on disk.
     n_clusters: int
+        Number of centroids to fit.
     n_epochs: int (default 2)
+        Number of shuffled passes over the rows.
     batch_size, peak_step: optional
         Default to the paper's fitted laws.
     revival: "mass" or "none"
@@ -274,6 +280,7 @@ def emeans(
         most one chunk is in memory at a time. Defaults to the whole sample. Every
         batch is still a uniform draw from the sample.
     random_state: int, RandomState or None
+        Controls the initial centroids and the order of the training rows.
 
     Returns
     -------
@@ -284,7 +291,8 @@ def emeans(
     else:
         source = _ArrayRows(np.ascontiguousarray(X, dtype=np.float32))
     n, d = source.shape
-    k = int(n_clusters)
+    k = _check_count("n_clusters", n_clusters)
+    n_epochs = _check_count("n_epochs", n_epochs)
     if k < 1 or k > n:
         raise ValueError(f"n_clusters must be in [1, {n}], got {k}")
     rng = np.random.RandomState(random_state) if not isinstance(
@@ -293,15 +301,15 @@ def emeans(
 
     if batch_size is None:
         batch_size = emeans_batch_size(n, k, n_epochs)
-    batch_size = int(min(batch_size, n))
+    batch_size = min(_check_count("batch_size", batch_size), n)
     if peak_step is None:
         peak_step = emeans_peak_step(n, k, batch_size, n_epochs)
-    n_batches = n // batch_size
+    n_batches = (n + batch_size - 1) // batch_size
     total = max(1, n_epochs * n_batches)
     if chunk_rows is None:
         chunk_batches = n_batches
     else:
-        chunk_batches = max(1, int(chunk_rows) // batch_size)
+        chunk_batches = max(1, _check_count("chunk_rows", chunk_rows) // batch_size)
 
     if init == "k-means++":
         seeds = _kmeanspp(source, k, rng)
@@ -341,6 +349,12 @@ def emeans(
             )
             counts = (1.0 - a) * counts + a * n_j
             sums = (1.0 - a) * sums + a * s_j
+            # At a full step an unassigned centroid loses even its seed mass.
+            # Retain its previous position until it gets a row or is revived.
+            empty = counts == 0
+            if empty.any():
+                counts[empty] = 1e-10
+                sums[empty] = centroids[empty].astype(np.float64) * 1e-10
             errors = (1.0 - a) * errors + a * e_j
 
             if is_last:
@@ -438,7 +452,7 @@ def balance_offsets(
     centroids,
     spill,
     cap,
-    n_iter=300,
+    n_iter=400,
     step=0.5,
     tol=0.0,
     verbose=False,
@@ -462,6 +476,7 @@ def balance_offsets(
     X = np.ascontiguousarray(X, dtype=np.float32)
     n = X.shape[0]
     k = centroids.shape[0]
+    spill = _check_count("spill", spill)
     if spill >= k:
         raise ValueError("spill must be smaller than the number of clusters")
     base = power_values(X, centroids)
@@ -515,10 +530,17 @@ def assign_top_s(
     labels: array (n, spill) int32, sorted by power distance; -1 where trimmed.
     margins: array (n, spill) float32; 0 in column 0.
     """
+    spill = _check_count("spill", spill)
+    if spill > len(centroids):
+        raise ValueError("spill cannot exceed the number of clusters")
     vals = power_values(X, centroids, centroid_sqnorms, offsets)
     labels, top_vals, _ = _row_top_s(vals, spill)
+    if np.any(labels < 0):
+        raise ValueError("Could not assign every row to finite power distances")
     if centroid_dists is None:
         centroid_dists = centroid_distance_matrix(centroids)
+    elif centroid_dists.shape != (len(centroids), len(centroids)):
+        raise ValueError("centroid_dists must be a square matrix of centroid distances")
     margins = _power_margins(top_vals, labels, centroid_dists)
     if trim_radius is not None and spill > 1:
         trim = margins > trim_radius
@@ -546,17 +568,30 @@ def certify(
 
     Returns
     -------
-    n_uncertified: array (n,) int32, number of such clusters per row.
-    worst: array (n, max_report) int32, the most-violated clusters (smallest bound
-        relative to ``kth_dist`` first), -1 padded.
+    n_uncertified: array (n,) int32
+        Number of uncertified clusters per row.
+    worst: array (n, max_report) int32
+        Cluster IDs in increasing order of the bound relative to
+        ``kth_dist``, padded with -1.
     """
+    max_report = _check_count("max_report", max_report)
+    labels = np.asarray(labels)
+    kth_dist = np.ascontiguousarray(kth_dist, dtype=np.float32)
+    if (labels.ndim != 2 or labels.shape[0] != len(X)
+            or not np.issubdtype(labels.dtype, np.integer)
+            or (labels.size and (labels.min() < -1 or labels.max() >= len(centroids)))):
+        raise ValueError("labels must have one row per point and valid cluster indices or -1")
+    if kth_dist.shape != (len(X),):
+        raise ValueError("kth_dist must have one distance per point")
     vals = power_values(X, centroids, centroid_sqnorms, offsets)
     if centroid_dists is None:
         centroid_dists = centroid_distance_matrix(centroids)
+    elif centroid_dists.shape != (len(centroids), len(centroids)):
+        raise ValueError("centroid_dists must be a square matrix of centroid distances")
     return _certify_rows(
         vals,
         np.ascontiguousarray(labels, dtype=np.int32),
         centroid_dists,
-        np.ascontiguousarray(kth_dist, dtype=np.float32),
+        kth_dist,
         max_report,
     )

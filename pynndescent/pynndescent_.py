@@ -2,6 +2,7 @@
 #
 # License: BSD 2 clause
 
+from contextlib import contextmanager
 from warnings import catch_warnings, simplefilter, warn
 import inspect
 import numbers
@@ -27,6 +28,7 @@ import pynndescent.sparse_nndescent as sparse_nnd
 import pynndescent.distances as pynnd_dist
 
 from pynndescent.utils import (
+    _check_count,
     finish_query_alternative_hellinger,
     finish_query_no_correction,
     finish_query_sqrt,
@@ -129,6 +131,19 @@ INT32_MIN = np.iinfo(np.int32).min + 1
 INT32_MAX = np.iinfo(np.int32).max - 1
 
 FLOAT32_EPS = np.finfo(np.float32).eps
+
+
+@contextmanager
+def _numba_threads(n_jobs):
+    if n_jobs in (None, -1):
+        yield
+        return
+    previous = numba.get_num_threads()
+    numba.set_num_threads(n_jobs)
+    try:
+        yield
+    finally:
+        numba.set_num_threads(previous)
 
 
 def _canonicalize_sparse_data(data):
@@ -379,13 +394,14 @@ def init_rp_tree(data, dist, current_graph, leaf_array, n_threads=8):
     cache=False,
 )
 def init_random(n_neighbors, data, heap, dist, rng_state):
+    if data.shape[0] < 2:
+        return
     for i in range(data.shape[0]):
         if heap[0][i, 0] < 0.0:
             for j in range(n_neighbors - np.sum(heap[0][i] >= 0.0)):
                 idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
-                if data.shape[0] > 1:
-                    while idx == i:
-                        idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
+                while idx == i:
+                    idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
                 d = dist(data[idx], data[i])
                 checked_flagged_heap_push(
                     heap[1][i], heap[0][i], heap[2][i], d, idx, np.uint8(1)
@@ -1442,8 +1458,13 @@ class NNDescent:
         propagation_width=None,
     ):
 
-        if n_neighbors < 1:
-            raise ValueError(f"n_neighbors must be at least 1, got {n_neighbors}")
+        n_neighbors = _check_count("n_neighbors", n_neighbors)
+        if max_candidates is not None:
+            max_candidates = _check_count("max_candidates", max_candidates)
+        if leaf_size is not None:
+            leaf_size = _check_count("leaf_size", leaf_size)
+        if search_tree_leaf_size is not None:
+            search_tree_leaf_size = _check_count("search_tree_leaf_size", search_tree_leaf_size)
 
         # Decided on the input as given, before check_array may copy or convert it.
         if getattr(data, "dtype", None) == np.float32 and (
@@ -1473,6 +1494,23 @@ class NNDescent:
             raise ValueError(
                 "metric='nan_euclidean' is only supported for dense data"
             )
+
+        if init_graph is not None:
+            init_graph = np.asarray(init_graph)
+            if init_graph.ndim != 2 or init_graph.shape[0] != data.shape[0]:
+                raise ValueError("Init graph size does not match dataset size!")
+            if not np.issubdtype(init_graph.dtype, np.integer):
+                raise ValueError("init_graph must contain integer indices")
+            if init_graph.size and (
+                init_graph.min() < -1 or init_graph.max() >= data.shape[0]
+            ):
+                raise ValueError("init_graph indices must be -1 or valid data row indices")
+            if init_dist is not None:
+                init_dist = np.asarray(init_dist)
+                if init_graph.shape != init_dist.shape:
+                    raise ValueError(
+                        "The shapes of init graph and init distances do not match!"
+                    )
 
         if propagation_width is not None:
             if (
@@ -1645,11 +1683,12 @@ class NNDescent:
         for i in range(10):
             _ = tau_rand_int(self.search_rng_state)
 
-        # Set threading constraints (the forest build is numba-parallel too)
-        self._original_num_threads = numba.get_num_threads()
-        if self.n_jobs != -1 and self.n_jobs is not None:
-            numba.set_num_threads(self.n_jobs)
+        with _numba_threads(self.n_jobs):
+            self._build_neighbor_graph(init_graph, init_dist, current_random_state)
 
+    def _build_neighbor_graph(self, init_graph, init_dist, current_random_state):
+        data = self._raw_data
+        n_trees, n_iters, verbose = self.n_trees, self.n_iters, self.verbose
         if self.tree_init:
             if verbose:
                 if self.tree_init == "leaders":
@@ -1678,8 +1717,6 @@ class NNDescent:
             if init_graph is None:
                 _init_graph = EMPTY_GRAPH
             else:
-                if init_graph.shape[0] != self._raw_data.shape[0]:
-                    raise ValueError("Init graph size does not match dataset size!")
                 _init_graph = make_heap(init_graph.shape[0], self.n_neighbors)
                 _init_graph = sparse_initalize_heap_from_graph_indices(
                     _init_graph,
@@ -1717,16 +1754,10 @@ class NNDescent:
             if init_graph is None:
                 _init_graph = EMPTY_GRAPH
             else:
-                if init_graph.shape[0] != self._raw_data.shape[0]:
-                    raise ValueError("Init graph size does not match dataset size!")
                 _init_graph = make_heap(init_graph.shape[0], self._build_width)
                 if init_dist is None:
                     _init_graph = initalize_heap_from_graph_indices(
                         _init_graph, init_graph, data, self._distance_func
-                    )
-                elif init_graph.shape != init_dist.shape:
-                    raise ValueError(
-                        "The shapes of init graph and init distances do not match!"
                     )
                 else:
                     _init_graph = initalize_heap_from_graph_indices_and_distances(
@@ -1746,8 +1777,6 @@ class NNDescent:
                 " Results may be less than ideal. Try re-running with"
                 " different parameters."
             )
-
-        numba.set_num_threads(self._original_num_threads)
 
     @property
     def _build_width(self):
@@ -2078,12 +2107,10 @@ class NNDescent:
             self._init_search_function()
 
     def _init_search_graph(self):
+        with _numba_threads(self.n_jobs):
+            self._build_search_graph()
 
-        # Set threading constraints
-        self._original_num_threads = numba.get_num_threads()
-        if self.n_jobs != -1 and self.n_jobs is not None:
-            numba.set_num_threads(self.n_jobs)
-
+    def _build_search_graph(self):
         # Determine search tree parameters (use dedicated params or fall back to init params)
         # Independent of the construction leaf_size: VIBE sweeps show search
         # QPS flat for 24..48 point leaves and falling beyond (-4% at 96).
@@ -2399,8 +2426,6 @@ class NNDescent:
             if hasattr(self, "_rp_forest"):
                 del self._rp_forest
             del self._neighbor_graph
-
-        numba.set_num_threads(self._original_num_threads)
 
     @staticmethod
     def _compute_max_data_norm(data):
@@ -4031,6 +4056,7 @@ class NNDescent:
         pre_normalized,
     ):
         """query() on the indexed data as stored (see query for the parameters)."""
+        k = _check_count("k", k)
         if not hasattr(self, "_search_graph") or not hasattr(self, "_search_function"):
             self.prepare()
 
@@ -4072,6 +4098,8 @@ class NNDescent:
                             query_data, csr_array
                         ):
                             query_data = csr_array(query_data, dtype=np.float32)
+                    if query_data.shape[1] != n_features:
+                        raise ValueError(f"query_data must have {n_features} features")
                     query_data = _canonicalize_sparse_data(query_data)
                     indices, dists, _ = search_function(
                         query_data.indices,
@@ -4245,6 +4273,8 @@ class NNDescent:
             query_data = check_array(query_data, accept_sparse="csr", dtype=np.float32)
             if not isspmatrix_csr(query_data) and not isinstance(query_data, csr_array):
                 query_data = csr_array(query_data, dtype=np.float32)
+            if query_data.shape[1] != self.dim:
+                raise ValueError(f"query_data must have {self.dim} features")
             query_data = _canonicalize_sparse_data(query_data)
 
             indices, dists, _ = self._search_function(
@@ -4275,8 +4305,8 @@ class NNDescent:
                 indices = indices[:, :k]
                 dists = dists[:, :k]
 
-        # Sort to input graph_data order
-        indices = self._vertex_order[indices]
+        # An unfilled heap entry must not select the last vertex.
+        indices = np.where(indices < 0, -1, self._vertex_order[indices])
 
         if not return_distances:
             return indices
@@ -4381,6 +4411,8 @@ class NNDescent:
         error_sparse_to_do = NotImplementedError("Sparse update not complete yet")
         if self._is_sparse:
             raise error_sparse_to_do
+        if not hasattr(self, "_neighbor_graph"):
+            raise ValueError("Cannot update a compressed index without a neighbor graph")
         if query_neighbors is not None and query_sample is None:
             raise ValueError("query_neighbors requires query_sample")
         current_random_state = check_random_state(self.random_state)
@@ -4393,9 +4425,10 @@ class NNDescent:
                 xs_updated,
                 allow_nan=(self.metric == "nan_euclidean"),
                 dtype=self._input_dtype,
-                accept_sparse="csr",
                 order="C",
             )
+            if xs_updated.shape[1] != self.dim:
+                raise ValueError(f"xs_updated must have {self.dim} features")
             if self.metric == "dot":
                 xs_updated = normalize(xs_updated, norm="l2", copy=True)
             if updated_indices is None:
@@ -4418,6 +4451,8 @@ class NNDescent:
                         f"Number of updated indices ({n1}) must match "
                         f"number of rows of xs_updated ({n2})."
                     )
+                if any(i < 0 or i >= self._raw_data.shape[0] for i in updated_indices):
+                    raise ValueError("updated_indices must be valid data row indices")
         else:
             if updated_indices is not None:
                 warn(
@@ -4445,9 +4480,10 @@ class NNDescent:
                 xs_fresh,
                 allow_nan=(self.metric == "nan_euclidean"),
                 dtype=self._input_dtype,
-                accept_sparse="csr",
                 order="C",
             )
+            if xs_fresh.shape[1] != self.dim:
+                raise ValueError(f"xs_fresh must have {self.dim} features")
             if self.metric == "dot":
                 xs_fresh = normalize(xs_fresh, norm="l2", copy=True)
             if self._mips_max_norm is not None:
@@ -4890,14 +4926,18 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
 
         if self.verbose:
             print(ts(), "Constructing neighbor matrix")
-        result = coo_array((n_samples_transform, self.n_samples_fit), dtype=np.float32)
-        result.row = np.repeat(
-            np.arange(indices.shape[0], dtype=np.int32), indices.shape[1]
-        )
-        result.col = indices.ravel()
-        result.data = distances.ravel()
-
-        return result.tocsr()
+        # Incomparable rows (e.g. no shared non-NaN features) have -1 padding.
+        rows = np.repeat(np.arange(indices.shape[0], dtype=np.int32), indices.shape[1])
+        cols = indices.ravel()
+        values = distances.ravel()
+        if cols.size and cols.min() < 0:
+            keep = cols >= 0
+            rows, cols, values = rows[keep], cols[keep], values[keep]
+        return coo_array(
+            (values, (rows, cols)),
+            shape=(n_samples_transform, self.n_samples_fit),
+            dtype=np.float32,
+        ).tocsr()
 
     def fit_transform(self, X, y=None, **fit_params):
         """Fit to graph_data, then transform it.

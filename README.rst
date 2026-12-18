@@ -156,11 +156,14 @@ Installing
 PyNNDescent is designed to be easy to install being a pure python module with
 relatively light requirements:
 
+* Python >= 3.11
 * numpy >= 1.23
 * scipy >= 1.9
 * scikit-learn >= 1.1
 * numba >= 0.57
+* llvmlite >= 0.40
 * joblib >= 0.11
+* threadpoolctl >= 2.0
 
 all of which should be pip or conda installable. The easiest way to install should be
 via conda:

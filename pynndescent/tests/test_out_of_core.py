@@ -61,6 +61,12 @@ def test_emeans_without_revival(blobs):
     assert np.all(np.isfinite(c))
 
 
+def test_emeans_includes_partial_batch():
+    data = np.arange(11, dtype=np.float32)[:, None]
+    centers = emeans(data, 1, batch_size=5, n_epochs=1, random_state=0)
+    np.testing.assert_allclose(centers, [[5.0]])
+
+
 def test_emeans_chunked_source_matches_in_memory(blobs, tmp_path):
     # Reading the sample in chunks from disk replays exactly the same batches.
     path = str(tmp_path / "x.npy")
@@ -272,6 +278,131 @@ def test_invalid_arguments(blobs):
         build_knn_graph(blobs)
     with pytest.raises(ValueError):
         build_knn_graph(blobs, n_clusters=4, spill=4)
+
+
+@pytest.mark.parametrize("option", [
+    "memory_budget_rows", "n_neighbors", "block_size", "merge_range_rows",
+    "sample_size", "emeans_epochs", "spill",
+])
+def test_reject_zero_sizes(blobs, option):
+    with pytest.raises(ValueError, match=option):
+        build_knn_graph(blobs[:100], **{option: 0})
+
+
+def test_invalid_coarse_kernel_inputs(blobs):
+    from pynndescent.out_of_core_query import merge_probes
+
+    x, centers = blobs[:10], blobs[10:12]
+    with pytest.raises(ValueError, match="spill"):
+        assign_top_s(x, centers, 3)
+    labels, _ = assign_top_s(x, centers, 1)
+    with pytest.raises(ValueError, match="max_report"):
+        certify(x, labels, np.ones(10), centers, max_report=0)
+    with pytest.raises(ValueError, match="kth_dist"):
+        certify(x, labels, np.ones(9), centers)
+    with pytest.raises(ValueError, match="labels"):
+        certify(x, labels + 2, np.ones(10), centers)
+    with pytest.raises(ValueError, match="matching"):
+        merge_probes(labels[:, None, :], np.ones((1, 1, 1)), 2)
+    with pytest.raises(ValueError, match="k must"):
+        merge_probes(labels[:, None, :], np.ones((10, 1, 1)), 0)
+    idx, dist = merge_probes(labels[:, None, :], np.full((10, 1, 1), 9.0), 1, "l2")
+    np.testing.assert_array_equal(idx, labels)
+    np.testing.assert_allclose(dist, 3.0)
+
+
+def test_empty_shards_and_default_seed_resume(tmp_path):
+    # Tied assignments can leave entire clusters empty.
+    data = np.ones((30, 4), dtype=np.float32)
+    kw = dict(n_neighbors=3, n_clusters=4, spill=1, memory_budget_rows=40,
+              preflight_queries=0, work_dir=tmp_path)
+    ids, dist = build_knn_graph(data, **kw)
+    assert np.isfinite(np.load(tmp_path / "centroids.npy")).all()
+    assert (ids >= 0).all()
+    assert (dist == 0).all()
+    again, distances = build_knn_graph(data, block_size=8, **kw)
+    np.testing.assert_array_equal(again, ids)
+    del ids, dist, again, distances
+    changed = data.copy()
+    changed[-1, 1] += 1
+    with pytest.raises(ValueError, match="different settings or data"):
+        build_knn_graph(changed, **kw)
+    for extra in ({"cap_headroom": 0.05}, {"nndescent_kwds": {"n_iters": 1}}):
+        with pytest.raises(ValueError, match="different settings"):
+            build_knn_graph(data, **kw, **extra)
+    for extra in ({"random_state": -1}, {"random_state": 2**32}, {"spill_tau": 1}):
+        with pytest.raises(ValueError, match=next(iter(extra))):
+            build_knn_graph(data, overwrite=True, **kw, **extra)
+        assert (tmp_path / "final.done").is_file()
+    other = [tmp_path / "notes.txt", tmp_path / "graphs" / "user.txt"]
+    for path in other:
+        path.write_text("keep")
+    build_knn_graph(changed, overwrite=True, random_state=2**32 - 1, **kw)
+    assert all(path.read_text() == "keep" for path in other)
+
+
+def test_overwrite_refuses_unrelated_directory(tmp_path, blobs):
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    with pytest.raises(ValueError, match="work_dir"):
+        build_knn_graph(blobs[:60], n_clusters=4, work_dir=tmp_path, overwrite=True)
+    assert config.read_text() == "{}"
+    assert list(tmp_path.iterdir()) == [config]
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../other", "/tmp/index", "a/b",
+                                  r"a\b", "C:drive", "rows_rcm", "rows_cluster"])
+def test_global_index_name_is_local(tmp_path, name):
+    from pynndescent.out_of_core_query import GlobalIndex, prepare_global
+
+    (tmp_path / "final.done").touch()
+    with pytest.raises(ValueError, match="name"):
+        prepare_global(tmp_path, name=name)
+    with pytest.raises(ValueError, match="name"):
+        GlobalIndex(tmp_path, name=name)
+    assert not (tmp_path / "global").exists()
+
+
+def test_global_squared_distances_and_seed(tmp_path, blobs):
+    from pynndescent.out_of_core_query import GlobalIndex, prepare_global, query_partitions
+
+    # Seed 1 gives a negative first draw in the signed NNDescent RNG state.
+    data, queries = blobs[:200], blobs[200:205]
+    kw = dict(n_clusters=4, spill=2, n_neighbors=5, random_state=1,
+              preflight_queries=0, metric="sqeuclidean", work_dir=tmp_path)
+    build_knn_graph(data, **kw)
+    prepare_global(tmp_path)
+    index = GlobalIndex(tmp_path)
+    idx, dist = index.query(queries, k=3)
+    assert (idx >= 0).all()
+    expected = ((data[idx] - queries[:, None, :]) ** 2).sum(axis=-1)
+    np.testing.assert_allclose(dist, expected, rtol=1e-5)
+    with pytest.raises(ValueError, match="n_probes"):
+        query_partitions(tmp_path, queries, k=3, n_probes=0)
+    with pytest.raises(ValueError, match="finite"):
+        index.query(np.full_like(queries, np.nan), k=3)
+    del index
+    build_knn_graph(data, **kw, refine_probes=1)
+    with pytest.raises(ValueError, match="prepare_global"):
+        GlobalIndex(tmp_path)
+    prepare_global(tmp_path)
+    build_knn_graph(data, **kw, refine_probes=2)
+    with pytest.raises(ValueError, match="prepare_global"):
+        GlobalIndex(tmp_path)
+    prepare_global(tmp_path)
+    build_knn_graph(data, **kw, overwrite=True)
+    with pytest.raises(ValueError, match="prepare_global"):
+        GlobalIndex(tmp_path)
+
+
+def test_invalid_out_of_core_rows(blobs):
+    data = blobs[:100].copy()
+    data[0] = 0
+    with pytest.raises(ValueError, match="nonzero"):
+        build_knn_graph(data, n_clusters=4, metric="cosine")
+    data[0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        build_knn_graph(data, n_clusters=4)
 
 
 def test_block_store_pickles_paths_not_data(blobs, tmp_path):
