@@ -809,6 +809,32 @@ def test_count_new_occurrences_matches_reference(n_threads):
 	np.testing.assert_array_equal(occ, _reference_occurrences(indices, flags))
 
 
+@pytest.mark.parametrize("n_threads", [1, 3, 8])
+def test_count_new_occurrences_reuses_reverse_buckets(n_threads):
+	rs = np.random.RandomState(700 + n_threads)
+	n, k = 53, 8
+	idx, _, flags = _random_knn_graph(rs, n, k, flag_probability=1.0)
+	occ = np.empty(n, np.int32)
+	src = np.empty(n * k, np.int32)
+	dst = np.empty_like(src)
+	bounds = np.zeros((n_threads, n_threads + 1), np.int64)
+	step = n // n_threads + 1
+	for old in (False, True):
+		flags[0, 0] = 0 if old else 1
+		flags[-1, -1] = 2
+		found = U.count_new_occurrences(idx, flags, n_threads, occ, dst, bounds, src)
+		assert found == old
+		np.testing.assert_array_equal(occ, _reference_occurrences(idx, flags))
+		for t in range(n_threads):
+			for b in range(n_threads):
+				start, end = bounds[t, b:b+2]
+				got = list(zip(src[start:end], dst[start:end]))
+				want = [(i, v) for i in range(t*step, min((t+1)*step, n))
+				        for v, f in zip(idx[i], flags[i]) if f == 1 and v >= 0
+				        and v // step == b and b != t]
+				assert got == want
+
+
 def _hub_graph(rs, n, k, hub):
 	"""A kNN-style graph where every row lists ``hub`` as a new neighbour."""
 	indices, distances, flags = _random_knn_graph(rs, n, k, flag_probability=1.0)
@@ -1847,7 +1873,8 @@ def _kernel_data(kernel, rs, n, dim):
 
 @pytest.mark.parametrize("kernel", [1, 2])
 @pytest.mark.parametrize("max_updates", [5, 6, 7, 400])
-def test_generate_graph_update_array_batched_matches_reference(kernel, max_updates):
+@pytest.mark.parametrize("reorder", [False, True])
+def test_generate_graph_update_array_batched_matches_reference(kernel, max_updates, reorder):
 	"""Check generate graph update array batched matches reference."""
 	rs = np.random.RandomState(80 + kernel)
 	n, dim, block, n_threads = 45, 7, 13, 3
@@ -1860,9 +1887,12 @@ def test_generate_graph_update_array_batched_matches_reference(kernel, max_updat
 	graph = (np.zeros((n, 3), dtype=np.int32), hd, np.zeros((n, 3), dtype=np.uint8))
 	update_array = np.zeros((n_threads, max_updates, 3), dtype=np.float32)
 	counts = np.zeros(n_threads, dtype=np.int64)
+	order = np.array([0, 11, 5, 8, 1, 3, 12], dtype=np.int32) if reorder else None
 	kernels.generate_graph_update_array_batched(
-		update_array, counts, new_blk, old_blk, graph, data, kernel, n_threads
+		update_array, counts, new_blk, old_blk, graph, data, kernel, n_threads, order
 	)
+	if reorder:
+		new_blk, old_blk = new_blk[order], old_blk[order]
 	ref = _ref_sqeuclid if kernel == 1 else _ref_alt_dot
 	expected = _ref_join_updates(new_blk, old_blk, hd, data, n_threads, max_updates, ref, True)
 	assert sum(len(e) for e in expected) > 0
@@ -1891,3 +1921,49 @@ def test_generate_graph_update_array_batched_agrees_with_pairwise_generator(kern
 	_assert_updates_match(
 		_unpack_updates(ua2, c2), _as_one_sided(_unpack_updates(ua1, c1), hd), rtol=1e-3
 	)
+
+
+def test_packed_candidates_skip_holes_and_preserve_order():
+	new = np.array([-1, 5, -1, 7, 1, -1], dtype=np.int32)
+	old = np.array([2, -1, 5, 6], dtype=np.int32)
+	row = np.empty(len(new) + len(old), dtype=np.int32)
+	n_new, end = kernels.pack_candidates(new, old, row)
+	assert (n_new, end) == (3, 6)
+	np.testing.assert_array_equal(row[:end], [5, 7, 1, 2, 5, 6])
+	assert kernels.pack_candidates(np.full_like(new, -1), old, row) == (0, 0)
+
+
+def test_candidate_order_only_visits_active_pivots_once():
+	active = np.array([0, 1, 1, 0, 1, 0], dtype=np.uint8)
+	leaves = np.array([3, 4, 1, 0, 5, 2], dtype=np.int64)
+	for it in (0, 3):
+		np.testing.assert_array_equal(U.candidate_order(active, leaves, it), [1, 2, 4])
+	for it in (1, 2):
+		np.testing.assert_array_equal(U.candidate_order(active, leaves, it), [4, 1, 2])
+		np.testing.assert_array_equal(U.candidate_order(active, leaves[:0], it), [1, 2, 4])
+	assert not len(U.candidate_order(active * 0, leaves, 1))
+
+
+def test_propagation_width_limits_forward_and_reverse_without_truncating_heap():
+	n, k, width, nt = 13, 5, 2, 3
+	indices = (np.arange(n, dtype=np.int32)[:, None] + np.arange(1, k+1, dtype=np.int32)) % n
+	distances = np.tile(np.array([9, 6, 3, 2, 5], dtype=np.float32), (n, 1))
+	flags = np.ones((n, k), dtype=np.uint8)
+	flags[:, 2] = 0
+	graph = (indices.copy(), distances.copy(), flags)
+	ws = _owner_workspace(n, n, width, nt)
+	new, old = U.build_candidates_owner(
+		graph, n, _new_state(4), nt, ws["new_idx"], ws["new_pri"], ws["old_idx"],
+		ws["old_pri"], ws["active"], ws["reverse_dst"], ws["reverse_src"],
+		ws["bounds"], 2.0*n, 17, width,
+	)
+	for i in range(n):
+		assert _row_set(new[i]) == {(i + 4) % n, (i - 4) % n}
+		assert _row_set(old[i]) == {(i + 3) % n, (i - 3) % n}
+	np.testing.assert_array_equal(graph[0], indices)
+	np.testing.assert_array_equal(graph[1], distances)
+	np.testing.assert_array_equal(flags, np.tile([2, 2, 0, 0, 2], (n, 1)))
+	# An excluded edge can enter the core after exact rescoring.
+	graph[1][:, 4] = 1
+	U.restrict_propagation(graph[1], flags, width)
+	np.testing.assert_array_equal(flags, np.tile([2, 2, 2, 0, 1], (n, 1)))

@@ -227,3 +227,84 @@ def dot_u4(typingctx, codes, row, query):
 def dot4_u4(typingctx, codes, row0, row1, row2, row3, query):
     """``dot_u4`` for four rows at once (sharing the query loads)."""
     return _typer(4, True)(typingctx, codes, row0, row1, row2, row3, query)
+
+
+def _emit_dots_4x4(context, builder, sig, args, nibbles=False):
+    """16 sums: query a (args[5 + a]) against code row b (args[1 + b]), as
+    ``(a0b0, a0b1, a0b2, a0b3, a1b0, ...)``. Each 64-byte chunk is loaded
+    once per row and per query and feeds four accumulators. With
+    ``nibbles`` each query has a low and a high nibble plane, and both of a
+    row's planes feed the same accumulator."""
+    codes_type = sig.args[0]
+    row_pointers = [
+        _row_pointer(context, builder, codes_type, args[0], args[1 + r], sig.args[1 + r])
+        for r in range(4)
+    ]
+    planes = 2 if nibbles else 1
+    query_pointers = [
+        [
+            _row_pointer(context, builder, sig.args[5 + a], args[5 + a],
+                         context.get_constant(types.intp, h), types.intp)
+            for h in range(planes)
+        ]
+        for a in range(4)
+    ]
+    query = context.make_array(sig.args[5])(context, builder, args[5])
+    width = builder.extract_value(query.shape, 1)
+    accumulators = [[_Accumulator(builder) for _ in range(4)] for _ in range(4)]
+    mask = ir.Constant(_V64I8, [15] * 64)
+    shift = ir.Constant(_V32I16, [4] * 32)
+    n_chunks = builder.lshr(width, ir.Constant(width.type, 6))
+    with cgutils.for_range(builder, n_chunks) as loop:
+        offset = builder.shl(loop.index, ir.Constant(width.type, 6))
+        weights = [[_load_chunk(builder, q, offset) for q in qs] for qs in query_pointers]
+        for b in range(4):
+            chunk = _load_chunk(builder, row_pointers[b], offset)
+            if nibbles:
+                low = builder.and_(chunk, mask)
+                high = builder.and_(
+                    builder.bitcast(builder.lshr(builder.bitcast(chunk, _V32I16), shift), _V64I8),
+                    mask,
+                )
+                for a in range(4):
+                    accumulators[a][b].add(low, weights[a][0])
+                    accumulators[a][b].add(high, weights[a][1])
+            else:
+                for a in range(4):
+                    accumulators[a][b].add(chunk, weights[a][0])
+    totals = [accumulators[a][b].total() for a in range(4) for b in range(4)]
+    return context.make_tuple(builder, sig.return_type, totals)
+
+
+@intrinsic
+def dot4x4_u8(typingctx, codes, row0, row1, row2, row3, query0, query1, query2, query3):
+    """``dot_u8`` of four queries (each a (1, n_bytes) int8 array of the same
+    width) against four code rows: a 4x4 register tile. Returns the 16 sums
+    query-major: ``(q0.r0, q0.r1, q0.r2, q0.r3, q1.r0, ...)``."""
+    rows = (row0, row1, row2, row3)
+    queries = (query0, query1, query2, query3)
+    if not _is_codes(codes) or not all(_is_query(q) for q in queries):
+        return None
+    if not all(isinstance(r, types.Integer) for r in rows):
+        return None
+    sig = types.UniTuple(types.int32, 16)(codes, *rows, *queries)
+    return sig, _emit_dots_4x4
+
+
+@intrinsic
+def dot4x4_u4(typingctx, codes, row0, row1, row2, row3, query0, query1, query2, query3):
+    """``dot_u4`` of four queries (each a (2, n_bytes) int8 array: low and high
+    nibble weights) against four packed 4-bit code rows, query-major as
+    :func:`dot4x4_u8`."""
+    rows = (row0, row1, row2, row3)
+    queries = (query0, query1, query2, query3)
+    if not _is_codes(codes) or not all(_is_query(q) for q in queries):
+        return None
+    if not all(isinstance(r, types.Integer) for r in rows):
+        return None
+    sig = types.UniTuple(types.int32, 16)(codes, *rows, *queries)
+
+    def codegen(context, builder, sig, args):
+        return _emit_dots_4x4(context, builder, sig, args, nibbles=True)
+
+    return sig, codegen

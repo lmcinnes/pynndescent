@@ -973,7 +973,7 @@ def test_transformer_default_options():
 	assert params["n_neighbors"] == 30
 	assert params["metric"] == "euclidean"
 	assert params["early_termination_value"] == 0.001
-	assert params["tree_init"] is True
+	assert params["tree_init"] == "auto"
 
 
 def test_transformer_requires_fit():
@@ -1062,3 +1062,50 @@ def test_search_tree_leaf_size_is_independent_of_leaf_size():
 	index = NNDescent(data, n_neighbors=10, random_state=0, search_tree_leaf_size=48)
 	index.prepare()
 	assert index._search_forest[0].leaf_size == 48
+
+
+@pytest.mark.parametrize("progressive", [True, False])
+def test_propagation_width_keeps_only_requested_output(data, progressive):
+	kwargs = dict(leaf_size=48, max_candidates=12, progressive_build=progressive)
+	wide = _build(data, n_neighbors=22, **kwargs)
+	padded = _build(data, n_neighbors=10, propagation_width=22, **kwargs)
+	for a, b in zip(wide._neighbor_graph, padded._neighbor_graph):
+		np.testing.assert_array_equal(a[:, :10], b)
+		assert b.flags.owndata
+	assert padded.neighbor_graph[0].shape == (len(data), 10)
+
+	narrow = _build(data, n_neighbors=22, propagation_width=10, **kwargs)
+	ids, distances = narrow._neighbor_graph
+	assert ids.shape == distances.shape == (len(data), 22)
+	assert (ids >= 0).all()
+	assert (np.diff(np.sort(ids), axis=1) > 0).all()
+	assert (np.diff(distances, axis=1) >= 0).all()
+	assert not (ids == np.arange(len(data))[:, None]).any()
+	expected = ((data[:, None] - data[ids]) ** 2).sum(axis=2)
+	np.testing.assert_allclose(distances, expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("width", [8, 20])
+def test_propagation_width_seed_update_and_transformer(data, queries, width):
+	seed = _build(data)._neighbor_graph[0]
+	index = _build(data, propagation_width=width, init_graph=seed)
+	index.update(xs_fresh=queries)
+	assert index._neighbor_graph[0].shape == (len(data) + len(queries), 15)
+	assert (index._neighbor_graph[0] >= 0).all()
+	transformer = PyNNDescentTransformer(
+		n_neighbors=14, propagation_width=width, n_jobs=1, random_state=1,
+	)
+	fitted = clone(transformer).fit(data, compress_index=False)
+	assert fitted.index_.propagation_width == width
+	assert fitted.index_._neighbor_graph[0].shape == (len(data), 15)
+
+
+@pytest.mark.parametrize("width", [0, -1, 2.5, True, 300])
+def test_propagation_width_validation(data, width):
+	with pytest.raises(ValueError, match="propagation_width"):
+		_build(data, propagation_width=width)
+
+
+def test_propagation_width_requires_dense_data(data):
+	with pytest.raises(ValueError, match="dense"):
+		_build(sp.csr_matrix(data), propagation_width=10)

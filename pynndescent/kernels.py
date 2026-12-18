@@ -20,6 +20,7 @@ import numpy as np
 import numba
 
 from pynndescent.distances import squared_euclidean, alternative_dot
+from pynndescent.integer_dot import dot4x4_u8, dot_u8
 from pynndescent.utils import int32_bits_as_float32
 
 FLOAT32_MAX = np.finfo(np.float32).max
@@ -55,6 +56,57 @@ def alt_dot_from_dot(r):
     if r <= 0.0:
         return np.float32(FLOAT32_MAX)
     return np.float32(-np.log2(np.float32(r)))
+
+
+# The distance of an integer code sum is computed without fastmath, so every
+# join (tiled or not) rounds it the same way; with fastmath LLVM may reorder it
+# differently in each context, and the heaps then differ by ulps. fastmath is
+# set explicitly: numba otherwise inherits it from the (fastmath) caller that
+# first compiles the function, so the cached code depends on that caller.
+@numba.njit(cache=True, fastmath=False)
+def _sq8_sqeuclidean(off, sc, s, norm_q):
+    return (off + sc * np.float32(s)) + norm_q
+
+
+@numba.njit(cache=True, fastmath=False)
+def _sq8_alt_dot(off, sc, s):
+    return alt_dot_from_dot(np.float32(1.0) - (off + sc * np.float32(s)))
+
+
+@numba.njit(inline="always", boundscheck=False)
+def sq8_strip_sums(codes, weights, row, start, end, sums):
+    """Score up to four points against the suffix after each in a packed row.
+
+    The caller reads sums[u, c] for start + u < c < end. Keep integer
+    sums until emission so both heap writes and updates retain pair order.
+    """
+    stop = min(start + 4, end)
+    for j in range(start, stop):
+        w = weights[row[j]]
+        for c in range(j + 1, stop):
+            sums[j - start, c] = dot_u8(codes, row[c], w)
+    if stop == end:
+        return
+
+    w0 = weights[row[start]]
+    w1 = weights[row[start + 1]]
+    w2 = weights[row[start + 2]]
+    w3 = weights[row[start + 3]]
+    c = stop
+    while c + 4 <= end:
+        tile = dot4x4_u8(codes, row[c], row[c + 1], row[c + 2], row[c + 3],
+                         w0, w1, w2, w3)
+        for u in range(4):
+            for v in range(4):
+                sums[u, c + v] = tile[4 * u + v]
+        c += 4
+    while c < end:
+        q = row[c]
+        sums[0, c] = dot_u8(codes, q, w0)
+        sums[1, c] = dot_u8(codes, q, w1)
+        sums[2, c] = dot_u8(codes, q, w2)
+        sums[3, c] = dot_u8(codes, q, w3)
+        c += 1
 
 
 @numba.njit(fastmath=True, inline="always", boundscheck=False)
@@ -98,6 +150,54 @@ def _four_alt_dot(x, data, q0, q1, q2, q3):
     )
 
 
+@numba.njit(inline="always", fastmath=True)
+def dot4x4_float(x, row, a, b):
+    """Each input vector feeds four independent float32 reductions."""
+    p0, q0 = x[row[a]], x[row[b]]
+    p1, q1 = x[row[a + 1]], x[row[b + 1]]
+    p2, q2 = x[row[a + 2]], x[row[b + 2]]
+    p3, q3 = x[row[a + 3]], x[row[b + 3]]
+    s00 = s01 = s02 = s03 = np.float32(0)
+    s10 = s11 = s12 = s13 = np.float32(0)
+    s20 = s21 = s22 = s23 = np.float32(0)
+    s30 = s31 = s32 = s33 = np.float32(0)
+    for j in range(x.shape[1]):
+        s00 += p0[j] * q0[j]
+        s01 += p0[j] * q1[j]
+        s02 += p0[j] * q2[j]
+        s03 += p0[j] * q3[j]
+        s10 += p1[j] * q0[j]
+        s11 += p1[j] * q1[j]
+        s12 += p1[j] * q2[j]
+        s13 += p1[j] * q3[j]
+        s20 += p2[j] * q0[j]
+        s21 += p2[j] * q1[j]
+        s22 += p2[j] * q2[j]
+        s23 += p2[j] * q3[j]
+        s30 += p3[j] * q0[j]
+        s31 += p3[j] * q1[j]
+        s32 += p3[j] * q2[j]
+        s33 += p3[j] * q3[j]
+    return (
+        s00,
+        s01,
+        s02,
+        s03,
+        s10,
+        s11,
+        s12,
+        s13,
+        s20,
+        s21,
+        s22,
+        s23,
+        s30,
+        s31,
+        s32,
+        s33,
+    )
+
+
 @numba.njit(fastmath=True, inline="always")
 def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
     """Emit the update (p, q, d) for the endpoints whose heaps it can enter.
@@ -108,10 +208,16 @@ def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
     ``(target, ~other, d)`` (see :func:`pynndescent.utils.decode_update`), so
     the other endpoint's owner never sorts or reads them.
     """
+    return _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances[q, 0])
+
+
+@numba.njit(fastmath=True, inline="always")
+def _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, dist_thresh_q):
+    """:func:`_emit` with q's heap threshold already read."""
     # Branch-free: the slot at idx is always written (callers guarantee room)
     # and only kept, by advancing idx, when some side can take the update.
     to_p = d < dist_thresh_p
-    to_q = d < heap_distances[q, 0]
+    to_q = d < dist_thresh_q
     target = p if to_p else q
     other = q if to_p else p
     other = other if (to_p and to_q) else ~other
@@ -183,6 +289,27 @@ def _join_row(
     return idx
 
 
+@numba.njit(inline="always")
+def pack_candidates(new, old, row):
+    """Stable new then old IDs. A new ID joins the entire suffix after it.
+
+    Reservoirs are heaps, so -1 holes can be anywhere. Keep the two parts
+    distinct even when an ID occurs in both (the join skips self pairs).
+    """
+    n_new = 0
+    for q in new:
+        if q >= 0:
+            row[n_new] = q
+            n_new += 1
+    end = n_new
+    if n_new:
+        for q in old:
+            if q >= 0:
+                row[end] = q
+                end += 1
+    return n_new, end
+
+
 @numba.njit(
     parallel=True,
     fastmath=True,
@@ -198,62 +325,30 @@ def generate_graph_update_array_batched(
     data,
     kernel,
     n_threads,
+    order=None,
 ):
-    """Batched equivalent of ``utils.generate_graph_update_array`` for kernels 1 and 2."""
+    """Join the specified pivots, or all rows of a contiguous block."""
     heap_distances = current_graph[1]
-    block_size = new_candidate_block.shape[0]
-    max_new_candidates = new_candidate_block.shape[1]
+    block_size = new_candidate_block.shape[0] if order is None else len(order)
+    width = new_candidate_block.shape[1] + old_candidate_block.shape[1]
     rows_per_thread = (block_size // n_threads) + 1
 
     for t in numba.prange(n_threads):
+        row = np.empty(width, dtype=np.int32)
         idx = 0
         max_updates = update_array.shape[1]
-
-        for r in range(rows_per_thread):
-            i = t * rows_per_thread + r
-            if i >= block_size or idx >= max_updates:
+        for r in range(t * rows_per_thread, min((t + 1) * rows_per_thread, block_size)):
+            if idx >= max_updates:
                 break
-
-            for j in range(max_new_candidates):
+            i = r if order is None else order[r]
+            n_new, end = pack_candidates(new_candidate_block[i], old_candidate_block[i], row)
+            for j in range(n_new):
                 if idx >= max_updates:
                     break
-
-                p = new_candidate_block[i, j]
-                if p < 0:
-                    continue
-
-                data_p = data[p]
-                dist_thresh_p = heap_distances[p, 0]
-
-                # new-new pairs start at j + 1 (and _join_row skips q == p) to
-                # avoid self-loops, matching the pairwise implementation
+                p = row[j]
                 idx = _join_row(
-                    update_array,
-                    t,
-                    idx,
-                    max_updates,
-                    p,
-                    data_p,
-                    dist_thresh_p,
-                    new_candidate_block[i],
-                    j + 1,
-                    heap_distances,
-                    data,
-                    kernel,
-                )
-                idx = _join_row(
-                    update_array,
-                    t,
-                    idx,
-                    max_updates,
-                    p,
-                    data_p,
-                    dist_thresh_p,
-                    old_candidate_block[i],
-                    0,
-                    heap_distances,
-                    data,
-                    kernel,
+                    update_array, t, idx, max_updates, p, data[p], heap_distances[p, 0],
+                    row[:end], j + 1, heap_distances, data, kernel,
                 )
 
         n_updates_per_thread[t] = idx

@@ -171,6 +171,36 @@ def test_cosine_and_inputs(blobs, tmp_path):
     np.testing.assert_allclose(d1[rows], cos_d, atol=1e-4)
 
 
+def test_leader_shards_preserve_distances_and_resume_guard(tmp_path, monkeypatch):
+    from pynndescent import leader_init
+    from pynndescent.out_of_core import _cluster_graph
+
+    rng = np.random.default_rng(901)
+    data = rng.normal(size=(1800, 40)).astype(np.float32)
+    data /= np.linalg.norm(data, axis=1, keepdims=True)
+    options = {"tree_init": "leaders", "max_candidates": 16}
+    # Arbitrary global IDs exercise translation after scoring local neighbours.
+    ids = 2 * np.arange(len(data), dtype=np.int64)
+    found, scores = _cluster_graph(ids, data, 1, 7, 14, 42, 2, 0, options, "cosine")
+    assert (found % 2 == 0).all()
+    monkeypatch.setattr(leader_init, "MIN_SHARD_ROWS", 500)
+    auto_idx, auto_dist = _cluster_graph(
+        ids, data, 1, 7, 14, 42, 2, 0, {"max_candidates": 16}, "cosine"
+    )
+    np.testing.assert_array_equal(auto_idx, found)
+    np.testing.assert_array_equal(auto_dist, scores)
+    expected = ((data[:, None] - data[found // 2]) ** 2).sum(axis=2)
+    np.testing.assert_allclose(scores, expected, atol=2e-6)
+    kw = dict(metric="cosine", n_neighbors=7, n_clusters=5, spill=2,
+              work_dir=str(tmp_path / "leaders"), include_self=False, n_jobs=2,
+              brute_force_threshold=0, preflight_queries=0, random_state=42)
+    ii, dd = build_knn_graph(data, nndescent_kwds=options, **kw)
+    np.testing.assert_allclose(dd, 1 - np.einsum("ij,ikj->ik", data, data[ii]), atol=2e-6)
+    assert (np.diff(dd, axis=1) >= 0).all()
+    with pytest.raises(ValueError, match="different settings"):
+        build_knn_graph(data, nndescent_kwds={"tree_init": True}, **kw)
+
+
 def test_resume_and_config_guard(blobs, tmp_path):
     wd = str(tmp_path / "wd")
     kw = dict(n_neighbors=8, n_clusters=8, spill=2, random_state=5, work_dir=wd)

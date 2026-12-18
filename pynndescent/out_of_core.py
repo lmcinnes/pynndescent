@@ -37,6 +37,7 @@ from functools import partial
 import numba
 import numpy as np
 
+from pynndescent.leader_init import resolve_tree_init
 from pynndescent.coarse import (
     assign_top_s,
     balance_offsets,
@@ -75,6 +76,7 @@ _CONFIG_KEYS = (
     "preflight_queries",
     "brute_force_threshold",
     "build_width",
+    "graph_options",
 )
 
 
@@ -532,9 +534,27 @@ def _exact_knn(vecs, n_neighbors, block=2048):
     return idx, dist
 
 
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _score_cluster_neighbors(vecs, idx):
+    """Recover squared L2 on the original shard, even for nonpositive dots."""
+    dist = np.empty(idx.shape, np.float32)
+    for i in numba.prange(len(idx)):
+        for j in range(idx.shape[1]):
+            q = idx[i, j]
+            if q < 0:
+                dist[i, j] = np.inf
+            else:
+                value = np.float32(0)
+                for d in range(vecs.shape[1]):
+                    diff = vecs[i, d] - vecs[q, d]
+                    value += diff * diff
+                dist[i, j] = value
+    return dist
+
+
 def _cluster_graph(
     ids, vecs, j, n_neighbors, build_width, seed, n_jobs, brute_force_threshold,
-    nndescent_kwds,
+    nndescent_kwds, metric="euclidean",
 ):
     """k-NN graph of one cluster's rows, as global ids and squared euclidean
     distances (self excluded, -1 padded)."""
@@ -545,21 +565,41 @@ def _cluster_graph(
         idx, dist = _exact_knn(vecs, n_neighbors)
     else:
         kwds = dict(nndescent_kwds or {})
+        # The outer cosine build already normalizes the rows. Only change
+        # the inner metric when it actually uses overlapping leaders.
+        if metric == "cosine":
+            kwds["tree_init"] = resolve_tree_init(
+                kwds.get("tree_init", "auto"), vecs, metric, kwds.get("n_trees"),
+                kwds.get("leaf_size"), kwds.get("max_rptree_depth", 200),
+                kwds.get("tree_codes", "auto"), kwds.get("init_graph"), False,
+                shard_width=build_width,
+            )
+        leaders = metric == "cosine" and kwds["tree_init"] == "leaders"
         index = NNDescent(
             vecs,
-            metric="euclidean",
+            metric="cosine" if leaders else "euclidean",
             n_neighbors=build_width,
             random_state=seed + j,
             n_jobs=n_jobs,
             **kwds,
         )
-        # _neighbor_graph holds k true neighbours, sorted, squared euclidean and
-        # without the self entry that the neighbor_graph property inserts.
+        # Use the internal graph to avoid inserting the public self entry.
         idx, dist = index._neighbor_graph
         # Entries past the k-th of a cluster's list can never enter the merged
         # top-k, since that list alone already offers k closer candidates.
         idx = np.array(idx[:, :n_neighbors], dtype=np.int32)
-        dist = np.array(dist[:, :n_neighbors], dtype=np.float32)
+        if leaders:
+            # The merge, certification and optional refinement all require
+            # squared distances, not the index's log-transformed scores.
+            original_threads = numba.get_num_threads()
+            try:
+                if n_jobs not in (None, -1):
+                    numba.set_num_threads(n_jobs)
+                dist = _score_cluster_neighbors(vecs, idx)
+            finally:
+                numba.set_num_threads(original_threads)
+        else:
+            dist = np.array(dist[:, :n_neighbors], dtype=np.float32)
         del index
     gidx = np.where(idx >= 0, ids[np.maximum(idx, 0)], -1).astype(np.int32)
     return gidx, dist
@@ -576,6 +616,7 @@ def _build_cluster_task(
     brute_force_threshold,
     nndescent_kwds,
     verbose,
+    metric,
 ):
     wd = _WorkDir(work_dir)
     name = f"graphs/c{j:05d}"
@@ -586,7 +627,7 @@ def _build_cluster_task(
     t0 = time.time()
     gidx, dist = _cluster_graph(
         ids, vecs, j, n_neighbors, build_width, seed, n_jobs,
-        brute_force_threshold, nndescent_kwds,
+        brute_force_threshold, nndescent_kwds, metric,
     )
     np.save(wd.graph(j, "idx"), gidx)
     np.save(wd.graph(j, "dist"), dist)
@@ -817,6 +858,11 @@ def build_knn_graph(
         ``n_neighbors`` of each list are kept for the merge.
     nndescent_kwds: dict, optional
         Extra keyword arguments for the per-cluster NNDescent builds.
+        For cosine, automatic initialization uses overlapping leaders on
+        shards with at least 100,000 rows when build_width is at most 32.
+        Wider builds use the usual million-row threshold. Set tree_init to
+        "leaders" or True here to force leaders or RP trees respectively.
+        Small exact cluster builds bypass both initializers.
     overwrite: bool (default False)
         Clear an existing ``work_dir`` built with different settings.
     return_report: bool (default False)
@@ -873,6 +919,17 @@ def build_knn_graph(
         spill_tau, preflight_queries, brute_force_threshold, build_width,
     )
 
+    # Do not resume a partial build with incompatible shard initialization
+    # or propagation settings.
+    options = dict(nndescent_kwds or {})
+    if kind == "cosine":
+        options.setdefault("tree_init", "auto")
+    keys = ("tree_init", "n_trees", "leaf_size", "max_rptree_depth", "tree_codes",
+            "progressive_build", "max_candidates", "propagation_width")
+    config["graph_options"] = {
+        key: options[key].item() if isinstance(options[key], np.generic) else options[key]
+        for key in keys if key in options
+    } or None
     temp_dir = None
     if work_dir is None:
         temp_dir = tempfile.mkdtemp(prefix="pynnd_ooc_")
@@ -1063,6 +1120,7 @@ def _run(
             n_features=d,
             n_neighbors=k,
             build_width=config["build_width"],
+            metric=config["metric"],
             seed=config["random_state"],
             n_jobs=n_jobs,
             brute_force_threshold=config["brute_force_threshold"],
