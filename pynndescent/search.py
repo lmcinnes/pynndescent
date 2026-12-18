@@ -50,6 +50,7 @@ from pynndescent.utils import (
     advise_rows,
     prefetch_item,
     prefetch_row,
+    query_rng_state,
     simple_heap_push,
     siftdown,
     tau_rand_int,
@@ -704,7 +705,6 @@ def search_dense_parallel(
     prefetch_lines = index.prefetch_lines
     adjacency_lines = index.adjacency_lines
     kernel = index.kernel
-    internal_rng_state = np.copy(rng_state)
     # ``visited`` holds one visited set per thread, one after another (see
     # parallel_visited); the queries are split into as many contiguous chunks,
     # each searched with its own set, which its searches leave clear. (Asking
@@ -726,6 +726,7 @@ def search_dense_parallel(
             )
             if not ok:
                 continue
+            internal_rng_state = query_rng_state(rng_state, i)
             _search_one(
                 current_query, query_inv_norms[i], tree_current_query, heap_priorities,
                 heap_indices, k,
