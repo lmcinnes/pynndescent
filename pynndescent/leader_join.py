@@ -11,7 +11,7 @@ from llvmlite import ir
 
 from pynndescent import kernels as fk
 from pynndescent.distances import alternative_dot
-from pynndescent.integer_dot import dot4_u8, dot4x4_u8, dot_u8
+from pynndescent.integer_dot import dot4_u8, dot_u8
 from pynndescent.utils import checked_flagged_heap_push, prefetch_row, prefetch_element
 
 
@@ -46,22 +46,6 @@ def _prefetch_point(codes, weights, meta, q, lines, with_weights):
         prefetch_row(weights[q], 0, lines)
 
 
-@intrinsic
-def _multiply_add(typingctx, x, y, z):
-    def impl(context, builder, sig, args):
-        return builder.fma(*args)
-
-    return nb.float32(nb.float32, nb.float32, nb.float32), impl
-
-
-@nb.njit(inline="always", fastmath=True)
-def _sq8_distance(meta, p, s):
-    off, sc = meta[p, 1], meta[p, 2]
-    # The local scalar join folds 1 - (off + sc*s) into an FMA on M2.
-    # Spell out the rounding point so vector code has the same heap ties.
-    return fk.alt_dot_from_dot(_multiply_add(-sc, np.float32(s), np.float32(1) - off))
-
-
 @nb.njit(parallel=True, fastmath=True, cache=True)
 def _score_sq8(codes, weights, meta, lines, leaves, lengths, scores):
     """Score four rows at a time, converting their integer sums in row order."""
@@ -72,44 +56,11 @@ def _score_sq8(codes, weights, meta, lines, leaves, lengths, scores):
             _prefetch_point(codes, weights, meta, row[j], lines, True)
         sums = np.empty((4, m), np.int32)
         for a in range(0, m, 4):
-            b = a + 4
-            while b + 4 <= m:
-                s = dot4x4_u8(
-                    codes,
-                    row[b],
-                    row[b + 1],
-                    row[b + 2],
-                    row[b + 3],
-                    weights[row[a]],
-                    weights[row[a + 1]],
-                    weights[row[a + 2]],
-                    weights[row[a + 3]],
-                )
-                sums[0, b + 0] = s[0]
-                sums[0, b + 1] = s[1]
-                sums[0, b + 2] = s[2]
-                sums[0, b + 3] = s[3]
-                sums[1, b + 0] = s[4]
-                sums[1, b + 1] = s[5]
-                sums[1, b + 2] = s[6]
-                sums[1, b + 3] = s[7]
-                sums[2, b + 0] = s[8]
-                sums[2, b + 1] = s[9]
-                sums[2, b + 2] = s[10]
-                sums[2, b + 3] = s[11]
-                sums[3, b + 0] = s[12]
-                sums[3, b + 1] = s[13]
-                sums[3, b + 2] = s[14]
-                sums[3, b + 3] = s[15]
-                b += 4
+            fk.sq8_strip_sums(codes, weights, row, a, m, sums)
             for j in range(a, min(m, a + 4)):
                 p = row[j]
-                for k in range(j + 1, min(a + 4, m)):
-                    sums[j - a, k] = dot_u8(codes, row[k], weights[p])
-                for k in range(b, m):
-                    sums[j - a, k] = dot_u8(codes, row[k], weights[p])
                 for k in range(j + 1, m):
-                    d = _sq8_distance(meta, p, sums[j - a, k])
+                    d = fk._sq8_alt_dot(meta[p, 1], meta[p, 2], sums[j - a, k])
                     scores[i, j, k] = scores[i, k, j] = d
 
 
@@ -255,10 +206,10 @@ def _score_four(sq, u, t, idx, p, q0, q1, q2, q3, heap_d, data, weights, meta):
     if sq:
         s0, s1, s2, s3 = dot4_u8(data, q0, q1, q2, q3, weights[p])
         off, sc = meta[p, 1], meta[p, 2]
-        d0 = fk.alt_dot_from_dot(np.float32(1) - (off + sc * np.float32(s0)))
-        d1 = fk.alt_dot_from_dot(np.float32(1) - (off + sc * np.float32(s1)))
-        d2 = fk.alt_dot_from_dot(np.float32(1) - (off + sc * np.float32(s2)))
-        d3 = fk.alt_dot_from_dot(np.float32(1) - (off + sc * np.float32(s3)))
+        d0 = fk._sq8_alt_dot(off, sc, s0)
+        d1 = fk._sq8_alt_dot(off, sc, s1)
+        d2 = fk._sq8_alt_dot(off, sc, s2)
+        d3 = fk._sq8_alt_dot(off, sc, s3)
     else:
         d0, d1, d2, d3 = fk._four_alt_dot(data[p], data, q0, q1, q2, q3)
     thresh = heap_d[p, 0]
@@ -272,9 +223,7 @@ def _score_four(sq, u, t, idx, p, q0, q1, q2, q3, heap_d, data, weights, meta):
 def _score_one(sq, u, t, idx, p, q, heap_d, data, weights, meta):
     if sq:
         s = dot_u8(data, q, weights[p])
-        d = fk.alt_dot_from_dot(
-            np.float32(1) - (meta[p, 1] + meta[p, 2] * np.float32(s))
-        )
+        d = fk._sq8_alt_dot(meta[p, 1], meta[p, 2], s)
     else:
         d = fk.alternative_dot(data[p], data[q])
     return fk._emit(u, t, idx, p, q, d, heap_d[p, 0], heap_d)

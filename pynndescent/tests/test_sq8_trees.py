@@ -120,6 +120,16 @@ def test_tree_codes_selection(monkeypatch):
     NNDescent(_clustered(1500, 160), n_neighbors=5, random_state=0, progressive_build=True)
     assert calls == [(1500, 576), (1500, 160)]
     del calls[:]
+    # Explicit SQ8 can opt in below 512 features without changing auto.
+    short = _clustered(1500, 200)
+    NNDescent(short, n_neighbors=5, random_state=0)
+    assert calls == []
+    explicit = NNDescent(short, n_neighbors=5, random_state=0, progressive_build="sq8")
+    forced = NNDescent(short, n_neighbors=5, random_state=0, progressive_build=True)
+    assert calls == [short.shape, short.shape]
+    for a, b in zip(explicit.neighbor_graph, forced.neighbor_graph):
+        np.testing.assert_array_equal(a, b)
+    del calls[:]
     NNDescent(_clustered(1500, 576), n_neighbors=5, random_state=0, tree_codes=False)
     NNDescent(_clustered(1500, 576), n_neighbors=5, random_state=0, progressive_build=False)
     NNDescent(_clustered(1500, 576), n_neighbors=5, random_state=0, metric="manhattan")

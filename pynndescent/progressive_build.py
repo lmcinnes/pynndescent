@@ -34,9 +34,11 @@ from pynndescent.kernels import (
     KERNEL_ALT_DOT,
     KERNEL_SQEUCLIDEAN,
     _emit,
-    _four_alt_dot,
-    _four_sqeuclidean,
-    alt_dot_from_dot,
+    _emit_to,
+    _sq8_alt_dot,
+    _sq8_sqeuclidean,
+    four_distances_at,
+    sq8_strip_sums,
     generate_graph_update_array_batched,
     pack_candidates,
 )
@@ -53,15 +55,17 @@ from pynndescent.utils import (
     build_candidates_owner,
     candidate_order,
     deheap_sort,
+    leaf_tree_ranges,
     make_heap,
+    prefetch_row,
     sort_updates_by_block,
     tau_rand_int,
     checked_flagged_heap_push,
     CANDIDATE_CAP_MULTIPLIER,
 )
 
-# Below this many features the faster SQ8 distances do not pay for the wider
-# approximate heaps (at 256 features the build was 11-15% slower).
+# Automatic selection stays conservative. Shorter vectors can opt in
+# with progressive_build=True or "sq8".
 MIN_DIMENSION = 512
 APPROX_WIDTH = 1.25
 # SQ8 iterations before switching to float32; None runs them until the update
@@ -269,11 +273,11 @@ def _clipped_column_ranges(data):
 # --------------------------------------------------------------------------
 
 
-@numba.njit(inline="always", fastmath=True)
-def _to_distance(kernel, d, meta, q):
+@numba.njit(inline="always")
+def _to_distance(kernel, off, sc, s, meta, q):
     if kernel == KERNEL_SQEUCLIDEAN:
-        return d + meta[q, 0]
-    return alt_dot_from_dot(np.float32(1.0) - d)
+        return _sq8_sqeuclidean(off, sc, s, meta[q, 0])
+    return _sq8_alt_dot(off, sc, s)
 
 
 @numba.njit(inline="always", fastmath=True, boundscheck=False)
@@ -305,10 +309,10 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
             q2 = cands[k + 2]
             q3 = cands[k + 3]
             s0, s1, s2, s3 = dot4_u8(codes, q0, q1, q2, q3, w)
-            d0 = _to_distance(kernel, off + sc * np.float32(s0), meta, q0)
-            d1 = _to_distance(kernel, off + sc * np.float32(s1), meta, q1)
-            d2 = _to_distance(kernel, off + sc * np.float32(s2), meta, q2)
-            d3 = _to_distance(kernel, off + sc * np.float32(s3), meta, q3)
+            d0 = _to_distance(kernel, off, sc, s0, meta, q0)
+            d1 = _to_distance(kernel, off, sc, s1, meta, q1)
+            d2 = _to_distance(kernel, off, sc, s2, meta, q2)
+            d3 = _to_distance(kernel, off, sc, s3, meta, q3)
             idx = _emit(update_array, t, idx, p, q0, d0, thresh_p, heap_d)
             idx = _emit(update_array, t, idx, p, q1, d1, thresh_p, heap_d)
             idx = _emit(update_array, t, idx, p, q2, d2, thresh_p, heap_d)
@@ -318,17 +322,54 @@ def _join_row(update_array, t, idx, max_updates, p, thresh_p, cands, start, heap
             q = cands[k]
             if q >= 0 and q != p:
                 s = dot_u8(codes, q, w)
-                d = _to_distance(kernel, off + sc * np.float32(s), meta, q)
+                d = _to_distance(kernel, off, sc, s, meta, q)
                 idx = _emit(update_array, t, idx, p, q, d, thresh_p, heap_d)
             k += 1
     return idx
+
+
+@numba.njit(inline="always", fastmath=True, boundscheck=False)
+def _emit_sums(update_array, t, idx, max_updates, p, thresh_p, cands, sums, start, end,
+               thresholds, norms, meta, kernel):
+    """Emit p's pairs with cands[start:end] from their integer sums, exactly as
+    :func:`_join_row` would (skipping p itself, stopping when full).
+    ``thresholds`` and ``norms`` are the gathered heap thresholds and (for
+    squared euclidean) code norms of ``cands``."""
+    off = meta[p, 1]
+    sc = meta[p, 2]
+    for c in range(start, end):
+        if idx >= max_updates:
+            break
+        q = cands[c]
+        if q != p:
+            if kernel == KERNEL_SQEUCLIDEAN:
+                d = _sq8_sqeuclidean(off, sc, sums[c], norms[c])
+            else:
+                d = _sq8_alt_dot(off, sc, sums[c])
+            idx = _emit_to(update_array, t, idx, p, q, d, thresh_p, thresholds[c])
+    return idx
+
+
+@numba.njit(inline="always")
+def _gather(cands, n, heap_d, meta, thresholds, norms, kernel):
+    """Heap thresholds (and squared euclidean code norms) of cands[:n]; neither
+    changes while updates are generated."""
+    for c in range(n):
+        q = cands[c]
+        thresholds[c] = heap_d[q, 0]
+        if kernel == KERNEL_SQEUCLIDEAN:
+            norms[c] = meta[q, 0]
 
 
 @numba.njit(inline="always", fastmath=True,
             locals={"p": numba.int32, "thresh_p": numba.float32})
 def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes, weights,
                             meta, lines, rows_per_thread, kernel, order):
-    row = np.empty(new_block.shape[1] + old_block.shape[1], dtype=np.int32)
+    width = new_block.shape[1] + old_block.shape[1]
+    row = np.empty(width, dtype=np.int32)
+    sums = np.empty((4, width), dtype=np.int32)
+    thresholds = np.empty(width, dtype=np.float32)
+    norms = np.empty(width, dtype=np.float32)
     max_updates = update_array.shape[1]
     idx = 0
     for r in range(t * rows_per_thread, min((t + 1) * rows_per_thread, len(order))):
@@ -338,7 +379,19 @@ def _join_candidates_thread(t, update_array, new_block, old_block, heap_d, codes
         n_new, end = pack_candidates(new_block[i], old_block[i], row)
         for j in range(end):
             _prefetch_point(codes, weights, meta, row[j], lines, j < n_new)
-        for j in range(n_new):
+        # A strip scores the suffix in one pass, even across the new/old
+        # boundary. Only new candidates can be the left side of a pair.
+        if n_new >= 4:
+            _gather(row, end, heap_d, meta, thresholds, norms, kernel)
+        s = 0
+        while s + 4 <= n_new and idx < max_updates:
+            sq8_strip_sums(codes, weights, row, s, end, sums)
+            for u in range(4):
+                j = s + u
+                idx = _emit_sums(update_array, t, idx, max_updates, row[j], thresholds[j],
+                                 row, sums[u], j + 1, end, thresholds, norms, meta, kernel)
+            s += 4
+        for j in range(s, n_new):
             if idx >= max_updates:
                 break
             p = row[j]
@@ -356,11 +409,7 @@ def _join_leaves_thread(t, update_array, leaf_block, heap_d, codes, weights, met
     idx = 0
     for leaf in range(t * leaves_per_thread, min(n_leaves, (t + 1) * leaves_per_thread)):
         row = leaf_block[leaf]
-        length = row.shape[0]
-        for i in range(row.shape[0]):
-            if row[i] < 0:
-                length = i
-                break
+        length = _leaf_length(row)
         row = row[:length]
         for i in range(length):
             _prefetch_point(codes, weights, meta, row[i], lines, True)
@@ -421,27 +470,114 @@ def _join_leaves_alternative_dot(update_array, n_updates_per_thread, leaf_block,
         )
 
 
+@numba.njit(inline="always", fastmath=True)
+def _push_both(indices, distances, flags, p, q, d):
+    # The same checks as _emit: a side is pushed only if d is below its root.
+    if d < distances[p, 0]:
+        checked_flagged_heap_push(distances[p], indices[p], flags[p], d, q, np.uint8(1))
+    if d < distances[q, 0]:
+        checked_flagged_heap_push(distances[q], indices[q], flags[q], d, p, np.uint8(1))
+
+
+@numba.njit(inline="always", fastmath=True, boundscheck=False,
+            locals={"p": numba.int32, "q": numba.int32})
+def _join_leaf_direct(row, indices, distances, flags, codes, weights, meta, lines, kernel):
+    """All pairs of one leaf (``row`` truncated at its first -1), pushed
+    straight into both heaps in the order :func:`_join_leaves_thread` emits them."""
+    length = row.shape[0]
+    for i in range(length):
+        _prefetch_point(codes, weights, meta, row[i], lines, True)
+    sums = np.empty((4, length), dtype=np.int32)
+    for start in range(0, length, 4):
+        sq8_strip_sums(codes, weights, row, start, length, sums)
+        for j in range(start, min(start + 4, length)):
+            p = row[j]
+            off = meta[p, 1]
+            sc = meta[p, 2]
+            for c in range(j + 1, length):
+                q = row[c]
+                d = _to_distance(kernel, off, sc, sums[j - start, c], meta, q)
+                _push_both(indices, distances, flags, p, q, d)
+
+
+@numba.njit(inline="always")
+def _leaf_length(row):
+    for i in range(row.shape[0]):
+        if row[i] < 0:
+            return i
+    return row.shape[0]
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_direct_sqeuclidean(tree_ranges, leaf_array, indices, distances, flags,
+                                    codes, weights, meta, lines):
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            row = leaf_array[leaf]
+            _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
+                              weights, meta, lines, 1)
+
+
+@numba.njit(parallel=True, fastmath=True, cache=True)
+def _join_leaves_direct_alternative_dot(tree_ranges, leaf_array, indices, distances, flags,
+                                        codes, weights, meta, lines):
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            row = leaf_array[leaf]
+            _join_leaf_direct(row[: _leaf_length(row)], indices, distances, flags, codes,
+                              weights, meta, lines, 2)
+
+
 # --------------------------------------------------------------------------
 # Switch to exact distances
 # --------------------------------------------------------------------------
 
 
-@numba.njit(inline="always", fastmath=True)
+@numba.njit(inline="always", fastmath=True, boundscheck=False)
 def _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i, out_d,
-                  out_f, kernel):
+                  out_f, kernel, lines):
+    """Exact distances to each heap entry, four at a time, keeping the k_out
+    nearest. Rescoring is bound by gathering the rows of the entries, so the
+    next point's rows are prefetched while the current one is scored."""
     n, k_in = indices.shape
     d = np.empty(k_in, dtype=np.float32)
-    for r in range(t * rows_per_thread, min(n, (t + 1) * rows_per_thread)):
-        i = order[r]
-        x = data[i]
+    lo = t * rows_per_thread
+    hi = min(n, (t + 1) * rows_per_thread)
+    if lo < hi:
         for j in range(k_in):
-            q = indices[i, j]
-            if q < 0:
-                d[j] = np.inf
-            elif kernel == KERNEL_SQEUCLIDEAN:
-                d[j] = squared_euclidean(x, data[q])
+            if indices[order[lo], j] >= 0:
+                prefetch_row(data, indices[order[lo], j], lines)
+    for r in range(lo, hi):
+        i = order[r]
+        if r + 1 < hi:
+            following = order[r + 1]
+            prefetch_row(data, following, lines)
+            for j in range(k_in):
+                q = indices[following, j]
+                if q >= 0:
+                    prefetch_row(data, q, lines)
+        x = data[i]
+        row = indices[i]
+        j = 0
+        while j < k_in:
+            if (
+                j + 4 <= k_in
+                and row[j] >= 0
+                and row[j + 1] >= 0
+                and row[j + 2] >= 0
+                and row[j + 3] >= 0
+            ):
+                four_distances_at(x, data, row, j, d[j:], kernel)
+                j += 4
             else:
-                d[j] = alternative_dot(x, data[q])
+                q = row[j]
+                if q < 0:
+                    d[j] = np.inf
+                elif kernel == KERNEL_SQEUCLIDEAN:
+                    d[j] = squared_euclidean(x, data[q])
+                else:
+                    d[j] = alternative_dot(x, data[q])
+                j += 1
         ranked = np.argsort(d)
         # Lay out as a valid max-heap: descending order.
         for s in range(k_out):
@@ -452,20 +588,21 @@ def _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i,
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
-def _rescore_sqeuclidean(indices, flags, data, k_out, order, out_i, out_d, out_f, n_threads):
+def _rescore_sqeuclidean(indices, flags, data, k_out, order, out_i, out_d, out_f, n_threads,
+                         lines):
     rows_per_thread = indices.shape[0] // n_threads + 1
     for t in numba.prange(n_threads):
         _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i, out_d,
-                      out_f, 1)
+                      out_f, 1, lines)
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
 def _rescore_alternative_dot(indices, flags, data, k_out, order, out_i, out_d, out_f,
-                             n_threads):
+                             n_threads, lines):
     rows_per_thread = indices.shape[0] // n_threads + 1
     for t in numba.prange(n_threads):
         _rescore_rows(t, rows_per_thread, order, indices, flags, data, k_out, out_i, out_d,
-                      out_f, 2)
+                      out_f, 2, lines)
 
 
 @numba.njit(cache=True)
@@ -548,10 +685,12 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     if kernel == KERNEL_SQEUCLIDEAN:
         join_candidates = _join_candidates_sqeuclidean
         join_leaves = _join_leaves_sqeuclidean
+        join_leaves_direct = _join_leaves_direct_sqeuclidean
         rescore = _rescore_sqeuclidean
     else:
         join_candidates = _join_candidates_alternative_dot
         join_leaves = _join_leaves_alternative_dot
+        join_leaves_direct = _join_leaves_direct_alternative_dot
         rescore = _rescore_alternative_dot
 
     if quantized:
@@ -566,8 +705,11 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             leader_join.join_leaves(heap, leaf_array, n_threads, sq8=(codes, weights, meta, lines))
         else:
             leader_join.join_leaves(heap, leaf_array, n_threads, data=data)
+    elif len(tree_ranges := leaf_tree_ranges(leaf_array, n)):
+        join_leaves_direct(tree_ranges, leaf_array, heap[0], heap[1], heap[2], codes,
+                           weights, meta, lines)
     else:
-        # Leaf join on the codes
+        # Overlapping or incomplete partitions still need buffered writes.
         leaf_block_size = n_threads * 64
         max_leaf = leaf_array.shape[1]
         per_thread = int(leaf_block_size * max_leaf * (max_leaf - 1) / (2 * n_threads)) + 1
@@ -626,7 +768,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             out_d = np.empty((n, k), dtype=np.float32)
             out_f = np.empty((n, k), dtype=np.uint8)
             rescore(heap[0], heap[2], data, k, leaves, out_i, out_d,
-                    out_f, n_threads)
+                    out_f, n_threads, default_prefetch_lines(data))
             heap = (out_i, out_d, out_f)
             approximate = False
             del codes, weights, meta
@@ -677,6 +819,6 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         out_d = np.empty((n, k), dtype=np.float32)
         out_f = np.empty((n, k), dtype=np.uint8)
         rescore(heap[0], heap[2], data, k, leaves, out_i, out_d, out_f,
-                n_threads)
+                n_threads, default_prefetch_lines(data))
         heap = (out_i, out_d, out_f)
     return deheap_sort(heap[0], heap[1])

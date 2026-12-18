@@ -10,7 +10,10 @@ from sklearn.base import clone
 from pynndescent import NNDescent, PyNNDescentTransformer, leader_init, leader_join
 from pynndescent.integer_dot import dot4x4_u8, dot4x4_u4
 from pynndescent.kernels import KERNEL_ALT_DOT
-from pynndescent.progressive_build import encode_sq8_build
+from pynndescent.progressive_build import (
+    _join_candidates_alternative_dot,
+    encode_sq8_build,
+)
 from pynndescent.utils import make_heap
 
 
@@ -114,6 +117,29 @@ def test_writer_across_batches_and_tail_tiles(sq8):
         np.testing.assert_allclose(
             dist[i, use], [expected[i][j] for j in row[use]], atol=2e-6
         )
+
+
+def test_sq8_leaf_and_candidate_joins_round_identically():
+    # Nonmultiples of four exercise both the tiled and scalar conversions.
+    n = 19
+    arrays = encode_sq8_build(vectors(n), KERNEL_ALT_DOT)
+    row = np.arange(n, dtype=np.int32).reshape(1, n)
+    scores = np.empty((1, n, n), np.float32)
+    leader_join._score_sq8(*arrays, 0, row, np.array([n], np.int32), scores)
+
+    # Unique labels disable all rejections in the masked join.
+    labels = leader_join.leaf_memberships(row.T.copy(), n)
+    scratch = np.zeros((1, leader_join.N_BINS), np.uint64)
+    order = np.array([0], np.int32)
+    updates = np.empty((1, n * n, 3), np.float32)
+    counts = np.zeros(1, np.int32)
+    thresholds = np.full((n, 1), np.inf, np.float32)
+    args = (updates, counts, row[:, :7], row[:, 7:], thresholds, *arrays, 0)
+    expected = np.concatenate([scores[0, i, i + 1 :] for i in range(7)])
+    _join_candidates_alternative_dot(*args, 1, order)
+    np.testing.assert_array_equal(updates[0, : counts[0], 2], expected)
+    leader_join.join_sq8(*args, order, labels, scratch)
+    np.testing.assert_array_equal(updates[0, : counts[0], 2], expected)
 
 
 @pytest.mark.parametrize("sq8", [False, True])

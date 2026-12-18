@@ -34,6 +34,15 @@ Leaders can reduce time and memory spent scoring initial neighbours.
 Approximate assignments and filtering of previously compared pairs can
 change recall. Check recall on a sample when choosing between the two.
 
+For dense cosine or Euclidean vectors with fewer than 512 features, use
+``progressive_build="sq8"`` (equivalently, ``True``) to try the 8-bit
+build explicitly. It scores the initial leaves and early rounds on codes,
+then recomputes distances in float32. It works with RP trees and with
+cosine leader builds. Compare time, recall and peak memory on your data,
+especially around 200–384 features. The default ``"auto"`` still selects
+progressive construction from 512 features up. Search quantization is
+configured independently.
+
 Three parameters control how much work each NN-descent round does.
 ``n_neighbors`` sets the output width. ``propagation_width`` determines which
 outgoing neighbours can contribute to the forward and reverse candidate

@@ -20,6 +20,7 @@ import numpy as np
 import numba
 
 from pynndescent.distances import squared_euclidean, alternative_dot
+from pynndescent.integer_dot import dot4x4_u8, dot_u8
 from pynndescent.utils import int32_bits_as_float32
 
 FLOAT32_MAX = np.finfo(np.float32).max
@@ -55,6 +56,57 @@ def alt_dot_from_dot(r):
     if r <= 0.0:
         return np.float32(FLOAT32_MAX)
     return np.float32(-np.log2(np.float32(r)))
+
+
+# The distance of an integer code sum is computed without fastmath, so every
+# join (tiled or not) rounds it the same way; with fastmath LLVM may reorder it
+# differently in each context, and the heaps then differ by ulps. fastmath is
+# set explicitly: numba otherwise inherits it from the (fastmath) caller that
+# first compiles the function, so the cached code depends on that caller.
+@numba.njit(cache=True, fastmath=False)
+def _sq8_sqeuclidean(off, sc, s, norm_q):
+    return (off + sc * np.float32(s)) + norm_q
+
+
+@numba.njit(cache=True, fastmath=False)
+def _sq8_alt_dot(off, sc, s):
+    return alt_dot_from_dot(np.float32(1.0) - (off + sc * np.float32(s)))
+
+
+@numba.njit(inline="always", boundscheck=False)
+def sq8_strip_sums(codes, weights, row, start, end, sums):
+    """Score up to four points against the suffix after each in a packed row.
+
+    The caller reads sums[u, c] for start + u < c < end. Keep integer
+    sums until emission so both heap writes and updates retain pair order.
+    """
+    stop = min(start + 4, end)
+    for j in range(start, stop):
+        w = weights[row[j]]
+        for c in range(j + 1, stop):
+            sums[j - start, c] = dot_u8(codes, row[c], w)
+    if stop == end:
+        return
+
+    w0 = weights[row[start]]
+    w1 = weights[row[start + 1]]
+    w2 = weights[row[start + 2]]
+    w3 = weights[row[start + 3]]
+    c = stop
+    while c + 4 <= end:
+        tile = dot4x4_u8(codes, row[c], row[c + 1], row[c + 2], row[c + 3],
+                         w0, w1, w2, w3)
+        for u in range(4):
+            for v in range(4):
+                sums[u, c + v] = tile[4 * u + v]
+        c += 4
+    while c < end:
+        q = row[c]
+        sums[0, c] = dot_u8(codes, q, w0)
+        sums[1, c] = dot_u8(codes, q, w1)
+        sums[2, c] = dot_u8(codes, q, w2)
+        sums[3, c] = dot_u8(codes, q, w3)
+        c += 1
 
 
 @numba.njit(fastmath=True, inline="always", boundscheck=False)
@@ -156,10 +208,16 @@ def _emit(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances):
     ``(target, ~other, d)`` (see :func:`pynndescent.utils.decode_update`), so
     the other endpoint's owner never sorts or reads them.
     """
+    return _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, heap_distances[q, 0])
+
+
+@numba.njit(fastmath=True, inline="always")
+def _emit_to(update_array, t, idx, p, q, d, dist_thresh_p, dist_thresh_q):
+    """:func:`_emit` with q's heap threshold already read."""
     # Branch-free: the slot at idx is always written (callers guarantee room)
     # and only kept, by advancing idx, when some side can take the update.
     to_p = d < dist_thresh_p
-    to_q = d < heap_distances[q, 0]
+    to_q = d < dist_thresh_q
     target = p if to_p else q
     other = q if to_p else p
     other = other if (to_p and to_q) else ~other

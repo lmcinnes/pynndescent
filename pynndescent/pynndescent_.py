@@ -37,6 +37,7 @@ from pynndescent.utils import (
     l2_normalize_rows,
     l2_normalize_rows_into,
     rows_are_unit_norm,
+    leaf_tree_ranges,
     hash_uniform,
     int32_bits_as_float32,
     float32_bits_as_int32,
@@ -288,7 +289,51 @@ def generate_leaf_updates(
     parallel=True,
     fastmath=True,
 )
+def init_rp_tree_direct(data, dist, current_graph, leaf_array, tree_ranges):
+    """Leaf join writing straight into the heaps, one tree at a time.
+
+    ``tree_ranges`` comes from :func:`pynndescent.utils.leaf_tree_ranges`:
+    within a tree each point is in one leaf, so threads own whole leaves.
+    Each heap gets the pushes of the bucketed path in the same order, and the
+    ``d < threshold`` checks match the emit filter (which also skips NaNs).
+    """
+    indices = current_graph[0]
+    priorities = current_graph[1]
+    flags = current_graph[2]
+    max_leaf_size = leaf_array.shape[1]
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            for i in range(max_leaf_size):
+                p = leaf_array[leaf, i]
+                if p < 0:
+                    break
+                for j in range(i + 1, max_leaf_size):
+                    q = leaf_array[leaf, j]
+                    if q < 0:
+                        break
+                    d = dist(data[p], data[q])
+                    if d < priorities[p, 0]:
+                        checked_flagged_heap_push(
+                            priorities[p], indices[p], flags[p], d, q, np.uint8(1)
+                        )
+                    if d < priorities[q, 0]:
+                        checked_flagged_heap_push(
+                            priorities[q], indices[q], flags[q], d, p, np.uint8(1)
+                        )
+
+
+@numba.njit(
+    locals={"d": numba.float32, "p": numba.int32, "q": numba.int32},
+    cache=False,
+    parallel=True,
+    fastmath=True,
+)
 def init_rp_tree(data, dist, current_graph, leaf_array, n_threads=8):
+    tree_ranges = leaf_tree_ranges(leaf_array, current_graph[0].shape[0])
+    if tree_ranges.shape[0] > 0:
+        init_rp_tree_direct(data, dist, current_graph, leaf_array, tree_ranges)
+        return
+
     n_leaves = leaf_array.shape[0]
     block_size = n_threads * 64
     n_blocks = n_leaves // block_size
@@ -659,8 +704,8 @@ def run_nn_descent(
 ):
     """NN-descent with the fastest available kernels.
 
-    With ``progressive`` ("auto", True or False) and a fresh build from an RP
-    forest on dense float32 squared euclidean / alternative dot data, the
+    With ``progressive`` ("auto", True, "sq8" or False) and a fresh build from
+    leaves on dense float32 squared euclidean / alternative dot data, the
     early phases run on 8-bit codes (see ``progressive_build``); "auto" does so
     from ``progressive_build.MIN_DIMENSION`` features up.
     """
@@ -673,7 +718,7 @@ def run_nn_descent(
         and leaf_array.shape[1] > 1
         and kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
         and (
-            (progressive is True and data.shape[1] <= MAX_CODE_BYTES)
+            (progressive in (True, "sq8") and data.shape[1] <= MAX_CODE_BYTES)
             or progressive_build_applies(kernel, data)
         )
     )
@@ -1305,7 +1350,7 @@ class NNDescent:
         result in a significantly smaller index, particularly useful for saving,
         but will remove information that might otherwise be useful.
 
-    progressive_build: "auto", True or False (optional, default="auto")
+    progressive_build: "auto", True, "sq8" or False (optional, default="auto")
         Whether to build the graph progressively. The initial leaf join and the
         first NN-descent iterations run on 8-bit scalar-quantized codes (scored
         with integer dot products, several times faster than float32 on wide
@@ -1319,7 +1364,8 @@ class NNDescent:
         then decides its splits on the same codes (see ``tree_codes``); with
         ``tree_codes=False``, from 1024 features up it is instead built on a
         128-dimensional random projection of the data, with 1.5 times as many
-        trees. ``False`` keeps the original build throughout.
+        trees. ``True`` and ``"sq8"`` enable progressive construction even for
+        shorter vectors. ``False`` keeps the original build throughout.
 
     tree_codes: "auto", True or False (optional, default="auto")
         Whether to decide the sides of the initialisation forest's splits on
@@ -1502,9 +1548,9 @@ class NNDescent:
                     f"variance in (0, 1), got {quantization_dims!r}"
                 )
         self.quantization_dims = quantization_dims
-        if progressive_build not in ("auto", True, False):
+        if progressive_build not in ("auto", True, "sq8", False):
             raise ValueError(
-                f"progressive_build must be 'auto', True or False, got {progressive_build!r}"
+                f"progressive_build must be 'auto', True, 'sq8' or False, got {progressive_build!r}"
             )
         self.progressive_build = progressive_build
         if tree_codes not in ("auto", True, False):
@@ -1834,7 +1880,7 @@ class NNDescent:
         # on their own, encoding costs about what the faster forest saves.
         progressive = getattr(self, "progressive_build", "auto")
         kernel = select_kernel(self._distance_func, data)
-        return progressive is True or progressive_build_applies(kernel, data)
+        return progressive in (True, "sq8") or progressive_build_applies(kernel, data)
 
     def _projected_trees(self, data):
         """Whether to build the initialisation forest on a random projection:
@@ -4679,7 +4725,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         With ``"sq8"`` or ``"sq4"`` quantization, search over codes of the
         data's top principal components (see :class:`NNDescent`).
 
-    progressive_build: "auto", True or False (optional, default="auto")
+    progressive_build: "auto", True, "sq8" or False (optional, default="auto")
         Whether to run the early phases of index construction on 8-bit codes
         (see :class:`NNDescent`).
 

@@ -1209,6 +1209,54 @@ def decode_update(p_bits, q_bits):
     return p, q, True
 
 
+@numba.njit(cache=True)
+def leaf_tree_ranges(leaf_array, n_vertices):
+    """Row ranges of ``leaf_array`` that each partition ``range(n_vertices)``.
+
+    Each point occurs once per tree, so a worker can update both endpoints
+    of a pair in its leaf without competing for the same heap. Read each row
+    up to its first negative entry. Return an empty (0, 2) array for overlaps
+    or partial trees so that callers fall back to bucketed updates.
+    """
+    failed = np.empty((0, 2), dtype=np.int64)
+    n_rows, width = leaf_array.shape
+    if n_vertices <= 0 or width == 0 or n_rows == 0:
+        return failed
+    # Alternate the mark between trees: a complete tree sets every entry.
+    seen = np.zeros(n_vertices, dtype=np.int8)
+    mark = np.int8(1)
+    # Even a tree with no padding needs at least this many rows.
+    min_rows = (n_vertices + width - 1) // width
+    ranges = np.empty((n_rows // min_rows, 2), dtype=np.int64)
+    n_trees = 0
+    start = 0
+    count = 0
+    valid = True
+    for i in range(leaf_array.shape[0]):
+        for j in range(leaf_array.shape[1]):
+            v = leaf_array[i, j]
+            if v < 0:
+                break
+            if v >= n_vertices:
+                raise ValueError("Leaf contains an out-of-range vertex")
+            if seen[v] == mark:
+                # Keep checking bounds before handing these rows to the
+                # buffered kernels, which also use unchecked indexing.
+                valid = False
+            seen[v] = mark
+            count += 1
+        if count == n_vertices:
+            ranges[n_trees, 0] = start
+            ranges[n_trees, 1] = i + 1
+            n_trees += 1
+            start = i + 1
+            count = 0
+            mark = -mark
+    if count != 0 or not valid:
+        return failed
+    return ranges[:n_trees]
+
+
 # Graph updates are applied by the thread that owns the destination vertex.
 # Ownership is dealt out in stripes of 2**OWNER_STRIPE_SHIFT consecutive
 # vertices, hashed to threads, rather than one contiguous block per thread: on data whose order
