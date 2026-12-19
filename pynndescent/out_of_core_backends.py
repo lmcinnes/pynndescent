@@ -60,6 +60,7 @@ from pynndescent.out_of_core import (
     BlockStore,
     _SampleRows,
     _block_topk,
+    _check_finite,
     _cluster_graph,
     _coassignment_ceiling,
     _finalize_rows,
@@ -105,8 +106,8 @@ def _rows(X, normalize):
     from Ray's object store are read-only views and stay zero-copy."""
     if normalize:
         X = np.array(X, dtype=np.float32, order="C", copy=True)
-        return _normalize_rows(X)
-    return np.ascontiguousarray(X, dtype=np.float32)
+        return _normalize_rows(_check_finite(X))
+    return _check_finite(np.ascontiguousarray(X, dtype=np.float32))
 
 
 def _t_threaded(threads, fn, *args):
@@ -452,8 +453,6 @@ def build(
         radius = float(np.quantile(np.sqrt(best_v[:, -1]), 0.9))
         report["preflight_knn_radius_p90"] = radius
         report["timings"]["phase0"] = time.time() - t0
-    if config["spill_tau"] is not None and radius is None:
-        raise ValueError("spill_tau needs the pre-flight (preflight_queries > 0)")
 
     # ---- phase 1: e-means on a sample spilled to local disk ----------------
     t0 = time.time()

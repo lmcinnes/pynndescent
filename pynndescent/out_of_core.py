@@ -26,13 +26,16 @@ Supported metrics: euclidean (``"l2"``), ``"sqeuclidean"`` and ``"cosine"`` (row
 are L2-normalised and euclidean distance is used throughout).
 """
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
 import warnings
 from functools import partial
+from pathlib import Path
 
 import numba
 import numpy as np
@@ -47,7 +50,7 @@ from pynndescent.coarse import (
     power_values,
     _row_top_s,
 )
-from pynndescent.utils import checked_heap_push, deheap_sort, make_heap, ts
+from pynndescent.utils import _check_count, checked_heap_push, deheap_sort, make_heap, ts
 
 SUPPORTED_METRICS = {
     "euclidean": "euclidean",
@@ -68,6 +71,7 @@ _CONFIG_KEYS = (
     "n_clusters",
     "spill",
     "cap_rows",
+    "cap_headroom",
     "random_state",
     "sample_size",
     "emeans_epochs",
@@ -77,6 +81,7 @@ _CONFIG_KEYS = (
     "brute_force_threshold",
     "build_width",
     "graph_options",
+    "data_digest",
 )
 
 
@@ -86,9 +91,16 @@ _CONFIG_KEYS = (
 
 
 def _normalize_rows(X):
-    norms = np.sqrt(np.einsum("ij,ij->i", X, X))
-    nz = norms > 0
-    X[nz] /= norms[nz, None]
+    norms = np.sqrt(np.einsum("ij,ij->i", X, X, dtype=np.float64))
+    if np.any(norms == 0):
+        raise ValueError("Out-of-core cosine distance requires nonzero rows")
+    X /= norms[:, None]
+    return X
+
+
+def _check_finite(X):
+    if not np.isfinite(X).all():
+        raise ValueError("Out-of-core data and queries must contain only finite values")
     return X
 
 
@@ -120,11 +132,13 @@ class BlockStore:
         if len(widths) != 1:
             raise ValueError("All input shards must have the same number of columns")
         self.n_features = widths.pop()
+        if self.n_features == 0:
+            raise ValueError("BlockStore inputs must have at least one feature")
         self._starts = np.concatenate(
             [[0], np.cumsum([p.shape[0] for p in self._parts])]
         ).astype(np.int64)
         self.n_rows = int(self._starts[-1])
-        self.block_size = int(block_size)
+        self.block_size = _check_count("block_size", block_size)
         self.normalize = normalize
 
     def __getstate__(self):
@@ -141,6 +155,7 @@ class BlockStore:
 
     def _finish(self, X):
         X = np.array(X, dtype=np.float32, order="C", copy=True)
+        _check_finite(X)
         if self.normalize:
             _normalize_rows(X)
         return X
@@ -157,6 +172,8 @@ class BlockStore:
 
     def read_block(self, i):
         """Return ``(start_row, rows)`` of block ``i`` as float32."""
+        if i < 0 or i >= self.n_blocks:
+            raise IndexError("block index out of range")
         start = i * self.block_size
         stop = min(start + self.block_size, self.n_rows)
         return start, self._finish(self._rows(start, stop))
@@ -165,14 +182,30 @@ class BlockStore:
         for i in range(self.n_blocks):
             yield self.read_block(i)
 
+    def _input_digest(self, validate):
+        """Hash the float32 rows in order, before cosine normalization."""
+        digest = hashlib.sha256()
+        for start in range(0, self.n_rows, self.block_size):
+            stop = min(start + self.block_size, self.n_rows)
+            rows = np.ascontiguousarray(self._rows(start, stop), dtype=np.float32)
+            if validate:
+                _check_finite(rows)
+                if self.normalize and not np.all(np.any(rows, axis=1)):
+                    raise ValueError("Out-of-core cosine distance requires nonzero rows")
+            digest.update(rows)
+        return digest.hexdigest()
+
     def take(self, ids):
         """Rows at increasing global ``ids``, as float32."""
         ids = np.asarray(ids, dtype=np.int64)
+        if ids.ndim != 1 or (ids.size and (ids.min() < 0 or ids.max() >= self.n_rows)):
+            raise IndexError("row indices out of range")
         part_of = np.searchsorted(self._starts, ids, side="right") - 1
         out = np.empty((ids.shape[0], self.n_features), dtype=np.float32)
         for p in np.unique(part_of):
             sel = np.flatnonzero(part_of == p)
             out[sel] = self._parts[p][ids[sel] - self._starts[p]]
+        _check_finite(out)
         if self.normalize:
             _normalize_rows(out)
         return out
@@ -274,6 +307,29 @@ class _WorkDir:
         with open(self.sub(name)) as f:
             return json.load(f)
 
+    def results(self, report):
+        return (
+            np.load(self.sub("indices.npy"), mmap_mode="r"),
+            np.load(self.sub("distances.npy"), mmap_mode="r"),
+            report,
+        )
+
+    def completed(self, config, refine_probes, final_cfg):
+        """Check every required phase, including any interrupted rebuild."""
+        phases = ["final", "phase1", "phase2a", "phase2b", "phase3", "phase4"]
+        if config["preflight_queries"]:
+            phases.append("phase0")
+        if refine_probes:
+            phases.append("phase5")
+        if not all(self.is_done(name) for name in phases):
+            return False
+        if refine_probes and self.read_json("phase5.json") != {"refine_probes": refine_probes}:
+            return False
+        return (
+            self.read_json("final.json") == final_cfg
+            and os.path.isfile(self.sub("report.json"))
+        )
+
     def write_json(self, name, obj):
         tmp = self.sub(name + ".tmp")
         with open(tmp, "w") as f:
@@ -292,8 +348,46 @@ class _WorkDir:
     def refine(self, j, kind):
         return self.sub("refine", f"c{j:05d}.{kind}")
 
+    def reset(self):
+        """Remove only generated files. Never recursively delete a caller's directory."""
+        root = Path(self.path)
+        for name in (
+            "phase0", "phase1", "phase2a", "phase2b", "phase3", "phase4",
+            "phase5", "final", "search",
+        ):
+            self.clear(name)
+        for name in (
+            "report.json", "phase5.json", "final.json", "preflight_ids.npy",
+            "preflight_knn_idx.npy", "preflight_knn_dist.npy", "centroids.npy",
+            "offsets.npy", "labels.npy", "cluster_sizes.npy", "merged_idx.npy",
+            "merged_dist.npy", "refined_idx.npy", "refined_dist.npy",
+            "indices.npy", "distances.npy",
+        ):
+            (root / name).unlink(missing_ok=True)
+        patterns = {
+            "shards": r"c\d{5,}\.(ids|vecs)\.bin",
+            "graphs": r"c\d{5,}\.(done|(idx|dist)\.npy)",
+            "refine": r"c\d{5,}\.(done|query_ids\.bin|(ids|idx|dist)\.npy)",
+            "search": r"spec\.json|c\d{5,}\.(done|index\.pkl|vecs\.npy)",
+        }
+        for folder, pattern in patterns.items():
+            directory = root / folder
+            if directory.is_dir():
+                for path in directory.iterdir():
+                    if re.fullmatch(pattern, path.name):
+                        path.unlink()
+        self.invalidate_global()
+
+    def invalidate_global(self):
+        """Invalidate indexes and shared row orders before changing their graph."""
+        for marker in Path(self.sub("global")).glob("*.done"):
+            if marker.with_suffix(".spec.json").is_file():
+                marker.unlink()
+
 
 def _json_default(o):
+    if isinstance(o, np.bool_):
+        return bool(o)
     if isinstance(o, (np.integer,)):
         return int(o)
     if isinstance(o, (np.floating,)):
@@ -579,7 +673,7 @@ def _cluster_graph(
             vecs,
             metric="cosine" if leaders else "euclidean",
             n_neighbors=build_width,
-            random_state=seed + j,
+            random_state=(seed + int(j)) % 2**32,
             n_jobs=n_jobs,
             **kwds,
         )
@@ -670,7 +764,7 @@ def _refine_cluster_task(
             init_graph=lidx,
             init_dist=gdist,
             n_iters=0,
-            random_state=seed + j,
+            random_state=(seed + int(j)) % 2**32,
             n_jobs=n_jobs,
             **kwds,
         )
@@ -712,6 +806,23 @@ def _make_config(
     brute_force_threshold, build_width,
 ):
     """Validate the arguments and return ``(config, cap_fraction)``."""
+    n_neighbors = _check_count("n_neighbors", n_neighbors)
+    spill = _check_count("spill", spill)
+    sample_size = _check_count("sample_size", sample_size)
+    emeans_epochs = _check_count("emeans_epochs", emeans_epochs)
+    preflight_queries = _check_count("preflight_queries", preflight_queries, 0)
+    brute_force_threshold = _check_count("brute_force_threshold", brute_force_threshold, 0)
+    if spill_tau is not None:
+        if preflight_queries == 0:
+            raise ValueError("spill_tau needs the pre-flight (preflight_queries > 0)")
+        if not np.isfinite(spill_tau) or spill_tau < 0:
+            raise ValueError("spill_tau must be finite and nonnegative")
+    if not 0 <= cap_headroom < 1:
+        raise ValueError("cap_headroom must be in [0, 1)")
+    if memory_budget_rows is not None:
+        memory_budget_rows = _check_count("memory_budget_rows", memory_budget_rows)
+    if build_width is not None:
+        build_width = _check_count("build_width", build_width)
     if N >= INT32_MAX:
         raise ValueError("At most 2**31 - 1 rows are supported")
     if n_neighbors >= N:
@@ -721,7 +832,9 @@ def _make_config(
         if memory_budget_rows is None:
             raise ValueError("Give memory_budget_rows or n_clusters")
         n_clusters = _choose_n_clusters(N, spill, memory_budget_rows)
-    n_clusters = int(min(n_clusters, N))
+    n_clusters = min(_check_count("n_clusters", n_clusters), N)
+    if sample_size < n_clusters:
+        raise ValueError("sample_size must be at least n_clusters")
     if spill >= n_clusters:
         raise ValueError("spill must be smaller than the number of clusters")
     cap_rows = (
@@ -737,10 +850,12 @@ def _make_config(
             f"{spill} copies of {N} rows"
         )
     seed = (
-        int(random_state)
+        _check_count("random_state", random_state, 0)
         if random_state is not None
         else int(np.random.randint(0, INT32_MAX))
     )
+    if seed >= 2**32:
+        raise ValueError("random_state must be smaller than 2**32")
     build_width = int(max(build_width or 2 * n_neighbors, n_neighbors))
     # e-means streams the sample from the store in chunks of at most cap_rows
     # rows, so the sample size is not limited by the memory budget.
@@ -755,6 +870,7 @@ def _make_config(
         n_clusters=n_clusters,
         spill=int(spill),
         cap_rows=cap_rows,
+        cap_headroom=float(cap_headroom),
         random_state=seed,
         sample_size=sample_size,
         emeans_epochs=int(emeans_epochs),
@@ -811,10 +927,11 @@ def build_knn_graph(
     n_neighbors: int (default 15)
         Neighbours per row, with the same meaning as for :class:`NNDescent`.
     metric: "euclidean", "l2", "sqeuclidean" or "cosine"
+        Distance to report. Cosine requires nonzero rows.
     memory_budget_rows: int
-        Largest number of rows one cluster build may use. Determines the number of
+        Target maximum number of rows per cluster. Determines the number of
         clusters (smallest power of two whose mean spilled cluster is at most 85%
-        of the budget) and caps every cluster at the budget.
+        of the budget). A cluster can exceed this sample-based target.
     n_clusters: int, optional
         Number of clusters, overriding the choice from ``memory_budget_rows``.
     spill: int (default 3)
@@ -823,20 +940,23 @@ def build_knn_graph(
     cap_headroom: float (default 0.1)
         The cap is enforced on a sample, so it is tightened by this fraction.
     work_dir: str, optional
-        Directory for shards and intermediate graphs. A run with the same settings
-        resumes from it. When omitted a temporary directory is used and the result
-        is returned in memory.
+        Dedicated, trusted directory for shards and intermediate graphs. To
+        resume, the input rows and settings must match. Checking the rows takes
+        one streaming pass. When omitted a temporary directory is used and the
+        result is returned in memory.
     executor: optional
         Object with a ``map(fn, iterable)`` method used to run the per-cluster
         builds; defaults to running them in sequence in this process.
     n_jobs: int (default -1)
         Threads for each cluster build.
     random_state: int, optional
+        Seed for the partition and per-cluster builds.
     sample_size: int (default 1e6)
         Rows sampled to fit the centroids. e-means reads them from the data in
         chunks of at most ``memory_budget_rows`` rows, so the sample can be larger
         than the budget. The offsets are fitted on at most 200,000 of them.
     emeans_epochs: int (default 2)
+        Number of shuffled passes over the sample.
     revival: "mass" or "none"
         Dead-cluster revival in e-means.
     preflight_queries: int (default 1000)
@@ -864,7 +984,8 @@ def build_knn_graph(
         "leaders" or True here to force leaders or RP trees respectively.
         Small exact cluster builds bypass both initializers.
     overwrite: bool (default False)
-        Clear an existing ``work_dir`` built with different settings.
+        Rebuild in an existing PyNNDescent work directory. This invalidates
+        previously prepared search indexes. Close any mapped indexes first.
     return_report: bool (default False)
         Also return a dict of diagnostics.
     framework_kwds: dict, optional
@@ -874,9 +995,12 @@ def build_knn_graph(
     Returns
     -------
     indices: array (n_rows, n_neighbors) int32
+        Global row IDs, padded with -1 if fewer neighbours were found.
     distances: array (n_rows, n_neighbors) float32
+        Distances in the requested metric. Both arrays are memory-mapped
+        when a work directory is given.
     report: dict, if ``return_report``
-        Memory-mapped from ``work_dir`` when one is given.
+        Timings, cluster sizes and any pre-flight diagnostics.
     """
     if metric not in SUPPORTED_METRICS:
         raise ValueError(
@@ -886,8 +1010,8 @@ def build_knn_graph(
     kind = SUPPORTED_METRICS[metric]
     if revival not in ("mass", "none"):
         raise ValueError("revival must be 'mass' or 'none'")
-    if spill < 1:
-        raise ValueError("spill must be at least 1")
+    refine_probes = _check_count("refine_probes", refine_probes, 0)
+    merge_range_rows = _check_count("merge_range_rows", merge_range_rows)
 
     framework = _framework_of(data)
     if framework is not None:
@@ -919,17 +1043,34 @@ def build_knn_graph(
         spill_tau, preflight_queries, brute_force_threshold, build_width,
     )
 
-    # Do not resume a partial build with incompatible shard initialization
-    # or propagation settings.
+    # Resuming a merge with a different input or different cluster builds
+    # would silently mix graphs, even if both datasets have the same shape.
     options = dict(nndescent_kwds or {})
     if kind == "cosine":
         options.setdefault("tree_init", "auto")
-    keys = ("tree_init", "n_trees", "leaf_size", "max_rptree_depth", "tree_codes",
-            "progressive_build", "max_candidates", "propagation_width")
-    config["graph_options"] = {
-        key: options[key].item() if isinstance(options[key], np.generic) else options[key]
-        for key in keys if key in options
-    } or None
+    config["graph_options"] = json.loads(json.dumps(options, default=_json_default))
+    config["data_digest"] = None
+    if work_dir is not None:
+        root = Path(work_dir)
+        if any((root / name).is_symlink() for name in (
+            "config.json", "shards", "graphs", "refine", "global", "search"
+        )):
+            raise ValueError("work_dir must not contain symbolic links to build directories")
+        config_path = root / "config.json"
+        if config_path.is_file():
+            with config_path.open() as f:
+                old = json.load(f)
+            if not isinstance(old, dict) or not set(_CONFIG_KEYS).issubset(old):
+                raise ValueError("Unrecognized work_dir configuration. Use a new directory")
+            if random_state is None and not overwrite:
+                config["random_state"] = old["random_state"]
+        elif root.exists() and any(root.iterdir()):
+            raise ValueError("Use an empty work_dir or an existing PyNNDescent build")
+        # An existing build already validated these bytes. A different digest
+        # will be rejected before resuming. Validate replacements before reset.
+        config["data_digest"] = store._input_digest(
+            validate=overwrite or not config_path.is_file()
+        )
     temp_dir = None
     if work_dir is None:
         temp_dir = tempfile.mkdtemp(prefix="pynnd_ooc_")
@@ -975,16 +1116,21 @@ def _run(
     verbose,
 ):
     wd = _WorkDir(work_dir)
+    graph_name = "refined" if refine_probes else "merged"
+    final_cfg = {"graph": graph_name, "include_self": bool(include_self)}
     if os.path.exists(wd.sub("config.json")):
         old = wd.read_json("config.json")
-        if any(old.get(key) != config[key] for key in _CONFIG_KEYS):
-            if not overwrite:
-                raise ValueError(
-                    f"{work_dir} holds a build with different settings; use a new "
-                    "work_dir or overwrite=True"
-                )
-            shutil.rmtree(work_dir)
-            wd = _WorkDir(work_dir)
+        if overwrite:
+            wd.reset()
+        elif any(old.get(key) != config[key] for key in _CONFIG_KEYS):
+            raise ValueError(
+                f"{work_dir} holds a build with different settings or data; use a new "
+                "work_dir or overwrite=True"
+            )
+        elif wd.completed(config, refine_probes, final_cfg):
+            # Avoid resampling, loading intermediate arrays or rewriting the
+            # metadata when all phases and the requested output already match.
+            return wd.results(wd.read_json("report.json"))
     wd.write_json("config.json", config)
     report = (
         wd.read_json("report.json") if os.path.exists(wd.sub("report.json")) else {}
@@ -1022,8 +1168,6 @@ def _run(
         pf_dist = np.load(wd.sub("preflight_knn_dist.npy"))
         radius = float(np.quantile(np.sqrt(pf_dist[:, -1]), 0.9))
         report["preflight_knn_radius_p90"] = radius
-    if config["spill_tau"] is not None and radius is None:
-        raise ValueError("spill_tau needs the pre-flight (preflight_queries > 0)")
 
     # ---- phase 1: coarse centroids ----------------------------------------
     if not wd.is_done("phase1"):
@@ -1127,12 +1271,16 @@ def _run(
             nndescent_kwds=nndescent_kwds,
             verbose=verbose,
         )
-        list(executor.map(task, [int(j) for j in np.argsort(-sizes, kind="stable")]))
+        active = [int(j) for j in np.argsort(-sizes, kind="stable") if sizes[j] > 0]
+        list(executor.map(task, active))
         report["timings"]["phase3"] = time.time() - t0
         wd.mark_done("phase3")
 
     # ---- phase 4: merge ----------------------------------------------------
     if not wd.is_done("phase4"):
+        wd.invalidate_global()
+        wd.clear("phase5")
+        wd.clear("final")
         t0 = time.time()
         log("phase 4: merging")
         m_idx = np.lib.format.open_memmap(
@@ -1150,10 +1298,6 @@ def _run(
         del m_idx, m_dist
         report["timings"]["phase4"] = time.time() - t0
         wd.mark_done("phase4")
-        wd.clear("phase5")
-        wd.clear("final")
-
-    graph_name = "merged"
 
     # ---- phase 5: certify-and-query refinement (experimental) --------------
     if refine_probes > 0:
@@ -1161,6 +1305,8 @@ def _run(
         if os.path.exists(wd.sub("phase5.json")) and wd.read_json("phase5.json") != p5:
             wd.clear("phase5")
         if not wd.is_done("phase5"):
+            wd.invalidate_global()
+            wd.clear("final")
             t0 = time.time()
             log("phase 5: certification and refinement queries")
             m_dist = np.load(wd.sub("merged_dist.npy"), mmap_mode="r")
@@ -1237,13 +1383,14 @@ def _run(
             report["timings"]["phase5"] = time.time() - t0
             wd.write_json("phase5.json", p5)
             wd.mark_done("phase5")
-            wd.clear("final")
-        graph_name = "refined"
 
     # ---- finalize: public distances and self entries -----------------------
-    final_cfg = {"graph": graph_name, "include_self": bool(include_self)}
-    if os.path.exists(wd.sub("final.json")) and wd.read_json("final.json") != final_cfg:
-        wd.clear("final")
+    if os.path.exists(wd.sub("final.json")):
+        previous = wd.read_json("final.json")
+        if previous["graph"] != graph_name:
+            wd.invalidate_global()
+        if previous != final_cfg:
+            wd.clear("final")
     if not wd.is_done("final"):
         g_idx = np.load(wd.sub(f"{graph_name}_idx.npy"), mmap_mode="r")
         g_dist = np.load(wd.sub(f"{graph_name}_dist.npy"), mmap_mode="r")
@@ -1268,8 +1415,4 @@ def _run(
         wd.mark_done("final")
 
     wd.write_json("report.json", report)
-    return (
-        np.load(wd.sub("indices.npy"), mmap_mode="r"),
-        np.load(wd.sub("distances.npy"), mmap_mode="r"),
-        report,
-    )
+    return wd.results(report)

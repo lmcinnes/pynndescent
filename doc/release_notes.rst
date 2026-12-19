@@ -1,6 +1,53 @@
 Release Notes
 =============
 
+0.8.1
+-----
+
+Graph construction and search
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`pynndescent.out_of_core.build_knn_graph` builds a graph from arrays
+  or files in overlapping clusters. It also accepts Dask arrays and Ray data
+  when those optional frameworks are installed. A local build can resume
+  from disk and serve searches through a global index or per-cluster indexes.
+  See :doc:`api` for storage, memory and input requirements.
+* Dense cosine and dot-product builds can use :doc:`overlapping_leaders`.
+  The new default ``tree_init="auto"`` selects them for at least one million
+  rows when no tree settings override the choice. Use ``tree_init=True`` to
+  request the RP forest. Tree sampling and candidate selection have changed,
+  so a fixed random seed can yield different neighbours than in 0.8.0.
+* ``propagation_width`` controls how many neighbours take part in each
+  dense NN-descent round independently of the output width. Construction
+  also uses packed candidates and tiled distance calculations.
+* Scalar-quantized searches now support parallel query batches.
+  ``metric="nan_euclidean"`` on dense data compares only features present
+  in both rows and rescales the distance for missing features.
+
+Compatibility and fixes
+~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``PyNNDescentTransformer.fit(X, y=None, *, compress_index=True)`` accepts
+  target labels for scikit-learn pipelines and ignores them. **Pass
+  compression by keyword.** Change ``fit(X, False)`` to
+  ``fit(X, compress_index=False)`` to retain the training graph.
+* Metric keyword arguments bind by name. Weighted Minkowski now defaults
+  to unit weights of the correct length. Older pickled indexes receive
+  defaults for missing attributes.
+* Missing query neighbours keep their ``-1`` index. The transformer omits
+  missing entries from its sparse output. Progressive builds now pad
+  the graph safely when the requested width meets or exceeds the row
+  count. Invalid initial graph indices,
+  query sizes and update dimensions are checked before use. A failed build
+  restores the caller's Numba thread count.
+* Out-of-core clustering includes the last partial batch and handles empty
+  clusters. Global searches for ``sqeuclidean`` return squared distances.
+  Out-of-core cosine builds and queries require nonzero rows.
+* Saved out-of-core builds check input rows and settings before resuming.
+  Overwrite clears generated build files and invalidates saved search
+  indexes. **Only open trusted work directories.** Loading a saved search
+  index unpickles Python objects and can execute code.
+
 0.8.0
 -----
 

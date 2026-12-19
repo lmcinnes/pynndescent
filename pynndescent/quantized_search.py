@@ -87,6 +87,7 @@ from pynndescent.search import (
 )
 from pynndescent.utils import (
     _deheap_rows_inplace,
+    _original_index,
     advise_rows,
     float16_bits_as_float32,
     prefetch_element,
@@ -1199,7 +1200,7 @@ def _search_and_finish(
     indices = np.empty((n_queries, k), dtype=vertex_order.dtype)
     for i in range(n_queries):
         for j in range(k):
-            indices[i, j] = vertex_order[result[0][i, j]]
+            indices[i, j] = _original_index(vertex_order, result[0][i, j])
     return indices, result[1]
 
 

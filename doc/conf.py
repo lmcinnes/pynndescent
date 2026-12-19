@@ -12,6 +12,8 @@
 #
 import os
 import sys
+import tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(".."))
 sys.path.insert(0, os.path.abspath("."))
@@ -24,12 +26,8 @@ copyright = "2020, Leland McInnes"
 author = "Leland McInnes"
 
 # The full version, including alpha/beta/rc tags
-try:
-    import importlib.metadata
-
-    release = importlib.metadata.version("pynndescent")
-except importlib.metadata.PackageNotFoundError:
-    release = "0.8.0"
+with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as metadata:
+    release = tomllib.load(metadata)["project"]["version"]
 
 master_doc = "index"
 
@@ -79,10 +77,10 @@ html_static_path = ["_static"]
 # Example configuration for intersphinx: refer to the Python standard library.
 intersphinx_mapping = {
     "python": ("https://docs.python.org/{.major}".format(sys.version_info), None),
-    "numpy": ("https://docs.scipy.org/doc/numpy/", None),
-    "scipy": ("https://docs.scipy.org/doc/scipy/reference", None),
-    "matplotlib": ("https://matplotlib.org/", None),
-    "pandas": ("https://pandas.pydata.org/pandas-docs/stable/", None),
-    "sklearn": ("http://scikit-learn.org/stable/", None),
-    "bokeh": ("http://bokeh.pydata.org/en/latest/", None),
+    "numpy": ("https://numpy.org/doc/stable/", None),
+    "scipy": ("https://docs.scipy.org/doc/scipy/", None),
+    "matplotlib": ("https://matplotlib.org/stable/", None),
+    "pandas": ("https://pandas.pydata.org/docs/", None),
+    "sklearn": ("https://scikit-learn.org/stable/", None),
+    "bokeh": ("https://docs.bokeh.org/en/latest/", None),
 }

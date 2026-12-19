@@ -254,16 +254,6 @@ def test_bitpacked_nn_descent_neighbor_accuracy(nn_data, seed):
     ), "NN-descent did not get 60% accuracy on nearest neighbors"
 
 
-@pytest.mark.skipif(
-    list(
-        map(
-            int,
-            re.findall(r"[0-9]+\.[0-9]+\.?[0-9]*", scipy.version.version)[0].split("."),
-        )
-    )
-    < [1, 3, 0],
-    reason="requires scipy >= 1.3.0",
-)
 def test_sparse_nn_descent_neighbor_accuracy(sparse_nn_data, seed):
     knn_indices, _ = NNDescent(
         sparse_nn_data, "euclidean", n_neighbors=20, random_state=None
@@ -302,10 +292,6 @@ def test_sparse_search_tree_hyperplanes_are_ragged(sparse_nn_data, metric):
         assert np.all(np.diff(inds[ptr[node] : ptr[node + 1]]) > 0)
 
 
-@pytest.mark.skipif(
-    list(map(int, scipy.version.version.split("."))) < [1, 3, 0],
-    reason="requires scipy >= 1.3.0",
-)
 def test_sparse_angular_nn_descent_neighbor_accuracy(sparse_nn_data):
     knn_indices, _ = NNDescent(
         sparse_nn_data, "cosine", {}, 20, random_state=None
@@ -457,6 +443,7 @@ def test_zero_angular_query_is_not_searched(nn_data, metric):
 
     # Row 0 must be empty (corrected infinite distance), not a stale result
     # left over in the reused workspace from the previous query.
+    np.testing.assert_array_equal(indices[0], -1)
     np.testing.assert_array_equal(distances[0], 1.0)
     assert np.all(distances[1:] < 1.0)
 
@@ -2457,6 +2444,7 @@ def test_nan_euclidean_index_and_query():
     all_nan_query = np.full((1, 8), np.nan, dtype=np.float32)
     bad_idx, bad_dist = index.query(all_nan_query, k=5)
     assert bad_idx.shape == (1, 5)
+    assert np.all(bad_idx == -1)
     assert np.all(np.isinf(bad_dist))
 
     # Incremental update with NaN rows should succeed
@@ -2466,10 +2454,12 @@ def test_nan_euclidean_index_and_query():
     assert index.query(queries[:3], k=5)[0].shape == (3, 5)
 
     # PyNNDescentTransformer should also support nan_euclidean
-    Xt = PyNNDescentTransformer(
+    transformer = PyNNDescentTransformer(
         n_neighbors=5, metric="nan_euclidean", random_state=42
-    ).fit_transform(data[:60])
+    )
+    Xt = transformer.fit_transform(data[:60])
     assert Xt.shape == (60, 60)
+    assert transformer.transform(all_nan_query).nnz == 0
 
     # Search-tree routing with NaN-bearing queries across separated clusters
     centers = rng.normal(scale=10.0, size=(12, 16)).astype(np.float32)
@@ -2499,9 +2489,9 @@ def test_nan_euclidean_index_and_query():
     assert cq_recall >= 0.9
 
 
-def test_weighted_minkowski_metric_kwds(spatial_data):
-    data = spatial_data[:80]
-    queries = spatial_data[80:90]
+def test_weighted_minkowski_metric_kwds(nn_data):
+    data = nn_data[:80]
+    queries = nn_data[80:90]
     weights = np.linspace(1.0, 2.0, data.shape[1], dtype=np.float32)
 
     # Passing only p without w should use unit weights matching data dimension

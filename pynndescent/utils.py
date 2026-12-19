@@ -22,6 +22,17 @@ from numba.extending import intrinsic as _nb_intrinsic
 from llvmlite import ir as _llvm_ir
 
 
+def _check_count(name, value, minimum=1):
+    """Validate a size before passing it to a compiled kernel."""
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or value < minimum
+    ):
+        raise ValueError(f"{name} must be at least {minimum} and an integer, got {value!r}")
+    return int(value)
+
+
 @_nb_intrinsic
 def int32_bits_as_float32(typingctx, x):
     """Store an integer vertex id in a float32 slot without changing its bits."""
@@ -1641,6 +1652,12 @@ def ts():
 
 
 @numba.njit(inline="always")
+def _original_index(vertex_order, idx):
+    # Missing candidates are padded with -1, even after reordering.
+    return vertex_order[idx] if idx >= 0 else -1
+
+
+@numba.njit(inline="always")
 def _deheap_rows_inplace(indices, distances):
     for i in range(indices.shape[0]):
         for j in range(indices.shape[1] - 1, 0, -1):
@@ -1658,7 +1675,7 @@ def finish_query_no_correction(indices, distances, vertex_order):
     out_distances = np.empty((n, k), dtype=np.float32)
     for i in range(n):
         for j in range(k):
-            out_indices[i, j] = vertex_order[indices[i, j]]
+            out_indices[i, j] = _original_index(vertex_order, indices[i, j])
             out_distances[i, j] = distances[i, j]
     return out_indices, out_distances
 
@@ -1672,7 +1689,7 @@ def finish_query_sqrt(indices, distances, vertex_order):
     out_distances = np.empty((n, k), dtype=np.float32)
     for i in range(n):
         for j in range(k):
-            out_indices[i, j] = vertex_order[indices[i, j]]
+            out_indices[i, j] = _original_index(vertex_order, indices[i, j])
             out_distances[i, j] = np.sqrt(distances[i, j])
     return out_indices, out_distances
 
@@ -1687,7 +1704,7 @@ def finish_query_alternative_cosine(indices, distances, vertex_order):
     out_distances = np.empty((n, k), dtype=np.float64)
     for i in range(n):
         for j in range(k):
-            out_indices[i, j] = vertex_order[indices[i, j]]
+            out_indices[i, j] = _original_index(vertex_order, indices[i, j])
             out_distances[i, j] = max(
                 0.0, 1.0 - pow(2.0, -np.float64(distances[i, j]))
             )
@@ -1793,7 +1810,7 @@ def finish_query_alternative_hellinger(indices, distances, vertex_order):
     out_distances = np.empty((n, k), dtype=np.float64)
     for i in range(n):
         for j in range(k):
-            out_indices[i, j] = vertex_order[indices[i, j]]
+            out_indices[i, j] = _original_index(vertex_order, indices[i, j])
             out_distances[i, j] = np.sqrt(
                 max(0.0, 1.0 - pow(2.0, -np.float64(distances[i, j])))
             )

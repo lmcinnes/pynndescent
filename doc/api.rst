@@ -1,7 +1,9 @@
 PyNNDescent API Guide
 =====================
 
-PyNNDescent has only two classes :class:`NNDescent` and :class:`PyNNDescentTransformer`.
+Use :class:`~pynndescent.NNDescent` for an in-memory index or
+:class:`~pynndescent.PyNNDescentTransformer` for a scikit-learn pipeline.
+For larger datasets, see the out-of-core functions below.
 
 PyNNDescent
 -----------
@@ -11,6 +13,7 @@ PyNNDescent
 
 .. autoclass:: pynndescent.pynndescent_.PyNNDescentTransformer
    :members:
+   :exclude-members: set_fit_request
 
 Tuning dense graph construction
 -------------------------------
@@ -87,6 +90,25 @@ Out-of-core graph construction
 For data too large to hold in memory, :func:`build_knn_graph` builds the k-NN graph
 by splitting the data into overlapping clusters, building each with
 :class:`NNDescent`, and merging the results.
+
+.. warning::
+
+   Use a dedicated work directory that only trusted users can modify. Saved
+   global and partition indexes contain Python pickles. Loading a modified
+   index can execute arbitrary code, including through ``query_partitions``.
+
+Use finite rows for both construction and queries. Out-of-core cosine
+search requires nonzero vectors. The cluster budget is a target estimated
+from a sample. A large cluster can exceed it, in which case the local build
+warns and proceeds.
+
+To resume a local build, supply the same rows in the same order and the
+same build settings. Each call with a work directory makes a streaming
+pass over the rows to check their contents. With ``random_state=None``, a
+resumed run reuses the saved seed. Close any mapped results and indexes
+before using ``overwrite=True``, which starts a new build and invalidates
+saved indexes. Use a fresh directory for builds made with development
+versions that predate the input check.
 
 For cosine, the choice of initializer is made separately inside each
 shard. With a build width of at most 32, the automatic threshold is

@@ -681,7 +681,9 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         raise ValueError("leader leaves require a normalized dot-product kernel")
     n = data.shape[0]
     k = n_neighbors
-    width = min(n - 1, max(k, int(round(approx_width * k)))) if quantized else k
+    # Rescoring reads k slots per row, including padding on tiny datasets.
+    # Only the additional approximate candidates are limited by n - 1.
+    width = max(k, min(n - 1, int(round(approx_width * k)))) if quantized else k
     if kernel == KERNEL_SQEUCLIDEAN:
         join_candidates = _join_candidates_sqeuclidean
         join_leaves = _join_leaves_sqeuclidean
@@ -721,7 +723,8 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
                         n_threads)
             _apply(heap, updates, n_updates, sorted_updates, offsets, n, n_threads)
         del updates, sorted_updates
-    _init_random_exact(width, data, heap, rng_state, kernel)
+    if n > 1:
+        _init_random_exact(width, data, heap, rng_state, kernel)
 
     # NN-descent; workspace sized for the wider approximate heap
     block_size = 16384
