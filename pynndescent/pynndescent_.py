@@ -197,6 +197,11 @@ def _nan_impute_column_means(data):
     return _nan_impute_with_means(data, _compute_nan_column_means(data))
 
 
+def _default_transport_cost(dim):
+    """Cost 1 between different bins, as in ``sparse.dummy_ground_metric``."""
+    return 1.0 - np.eye(dim)
+
+
 _METRIC_ARRAY_PARAMS = {
     "weighted_minkowski": (
         "w",
@@ -228,6 +233,9 @@ _METRIC_ARRAY_PARAMS = {
         "Inverse covariance matrix",
         lambda dim: np.eye(dim, dtype=np.float32),
     ),
+    "kantorovich": ("cost", 2, "Cost matrix", _default_transport_cost),
+    "wasserstein": ("cost", 2, "Cost matrix", _default_transport_cost),
+    "sinkhorn": ("cost", 2, "Cost matrix", _default_transport_cost),
 }
 
 
