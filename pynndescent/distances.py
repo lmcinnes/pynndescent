@@ -1650,14 +1650,16 @@ def jensen_shannon_divergence(x, y):
     l1_norm_x += FLOAT32_EPS * dim
     l1_norm_y += FLOAT32_EPS * dim
 
-    pdf_x = (x + FLOAT32_EPS) / l1_norm_x
-    pdf_y = (y + FLOAT32_EPS) / l1_norm_y
-    m = 0.5 * (pdf_x + pdf_y)
+    if dim == 0:
+        return 0.0
 
+    inv_x = 1.0 / l1_norm_x
+    inv_y = 1.0 / l1_norm_y
     for i in range(dim):
-        result += 0.5 * (
-            pdf_x[i] * np.log(pdf_x[i] / m[i]) + pdf_y[i] * np.log(pdf_y[i] / m[i])
-        )
+        px = (x[i] + FLOAT32_EPS) * inv_x
+        py = (y[i] + FLOAT32_EPS) * inv_y
+        m = 0.5 * (px + py)
+        result += 0.5 * (px * np.log(px / m) + py * np.log(py / m))
 
     return result
 
@@ -1775,13 +1777,15 @@ def symmetric_kl_divergence(x, y):
     l1_norm_x += FLOAT32_EPS * dim
     l1_norm_y += FLOAT32_EPS * dim
 
-    pdf_x = (x + FLOAT32_EPS) / l1_norm_x
-    pdf_y = (y + FLOAT32_EPS) / l1_norm_y
+    if dim == 0:
+        return 0.0
 
+    inv_x = 1.0 / l1_norm_x
+    inv_y = 1.0 / l1_norm_y
     for i in range(dim):
-        result += pdf_x[i] * np.log(pdf_x[i] / pdf_y[i]) + pdf_y[i] * np.log(
-            pdf_y[i] / pdf_x[i]
-        )
+        px = (x[i] + FLOAT32_EPS) * inv_x
+        py = (y[i] + FLOAT32_EPS) * inv_y
+        result += px * np.log(px / py) + py * np.log(py / px)
 
     return result
 
