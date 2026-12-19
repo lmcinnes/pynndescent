@@ -175,21 +175,6 @@ def _tree_spill_leaves(
 
 
 @numba.njit(inline="always")
-def _neighbour_range(adjacency, graph_indptr, graph_indices, vertex):
-    """``(row, start, end)``: the neighbours of ``vertex`` are ``row[start:end]``,
-    up to the first -1 (padded rows end with -1s).
-
-    The graph is either fixed-width rows (``adjacency``, n x max_degree) or, when
-    ``adjacency`` has no rows, CSR (``graph_indptr``, ``graph_indices``); a CSR
-    graph's ``adjacency`` is still (0, max_degree), so its width is the maximum
-    degree in both layouts.
-    """
-    if adjacency.shape[0] > 0:
-        return adjacency[vertex], np.int64(0), np.int64(adjacency.shape[1])
-    return graph_indices, graph_indptr[vertex], graph_indptr[vertex + 1]
-
-
-@numba.njit(inline="always")
 def _prefetch_neighbours(adjacency, graph_indptr, graph_indices, vertex, n_lines):
     """Prefetch the neighbour list of ``vertex`` (``n_lines`` cache lines of a
     padded row; the start and end of a CSR row)."""
@@ -419,6 +404,7 @@ def _search_one(
     route_bias,
     hints,
     page_size,
+    csr,
 ):
     marked = np.empty(MARKED_CAPACITY, dtype=np.int32)
     marked[0] = 0
@@ -514,9 +500,12 @@ def _search_one(
         if adjacency_lines > 0 and n_seeds > 0:
             # The closest remaining candidate is likely expanded next: fetch its
             # neighbour list while this vertex is processed.
-            _prefetch_neighbours(
-                adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
-            )
+            if csr:
+                _prefetch_neighbours(
+                    adjacency, graph_indptr, graph_indices, seed_i[0], adjacency_lines
+                )
+            else:
+                prefetch_row(adjacency, seed_i[0], adjacency_lines)
         if hints[HINT_GRAPH]:
             if n_seeds > 0:
                 _advise_neighbours(
@@ -531,20 +520,36 @@ def _search_one(
         # order, so the search path is unchanged.
         n_pending = 0
         for b in range(n_batch):
-            row, row_start, row_end = _neighbour_range(
-                adjacency, graph_indptr, graph_indices, batch[b]
-            )
-            for j in range(row_start, row_end):
-                candidate = row[j]
-                if candidate < 0:
-                    break
-                if _visit(visited, candidate, marked):
-                    pending[n_pending] = candidate
-                    n_pending += 1
-                    if prefetch_lines > 0:
-                        prefetch_row(data, candidate, prefetch_lines)
-                    if hints[HINT_ROWS]:
-                        advise_rows(data, candidate, 1, page_size)
+            # ``csr`` is a compile-time constant (0 or 1, see the search entry
+            # points; not a bool, which numba's parfor lowering can confuse with a
+            # literal 0 elsewhere in the kernel), so each layout gets its own loop:
+            # indexing a padded row directly keeps in-memory searches as fast as
+            # before CSR graphs were supported.
+            if csr:
+                for j in range(graph_indptr[batch[b]], graph_indptr[batch[b] + 1]):
+                    candidate = graph_indices[j]
+                    if candidate < 0:
+                        break
+                    if _visit(visited, candidate, marked):
+                        pending[n_pending] = candidate
+                        n_pending += 1
+                        if prefetch_lines > 0:
+                            prefetch_row(data, candidate, prefetch_lines)
+                        if hints[HINT_ROWS]:
+                            advise_rows(data, candidate, 1, page_size)
+            else:
+                row = adjacency[batch[b]]
+                for j in range(row.shape[0]):
+                    candidate = row[j]
+                    if candidate < 0:
+                        break
+                    if _visit(visited, candidate, marked):
+                        pending[n_pending] = candidate
+                        n_pending += 1
+                        if prefetch_lines > 0:
+                            prefetch_row(data, candidate, prefetch_lines)
+                        if hints[HINT_ROWS]:
+                            advise_rows(data, candidate, 1, page_size)
 
         r = 0
         if kernel != KERNEL_PROXY_IP_QUERY:
@@ -609,7 +614,7 @@ def _prepare_queries(i, query_points, tree_query_points, query_is_normalized, no
 @numba.njit(inline="always", fastmath=True)
 def _search_dense_serial(
     index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
-    visited, query_is_normalized, rng_state, kernel,
+    visited, query_is_normalized, rng_state, kernel, csr,
 ):
     data = index.data
     adjacency = index.adjacency
@@ -646,7 +651,7 @@ def _search_dense_serial(
             tree_children, tree_indices,
             n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
             prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
-            index.hints, index.page_size,
+            index.hints, index.page_size, csr,
         )
     return result
 
@@ -658,7 +663,18 @@ def search_dense_sqeuclidean(
 ):
     return _search_dense_serial(
         index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
-        visited, query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN,
+        visited, query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 0,
+    )
+
+
+@numba.njit(fastmath=True, cache=True)
+def search_dense_sqeuclidean_csr(
+    index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+    visited, query_is_normalized, rng_state,
+):
+    return _search_dense_serial(
+        index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+        visited, query_is_normalized, rng_state, KERNEL_SQEUCLIDEAN, 1,
     )
 
 
@@ -669,7 +685,18 @@ def search_dense_alternative_dot(
 ):
     return _search_dense_serial(
         index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
-        visited, query_is_normalized, rng_state, KERNEL_ALT_DOT,
+        visited, query_is_normalized, rng_state, KERNEL_ALT_DOT, 0,
+    )
+
+
+@numba.njit(fastmath=True, cache=True)
+def search_dense_alternative_dot_csr(
+    index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+    visited, query_is_normalized, rng_state,
+):
+    return _search_dense_serial(
+        index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+        visited, query_is_normalized, rng_state, KERNEL_ALT_DOT, 1,
     )
 
 
@@ -680,14 +707,25 @@ def search_dense_proxy_inner_product(
 ):
     return _search_dense_serial(
         index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
-        visited, query_is_normalized, rng_state, KERNEL_PROXY_IP_QUERY,
+        visited, query_is_normalized, rng_state, KERNEL_PROXY_IP_QUERY, 0,
     )
 
 
-@numba.njit(fastmath=True, cache=True, parallel=True)
-def search_dense_parallel(
+@numba.njit(fastmath=True, cache=True)
+def search_dense_proxy_inner_product_csr(
     index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
     visited, query_is_normalized, rng_state,
+):
+    return _search_dense_serial(
+        index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+        visited, query_is_normalized, rng_state, KERNEL_PROXY_IP_QUERY, 1,
+    )
+
+
+@numba.njit(inline="always", fastmath=True)
+def _search_dense_parallel(
+    index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+    visited, query_is_normalized, rng_state, csr,
 ):
     data = index.data
     adjacency = index.adjacency
@@ -734,9 +772,31 @@ def search_dense_parallel(
                 tree_children, tree_indices,
                 n_search_trees, tree_leaf_budget, n_neighbors, min_distance, kernel,
                 prefetch_lines, adjacency_lines, index.route_centroids, index.route_bias,
-                index.hints, index.page_size,
+                index.hints, index.page_size, csr,
             )
     return result
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def search_dense_parallel(
+    index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+    visited, query_is_normalized, rng_state,
+):
+    return _search_dense_parallel(
+        index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+        visited, query_is_normalized, rng_state, 0,
+    )
+
+
+@numba.njit(fastmath=True, cache=True, parallel=True)
+def search_dense_parallel_csr(
+    index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+    visited, query_is_normalized, rng_state,
+):
+    return _search_dense_parallel(
+        index, query_points, tree_query_points, query_inv_norms, result, k, epsilon,
+        visited, query_is_normalized, rng_state, 1,
+    )
 
 
 @numba.njit(cache=True)
@@ -915,14 +975,19 @@ def make_cached_search_function(
     route_centroids, route_bias = route_arrays(
         route_centroids, route_bias, search_forest
     )
+    # Padded and CSR graphs have separately compiled searches (see graph_arrays);
+    # in-memory indexes use the padded ones, out-of-core global indexes CSR.
+    csr = graph_layout == "csr"
     if parallel:
-        dispatcher = search_dense_parallel
+        dispatcher = search_dense_parallel_csr if csr else search_dense_parallel
     elif kernel == KERNEL_SQEUCLIDEAN:
-        dispatcher = search_dense_sqeuclidean
+        dispatcher = search_dense_sqeuclidean_csr if csr else search_dense_sqeuclidean
     elif kernel == KERNEL_PROXY_IP_QUERY:
-        dispatcher = search_dense_proxy_inner_product
+        dispatcher = (
+            search_dense_proxy_inner_product_csr if csr else search_dense_proxy_inner_product
+        )
     else:
-        dispatcher = search_dense_alternative_dot
+        dispatcher = search_dense_alternative_dot_csr if csr else search_dense_alternative_dot
     hyperplanes, offsets, children, tree_indices = stack_search_forest(
         search_forest, data.shape[0]
     )
