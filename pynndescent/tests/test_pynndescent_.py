@@ -2567,3 +2567,27 @@ def test_sparse_metric_uses_input_feature_count():
     expected_distances = np.mean(data[:, None, :] != data[neighbors], axis=2)
     np.testing.assert_allclose(distances, expected_distances, rtol=1e-6)
     assert metric_kwds == {"n_features": 12}
+
+
+@pytest.mark.parametrize("metric", ["kantorovich", "wasserstein"])
+def test_transport_metric_without_cost(metric):
+    """Without a cost matrix, dense and sparse data must use the same default."""
+    rng = np.random.RandomState(42)
+    data = rng.random_sample((60, 8)).astype(np.float32)
+    data[data < 0.3] = 0.0
+    data /= data.sum(axis=1, keepdims=True)
+
+    # With cost 1 between different bins, this is the total variation distance
+    expected = np.sort(0.5 * np.abs(data[:, None] - data[None]).sum(axis=2), axis=1)
+    for X in (data, scipy.sparse.csr_matrix(data)):
+        _, distances = NNDescent(
+            X, metric=metric, n_neighbors=10, random_state=42
+        ).neighbor_graph
+        np.testing.assert_allclose(distances, expected[:, :10], atol=1e-3)
+
+
+@pytest.mark.parametrize("metric", ["kantorovich", "wasserstein", "sinkhorn"])
+def test_transport_metric_cost_shape(metric):
+    data = np.random.RandomState(42).random_sample((30, 8))
+    with pytest.raises(ValueError, match="Cost matrix cost must have shape"):
+        NNDescent(data, metric=metric, metric_kwds={"cost": np.ones((4, 4))})
