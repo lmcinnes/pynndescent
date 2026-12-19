@@ -1137,9 +1137,7 @@ def sinkhorn_distance(x, y, cost=_dummy_cost, regularization=1.0):
 @numba.njit(fastmath=True, parallel=True, cache=False)
 def sinkhorn_distance_batch(x, y, cost=_dummy_cost, regularization=1.0):
     dim_x = x.shape[0]
-    dim_y = y.shape[0]
-
-    batch_size = y.shape[1]
+    batch_size, dim_y = y.shape
 
     u = np.full((dim_x, batch_size), 1.0 / dim_x, dtype=cost.dtype)
     v = np.full((dim_y, batch_size), 1.0 / dim_y, dtype=cost.dtype)
