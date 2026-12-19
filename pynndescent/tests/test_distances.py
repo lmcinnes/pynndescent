@@ -471,6 +471,17 @@ def test_wasserstein_1d(p):
             assert np.isclose(d1, d2)
 
 
+def test_sparse_wasserstein_1d_widely_spaced_bins():
+    # Both CDFs reach 1/2 by bin 1 and stay equal across the gap.
+    i1 = np.array([0, 1, 10_000_000], dtype=np.int32)
+    i2 = np.array([0, 10_000_000], dtype=np.int32)
+    x = np.array([1, 2, 3], dtype=np.float32)
+    y = np.array([3, 3], dtype=np.float32)
+
+    expected = stats.wasserstein_distance(i1, i2, x, y)
+    assert spdist.sparse_wasserstein_1d(i1, x, i2, y) == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("p", [1, 2, 3])
 @pytest.mark.parametrize(
