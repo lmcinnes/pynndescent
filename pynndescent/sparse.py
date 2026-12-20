@@ -832,8 +832,9 @@ def sparse_correlation(ind1, data1, ind2, data2, n_features):
 @numba.njit(cache=True)
 def sparse_hellinger(ind1, data1, ind2, data2):
     result = _merge_sqrt_product(ind1, data1, ind2, data2)
-    norm1 = np.sum(data1)
-    norm2 = np.sum(data2)
+    # Sum the norms in float64 like the overlap, so identical rows give exactly 0
+    norm1 = np.sum(data1, dtype=np.float64)
+    norm2 = np.sum(data2, dtype=np.float64)
     sqrt_norm_prod = np.sqrt(norm1 * norm2)
 
     if norm1 == 0.0 and norm2 == 0.0:
@@ -859,8 +860,9 @@ def sparse_hellinger(ind1, data1, ind2, data2):
 )
 def sparse_alternative_hellinger(ind1, data1, ind2, data2):
     result = _merge_sqrt_product(ind1, data1, ind2, data2)
-    l1_norm_x = np.sum(data1)
-    l1_norm_y = np.sum(data2)
+    # Sum the norms in float64 like the overlap, so identical rows give exactly 0
+    l1_norm_x = np.sum(data1, dtype=np.float64)
+    l1_norm_y = np.sum(data2, dtype=np.float64)
 
     if l1_norm_x == 0 and l1_norm_y == 0:
         return 0.0

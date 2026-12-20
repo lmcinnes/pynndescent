@@ -1666,6 +1666,23 @@ def test_hellinger_distances_are_not_nan():
     assert not np.isnan(index.query(data[:100], k=10)[1]).any()
 
 
+def test_sparse_hellinger_query_finds_indexed_rows_at_zero():
+    # The sparse Hellinger kernels summed the norms in float32 but the overlap in
+    # float64, so a row came out at about 3e-4 from itself instead of 0.
+    rng = np.random.default_rng(0)
+    data = rng.random((300, 40)).astype(np.float32)
+    data[rng.random(data.shape) < 0.7] = 0.0
+    data = data[data.sum(axis=1) > 0]
+    data /= data.sum(axis=1, keepdims=True)
+    index = NNDescent(
+        scipy.sparse.csr_matrix(data), "hellinger", n_neighbors=10, random_state=42
+    )
+    indices, distances = index.query(scipy.sparse.csr_matrix(data[:100]), k=5)
+
+    assert (indices[:, 0] == np.arange(100)).all()
+    assert (distances[:, 0] == 0.0).all()
+
+
 @pytest.mark.parametrize(
     "metric", ["euclidean", "cosine", "proxy_inner_product", "inner_product"]
 )

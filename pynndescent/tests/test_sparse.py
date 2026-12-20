@@ -540,6 +540,18 @@ def test_sparse_hellinger_hand_cases():
 	assert spdist.sparse_hellinger(*e, *x) == 1.0
 
 
+def test_sparse_hellinger_identical_rows_are_zero():
+	"""Identical rows are at distance 0, as with the dense hellinger."""
+	rng = np.random.default_rng(0)
+	for _ in range(200):
+		n = rng.integers(1, 40)
+		ind = np.sort(rng.choice(100, size=n, replace=False)).astype(np.int32)
+		data = rng.random(n).astype(np.float32)
+		assert spdist.sparse_hellinger(ind, data, ind, data) == 0.0
+		alt = spdist.sparse_alternative_hellinger(ind, data, ind, data)
+		assert spdist.sparse_correct_alternative_hellinger(np.float32(alt)) == 0.0
+
+
 def test_sparse_alternative_hellinger_and_correction(positive_csr):
 	dense = positive_csr.toarray().astype(np.float64)
 	vec_correct = spdist.sparse_correct_alternative_hellinger
