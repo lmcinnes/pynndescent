@@ -546,6 +546,26 @@ def test_bit_hamming():
             assert np.isclose(d1, d2)
 
 
+@pytest.mark.parametrize("metric", ["jaccard", "bit_jaccard"])
+def test_disjoint_jaccard_neighbors(metric):
+    data = np.eye(16, dtype=np.uint8)
+    data[0] = 0
+    if metric == "bit_jaccard":
+        data = np.packbits(data, axis=1)
+
+    index = NNDescent(
+        data, metric=metric, n_neighbors=4, leaf_size=32, n_jobs=1, random_state=42
+    )
+    indices, distances = index.neighbor_graph
+
+    # All non-self neighbors tie at distance one, including for the empty row.
+    assert np.all((indices >= 0) & (indices < len(data)))
+    assert all(len(set(row)) == 4 for row in indices)
+    assert_array_equal(indices[:, 0], np.arange(len(data)))
+    assert_array_equal(distances[:, 0], 0.0)
+    assert_array_equal(distances[:, 1:], 1.0)
+
+
 def test_bit_jaccard():
     test_data = np.random.randint(0, 255, size=(10, 100), dtype=np.uint8)
     unpacked_data = np.zeros(
