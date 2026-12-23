@@ -505,6 +505,9 @@ def sparse_chebyshev(ind1, data1, ind2, data2):
 
 @numba.njit()
 def sparse_minkowski(ind1, data1, ind2, data2, p=2.0):
+    if p == np.inf:
+        return sparse_chebyshev(ind1, data1, ind2, data2)
+
     result = _merge_abs_diff_reduce(ind1, data1, ind2, data2, 2, p)
     return result ** (1.0 / p)
 
