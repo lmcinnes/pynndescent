@@ -378,6 +378,7 @@ def test_sparse_manhattan_and_chebyshev(real_csr):
 
 
 def test_sparse_minkowski(real_csr):
+	_check_pairs(real_csr, spdist.sparse_minkowski, scd.chebyshev, np.inf)
 	for p in (1.0, 2.0, 3.0, 0.5):
 		_check_pairs(real_csr, spdist.sparse_minkowski,
 			lambda x, y: np.sum(np.abs(x - y) ** p) ** (1.0 / p), p)

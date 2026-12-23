@@ -159,7 +159,7 @@ def test_chebyshev_hand_value_negative_difference():
 	assert dist.chebyshev(x, y) == pytest.approx(7.0)
 
 
-@pytest.mark.parametrize("p", [1, 2, 3, 4.5])
+@pytest.mark.parametrize("p", [1, 2, 3, 4.5, np.inf])
 def test_minkowski_matches_scipy(p):
 	"""Check minkowski matches scipy."""
 	for x, y in _pairs():
