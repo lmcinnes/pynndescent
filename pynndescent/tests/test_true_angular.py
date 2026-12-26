@@ -19,6 +19,14 @@ def test_true_angular_returns_distance(angle, dtype, corrected):
     np.testing.assert_allclose(actual, angle / np.pi, atol=1e-7)
 
 
+def test_true_angular_from_alt_cosine_parallel_float32():
+    x = np.array([1.0, 2.0], dtype=np.float32)
+    y = np.float32(0.7) * x
+    alt = distances.alternative_cosine(x, y)
+    angle = distances.true_angular_from_alt_cosine(alt)
+    np.testing.assert_allclose(angle, 0.0, atol=2e-4)
+
+
 @pytest.mark.parametrize("query", [False, True])
 def test_true_angular_index_distances(query):
     angles = np.deg2rad(np.arange(0, 181, 30))
