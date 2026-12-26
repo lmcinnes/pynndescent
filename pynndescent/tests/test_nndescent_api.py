@@ -8,6 +8,7 @@ import numba
 import numpy as np
 import pytest
 import scipy.sparse as sp
+import sklearn.utils
 from scipy.spatial.distance import cdist
 from sklearn.base import clone
 from sklearn.neighbors import NearestNeighbors
@@ -103,6 +104,39 @@ def test_too_few_points_warns_and_pads(data):
 	assert (indices[:, :5] >= 0).all()
 	assert (indices[:, 5:] == -1).all()
 	assert np.isinf(distances[:, 5:]).all()
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_single_row_graph_includes_self_once(data, sparse):
+	x = sp.csr_array(data[:1]) if sparse else data[:1]
+	with pytest.warns(UserWarning, match="n_neighbors"):
+		index = _build(x, n_neighbors=3, tree_init=False, progressive_build=False)
+	ids, distances = index.neighbor_graph
+	np.testing.assert_array_equal(ids, [[0, -1, -1]])
+	np.testing.assert_array_equal(distances, [[0.0, np.inf, np.inf]])
+
+
+@pytest.mark.parametrize("n", [1, 5])
+@pytest.mark.parametrize("tree_init, metric", [(True, "euclidean"), ("leaders", "cosine")])
+def test_progressive_build_pads_tiny_inputs(data, n, tree_init, metric):
+	x = np.abs(data[:n])
+	with pytest.warns(UserWarning, match="n_neighbors"):
+		index = _build(x, n_neighbors=n + 2, tree_init=tree_init, metric=metric,
+		               progressive_build="sq8")
+	ids, distances = index.neighbor_graph
+	np.testing.assert_array_equal(ids[:, 0], np.arange(n))
+	np.testing.assert_array_equal(np.sort(ids[:, :n]), np.tile(np.arange(n), (n, 1)))
+	np.testing.assert_array_equal(ids[:, n:], -1)
+	# Cosine maps the internal infinite distance to 1 - 2**(-inf).
+	np.testing.assert_array_equal(distances[:, n:], 1.0 if metric == "cosine" else np.inf)
+	np.testing.assert_allclose(distances[:, :n], np.sort(cdist(x, x, metric), axis=1),
+	                           rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("option", ["max_candidates", "leaf_size", "search_tree_leaf_size"])
+def test_invalid_build_sizes(data, option):
+	with pytest.raises(ValueError, match=option):
+		_build(data, **{option: 0})
 
 
 # ----------------------------------------------------------- constructor: metric
@@ -315,6 +349,30 @@ def test_init_graph_errors(data):
 	sparse_data = sp.random(40, 10, density=0.4, format="csr", random_state=0)
 	with pytest.raises(ValueError):
 		NNDescent(sparse_data, n_neighbors=5, init_graph=np.zeros((9, 5), dtype=np.int32))
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_init_graph_indices_are_checked_before_build(data, sparse):
+	x = sp.csr_array(data) if sparse else data
+	for invalid in (-2, len(data), 0.5):
+		graph = np.full((len(data), 3), invalid)
+		with pytest.raises(ValueError, match="init_graph"):
+			NNDescent(x, init_graph=graph)
+		with pytest.raises(ValueError, match="init_graph"):
+			NNDescent(x, init_graph=graph, init_dist=np.ones(graph.shape))
+
+
+def test_failed_build_restores_threads(data, monkeypatch):
+	before = numba.get_num_threads()
+
+	def fail(*args, **kwargs):
+		assert numba.get_num_threads() == 1
+		raise RuntimeError("forest failed")
+
+	monkeypatch.setattr(NNDescent, "_build_init_forest", fail)
+	with pytest.raises(RuntimeError, match="forest failed"):
+		_build(data, n_jobs=1)
+	assert numba.get_num_threads() == before
 
 
 def test_random_state_makes_builds_reproducible(data):
@@ -536,6 +594,9 @@ def test_query_indices_and_return_distances_false(index, queries):
 
 
 def test_query_error_paths(index):
+	for k in (0, False, 1.5):
+		with pytest.raises(ValueError, match="k must be"):
+			index.query_indices(np.zeros((2, 8), dtype=np.float32), k=k)
 	with pytest.raises(ValueError):
 		index.query(np.zeros((3, 5), dtype=np.float32))
 	with pytest.raises(ValueError):
@@ -601,6 +662,8 @@ def test_sparse_index_query_matches_brute_force(sparse_pair):
 def test_sparse_query_input_types_agree(sparse_pair):
 	train, test = sparse_pair
 	index = _build(train)
+	with pytest.raises(ValueError, match="features"):
+		index.query(test[:, :-1])
 	reference = index.query(test, k=5, epsilon=0.3)[0]
 	np.testing.assert_array_equal(
 		index.query(sp.csr_array(test), k=5, epsilon=0.3)[0], reference
@@ -756,6 +819,24 @@ def test_update_error_paths(data):
 		index.update(xs_fresh=np.zeros((2, 3), dtype=np.float32))
 
 
+def test_invalid_update_leaves_prepared_index_unchanged(data):
+	index = _build(data)
+	index.prepare()
+	before = index._raw_data.copy()
+	for bad in (-1, len(data)):
+		with pytest.raises(ValueError, match="updated_indices"):
+			index.update(xs_updated=data[:2], updated_indices=[0, bad])
+	with pytest.raises(ValueError, match="features"):
+		index.update(xs_updated=data[:2, :1], updated_indices=[0, 1])
+	with pytest.raises(ValueError, match="features"):
+		index.update(xs_fresh=data[:1, :3])
+	np.testing.assert_array_equal(index._raw_data, before)
+	index.compress_index()
+	with pytest.raises(ValueError, match="compressed"):
+		index.update(xs_fresh=data[:1])
+	np.testing.assert_array_equal(index._raw_data, before)
+
+
 # --------------------------------------------------------------------- pickling
 
 
@@ -854,6 +935,7 @@ def test_transformer_transform_new_points(data, queries):
 	graph = transformer.transform(queries)
 	assert graph.shape == (60, 300)
 	assert (np.diff(graph.indptr) == 7).all()
+	assert (np.diff(graph.data.reshape(60, 7), axis=1) >= 0).all()
 	rows = [graph.indices[graph.indptr[i] : graph.indptr[i + 1]] for i in range(60)]
 	assert _recall(rows, _brute(queries, data, 7)) >= 0.9
 	true = cdist(queries, data)
@@ -864,6 +946,23 @@ def test_transformer_transform_new_points(data, queries):
 		)
 
 
+def test_transformer_preserves_rank_and_drops_missing_neighbors():
+	class PaddedIndex:
+		neighbor_graph = (
+			np.array([[0, 2, 1], [1, -1, -1], [2, 0, -1]], dtype=np.int32),
+			np.array([[0, 1, 2], [0, np.inf, np.inf], [0, 1, np.inf]]),
+		)
+
+	transformer = PyNNDescentTransformer(n_neighbors=2)
+	transformer.n_samples_fit = 3
+	transformer.index_ = PaddedIndex()
+	graph = transformer.transform(None)
+	np.testing.assert_array_equal(graph.indptr, [0, 3, 4, 6])
+	np.testing.assert_array_equal(graph.indices, [0, 2, 1, 1, 2, 0])
+	np.testing.assert_array_equal(graph.data, [0, 1, 2, 0, 0, 1])
+	assert graph.dtype == np.float32
+
+
 def test_transformer_fit_compress_index_flag(data):
 	kept = PyNNDescentTransformer(n_neighbors=5, random_state=0, n_jobs=1).fit(
 		data, compress_index=False
@@ -871,6 +970,27 @@ def test_transformer_fit_compress_index_flag(data):
 	squeezed = PyNNDescentTransformer(n_neighbors=5, random_state=0, n_jobs=1).fit(data)
 	assert kept.index_.compressed is False
 	assert squeezed.index_.compressed is True
+
+
+def test_transformer_fit_ignores_y(data, queries):
+	y = np.arange(300) % 3
+	kwargs = dict(n_neighbors=5, random_state=0, n_jobs=1)
+	with_y = PyNNDescentTransformer(**kwargs).fit(data, y)
+	without_y = PyNNDescentTransformer(**kwargs).fit(data)
+	assert with_y.index_.compressed is True
+	graph_with_y = with_y.transform(queries)
+	graph_without_y = without_y.transform(queries)
+	np.testing.assert_array_equal(graph_with_y.indices, graph_without_y.indices)
+	np.testing.assert_array_equal(graph_with_y.data, graph_without_y.data)
+
+
+def test_transformer_compress_index_is_keyword_only(data):
+	kept = PyNNDescentTransformer(n_neighbors=5, random_state=0, n_jobs=1).fit(
+		data, None, compress_index=False
+	)
+	assert kept.index_.compressed is False
+	with pytest.raises(TypeError):
+		PyNNDescentTransformer(n_neighbors=5, random_state=0, n_jobs=1).fit(data, None, False)
 
 
 def test_transformer_passes_options_to_index(data, captured_nndescent):
@@ -937,12 +1057,21 @@ def test_transformer_is_a_cloneable_estimator():
 	assert transformer.n_neighbors == 11
 
 
+def test_transformer_has_transformer_tags():
+	get_tags = getattr(sklearn.utils, "get_tags", None)
+	if get_tags is None:
+		pytest.skip("scikit-learn without get_tags")
+	tags = get_tags(PyNNDescentTransformer())
+	assert tags.transformer_tags is not None
+	assert tags.transformer_tags.preserves_dtype == ["float32"]
+
+
 def test_transformer_default_options():
 	params = PyNNDescentTransformer().get_params()
 	assert params["n_neighbors"] == 30
 	assert params["metric"] == "euclidean"
 	assert params["early_termination_value"] == 0.001
-	assert params["tree_init"] is True
+	assert params["tree_init"] == "auto"
 
 
 def test_transformer_requires_fit():
@@ -1021,3 +1150,60 @@ def test_sparse_metric_kwds_and_metric_choice(sparse_pair):
 	np.testing.assert_allclose(
 		found_d, np.take_along_axis(true_q, found, axis=1), rtol=1e-3, atol=1e-4
 	)
+
+
+def test_search_tree_leaf_size_is_independent_of_leaf_size():
+	data = np.random.default_rng(0).standard_normal((3000, 16)).astype(np.float32)
+	index = NNDescent(data, n_neighbors=10, random_state=0, leaf_size=120)
+	index.prepare()
+	assert index._search_forest[0].leaf_size <= 30
+	index = NNDescent(data, n_neighbors=10, random_state=0, search_tree_leaf_size=48)
+	index.prepare()
+	assert index._search_forest[0].leaf_size == 48
+
+
+@pytest.mark.parametrize("progressive", [True, False])
+def test_propagation_width_keeps_only_requested_output(data, progressive):
+	kwargs = dict(leaf_size=48, max_candidates=12, progressive_build=progressive)
+	wide = _build(data, n_neighbors=22, **kwargs)
+	padded = _build(data, n_neighbors=10, propagation_width=22, **kwargs)
+	for a, b in zip(wide._neighbor_graph, padded._neighbor_graph):
+		np.testing.assert_array_equal(a[:, :10], b)
+		assert b.flags.owndata
+	assert padded.neighbor_graph[0].shape == (len(data), 10)
+
+	narrow = _build(data, n_neighbors=22, propagation_width=10, **kwargs)
+	ids, distances = narrow._neighbor_graph
+	assert ids.shape == distances.shape == (len(data), 22)
+	assert (ids >= 0).all()
+	assert (np.diff(np.sort(ids), axis=1) > 0).all()
+	assert (np.diff(distances, axis=1) >= 0).all()
+	assert not (ids == np.arange(len(data))[:, None]).any()
+	expected = ((data[:, None] - data[ids]) ** 2).sum(axis=2)
+	np.testing.assert_allclose(distances, expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("width", [8, 20])
+def test_propagation_width_seed_update_and_transformer(data, queries, width):
+	seed = _build(data)._neighbor_graph[0]
+	index = _build(data, propagation_width=width, init_graph=seed)
+	index.update(xs_fresh=queries)
+	assert index._neighbor_graph[0].shape == (len(data) + len(queries), 15)
+	assert (index._neighbor_graph[0] >= 0).all()
+	transformer = PyNNDescentTransformer(
+		n_neighbors=14, propagation_width=width, n_jobs=1, random_state=1,
+	)
+	fitted = clone(transformer).fit(data, compress_index=False)
+	assert fitted.index_.propagation_width == width
+	assert fitted.index_._neighbor_graph[0].shape == (len(data), 15)
+
+
+@pytest.mark.parametrize("width", [0, -1, 2.5, True, 300])
+def test_propagation_width_validation(data, width):
+	with pytest.raises(ValueError, match="propagation_width"):
+		_build(data, propagation_width=width)
+
+
+def test_propagation_width_requires_dense_data(data):
+	with pytest.raises(ValueError, match="dense"):
+		_build(sp.csr_matrix(data), propagation_width=10)

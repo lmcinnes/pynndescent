@@ -1,6 +1,5 @@
 include LICENSE
-include *.md
-include *.rst
+include CODE_OF_CONDUCT.md CONTRIBUTING.md README.rst
 include requirements.txt
-recursive-include pynndescent *
-prune pynndescent/__pycache__
+include pynndescent/tests/*.py
+include pynndescent/tests/test_data/*.npy pynndescent/tests/test_data/*.npz

@@ -942,8 +942,8 @@ def sparse_wasserstein_1d(ind1, data1, ind2, data2, p=1):
     i2 = 0
     cdf1 = 0.0
     cdf2 = 0.0
-    l1_norm_x = np.sum(data1)
-    l1_norm_y = np.sum(data2)
+    l1_norm_x = np.sum(data1, dtype=np.float64)
+    l1_norm_y = np.sum(data2, dtype=np.float64)
 
     norm = lambda x, p: np.power(np.abs(x), p)
 

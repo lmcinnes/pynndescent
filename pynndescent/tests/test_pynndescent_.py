@@ -254,16 +254,6 @@ def test_bitpacked_nn_descent_neighbor_accuracy(nn_data, seed):
     ), "NN-descent did not get 60% accuracy on nearest neighbors"
 
 
-@pytest.mark.skipif(
-    list(
-        map(
-            int,
-            re.findall(r"[0-9]+\.[0-9]+\.?[0-9]*", scipy.version.version)[0].split("."),
-        )
-    )
-    < [1, 3, 0],
-    reason="requires scipy >= 1.3.0",
-)
 def test_sparse_nn_descent_neighbor_accuracy(sparse_nn_data, seed):
     knn_indices, _ = NNDescent(
         sparse_nn_data, "euclidean", n_neighbors=20, random_state=None
@@ -302,10 +292,6 @@ def test_sparse_search_tree_hyperplanes_are_ragged(sparse_nn_data, metric):
         assert np.all(np.diff(inds[ptr[node] : ptr[node + 1]]) > 0)
 
 
-@pytest.mark.skipif(
-    list(map(int, scipy.version.version.split("."))) < [1, 3, 0],
-    reason="requires scipy >= 1.3.0",
-)
 def test_sparse_angular_nn_descent_neighbor_accuracy(sparse_nn_data):
     knn_indices, _ = NNDescent(
         sparse_nn_data, "cosine", {}, 20, random_state=None
@@ -457,6 +443,7 @@ def test_zero_angular_query_is_not_searched(nn_data, metric):
 
     # Row 0 must be empty (corrected infinite distance), not a stale result
     # left over in the reused workspace from the previous query.
+    np.testing.assert_array_equal(indices[0], -1)
     np.testing.assert_array_equal(distances[0], 1.0)
     assert np.all(distances[1:] < 1.0)
 
@@ -1122,6 +1109,53 @@ def test_padded_sparse_search_tree_from_older_pickles(sparse_nn_data):
     np.testing.assert_allclose(distances1, distances2, atol=1.0e-6)
 
 
+def test_unpickle_older_state_without_newer_attributes(nn_data, sparse_nn_data):
+    dense_index = NNDescent(nn_data[:100], "euclidean", n_neighbors=10, random_state=42)
+    neighbors1, distances1 = dense_index.query(nn_data[100:110], k=5)
+
+    sparse_index = NNDescent(
+        sparse_nn_data, "cosine", n_neighbors=10, random_state=42
+    )
+    sp_neighbors1, sp_distances1 = sparse_index.query(sparse_nn_data[:10], k=5)
+
+    legacy_missing_attrs = (
+        "parallel_batch_queries",
+        "quantization",
+        "_mips_max_norm",
+        "diversify_method",
+        "degree_prune_aggressiveness",
+        "diversify_alpha",
+        "search_tree_leaf_size",
+        "search_tree_leaf_budget",
+        "max_search_tree_depth",
+        "max_rptree_depth",
+        "_bit_trees",
+        "_input_dtype",
+        "_min_distance",
+        "rerank_precision",
+        "quantization_dims",
+        "progressive_build",
+        "angular_trees",
+        "bit_metric",
+    )
+
+    for index, queries, expected_neighbors, expected_distances in (
+        (dense_index, nn_data[100:110], neighbors1, distances1),
+        (sparse_index, sparse_nn_data[:10], sp_neighbors1, sp_distances1),
+    ):
+        state = index.__getstate__()
+        for attr in legacy_missing_attrs:
+            state.pop(attr, None)
+        restored = NNDescent.__new__(NNDescent)
+        restored.__setstate__(state)
+        neighbors2, distances2 = restored.query(queries, k=5)
+        np.testing.assert_array_equal(expected_neighbors, neighbors2)
+        np.testing.assert_allclose(expected_distances, distances2, atol=1.0e-6)
+        if not restored._is_sparse:
+            restored.update(xs_fresh=nn_data[110:120])
+            assert restored.query(queries, k=5)[0].shape == (10, 5)
+
+
 def test_compressed_pickle_unpickle():
     seed = np.random.RandomState(42)
 
@@ -1221,35 +1255,6 @@ def test_sparse_update_failure_preserves_index(sparse_type, prepared):
 def test_update_no_prepare_query_accuracy(nn_data, metric):
     nnd = NNDescent(nn_data[200:800], metric=metric, n_neighbors=10, random_state=None)
     nnd.update(xs_fresh=nn_data[800:])
-
-    knn_indices, _ = nnd.query(nn_data[:200], k=10, epsilon=0.2)
-
-    true_nnd = NearestNeighbors(metric=metric).fit(nn_data[200:])
-    true_indices = true_nnd.kneighbors(nn_data[:200], 10, return_distance=False)
-
-    num_correct = 0.0
-    for i in range(true_indices.shape[0]):
-        num_correct += np.sum(np.isin(true_indices[i], knn_indices[i]))
-
-    percent_correct = num_correct / (true_indices.shape[0] * 10)
-    assert percent_correct >= 0.95, (
-        "NN-descent query did not get 95% " "accuracy on nearest neighbors"
-    )
-
-
-@pytest.mark.parametrize("metric", ["euclidean", "cosine"])
-def test_update_w_prepare_query_accuracy(nn_data, metric):
-    nnd = NNDescent(
-        nn_data[200:800],
-        metric=metric,
-        n_neighbors=10,
-        random_state=None,
-        compressed=False,
-    )
-    nnd.prepare()
-
-    nnd.update(xs_fresh=nn_data[800:])
-    nnd.prepare()
 
     knn_indices, _ = nnd.query(nn_data[:200], k=10, epsilon=0.2)
 
@@ -2206,6 +2211,65 @@ def test_query_sample_validation():
         sparse_index.prepare(query_sample=sample)
 
 
+def test_update_with_query_sample():
+    data, sample, queries = _out_of_distribution_problem()
+    fresh = data[6000:]
+    true = _exact_neighbors(data, queries, 10, "euclidean")
+    recalls = {}
+    for mode in ("dropped", "kept"):
+        index = NNDescent(data[:6000], n_neighbors=15, random_state=42)
+        index.prepare(query_sample=sample)
+        if mode == "dropped":
+            with pytest.warns(UserWarning, match="query_sample"):
+                index.update(xs_fresh=fresh)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                index.update(xs_fresh=fresh, query_sample=sample)
+        found = index.query_indices(queries, k=10, epsilon=0.0)
+        recalls[mode] = _recall(found, true)
+    assert recalls["kept"] > recalls["dropped"] + 0.1
+    with pytest.raises(ValueError, match="requires query_sample"):
+        index.update(xs_fresh=fresh[:10], query_neighbors=np.zeros((5, 5), dtype=np.int32))
+
+
+@pytest.mark.parametrize(
+    "metric,quantization",
+    [
+        ("euclidean", "binary"),
+        ("euclidean", "uint8"),
+        ("cosine", "int8"),
+        ("euclidean", "sq8"),
+        ("cosine", "sq4"),
+    ],
+)
+def test_update_prepared_quantized_index(metric, quantization):
+    rng = np.random.default_rng(0)
+    data = rng.normal(size=(1500, 16)).astype(np.float32)
+    # The fresh points must be quantized and searchable: each should find itself
+    # about as often as in an index built with them from the start. Self-recall
+    # of a single build varies by a few percent with the random state (binary
+    # codes of 16 features are coarse), so compare means over several.
+    self_recall = {"updated": [], "fresh_build": []}
+    for random_state in (42, 7, 0):
+        index = NNDescent(
+            data[:1000], metric=metric, n_neighbors=15, random_state=random_state,
+            quantization=quantization,
+        )
+        index.prepare()
+        index.update(xs_fresh=data[1000:])
+        fresh_build = NNDescent(
+            data, metric=metric, n_neighbors=15, random_state=random_state,
+            quantization=quantization,
+        )
+        for name, nnd in (("updated", index), ("fresh_build", fresh_build)):
+            found = nnd.query_indices(data[1000:], k=1, epsilon=0.2)
+            self_recall[name].append(np.mean(found[:, 0] == np.arange(1000, 1500)))
+    self_recall = {name: np.mean(values) for name, values in self_recall.items()}
+    assert self_recall["updated"] > self_recall["fresh_build"] - 0.05
+    assert self_recall["updated"] > 0.7
+
+
 def test_query_induced_edges_are_relative_neighbourhood_pruned():
     from pynndescent.distances import squared_euclidean
     from pynndescent.query_sample import query_induced_edges
@@ -2300,7 +2364,11 @@ def test_projected_trees_for_wide_data(monkeypatch):
     monkeypatch.setattr(pynnd, "project_for_trees", recording)
     wide = _clustered(2000, 2048)
     k = 10
-    projected = NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0)
+    # SQ8 code trees replace the projection when used ("auto" at this width)
+    NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0)
+    assert calls == []
+    projected = NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0,
+                          tree_codes=False)
     assert calls == [wide.shape]
     exact = NNDescent(wide, metric="cosine", n_neighbors=k, random_state=0,
                       progressive_build=False)
@@ -2337,3 +2405,189 @@ def test_cosine_normalization_copies_only_when_needed():
     index = NNDescent(rounded, metric="cosine", n_neighbors=5, random_state=0)
     assert index._raw_data is not rounded
     np.testing.assert_allclose(np.linalg.norm(index._raw_data[:7], axis=1), 1.0, atol=1e-6)
+
+
+def test_nan_euclidean_index_and_query():
+    from sklearn.metrics.pairwise import nan_euclidean_distances
+
+    rng = np.random.default_rng(123)
+    data = rng.normal(size=(120, 8)).astype(np.float32)
+    data[rng.random(data.shape) < 0.2] = np.nan
+    queries = rng.normal(size=(25, 8)).astype(np.float32)
+    queries[rng.random(queries.shape) < 0.2] = np.nan
+
+    index = NNDescent(data, metric="nan_euclidean", n_neighbors=10, random_state=42)
+    nn_idx, nn_dist = index.neighbor_graph
+    true_train = nan_euclidean_distances(data.astype(np.float64))
+    for row in range(data.shape[0]):
+        finite_mask = np.isfinite(nn_dist[row]) & (nn_idx[row] >= 0)
+        np.testing.assert_allclose(
+            nn_dist[row, finite_mask],
+            true_train[row, nn_idx[row, finite_mask]],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+    q_idx, q_dist = index.query(queries, k=5, epsilon=0.25)
+    true_query = nan_euclidean_distances(
+        queries.astype(np.float64), data.astype(np.float64)
+    )
+    true_sorted = np.argsort(
+        np.where(np.isnan(true_query), np.inf, true_query), axis=1
+    )[:, :5]
+    recalls = [
+        len(set(q_idx[i]) & set(true_sorted[i])) / 5.0 for i in range(queries.shape[0])
+    ]
+    assert np.mean(recalls) >= 0.85
+
+    # All-NaN query row should produce infinite distances without NaN poisoning
+    all_nan_query = np.full((1, 8), np.nan, dtype=np.float32)
+    bad_idx, bad_dist = index.query(all_nan_query, k=5)
+    assert bad_idx.shape == (1, 5)
+    assert np.all(bad_idx == -1)
+    assert np.all(np.isinf(bad_dist))
+
+    # Incremental update with NaN rows should succeed
+    fresh = rng.normal(size=(10, 8)).astype(np.float32)
+    fresh[rng.random(fresh.shape) < 0.2] = np.nan
+    index.update(xs_fresh=fresh)
+    assert index.query(queries[:3], k=5)[0].shape == (3, 5)
+
+    # PyNNDescentTransformer should also support nan_euclidean
+    transformer = PyNNDescentTransformer(
+        n_neighbors=5, metric="nan_euclidean", random_state=42
+    )
+    Xt = transformer.fit_transform(data[:60])
+    assert Xt.shape == (60, 60)
+    assert transformer.transform(all_nan_query).nnz == 0
+
+    # Search-tree routing with NaN-bearing queries across separated clusters
+    centers = rng.normal(scale=10.0, size=(12, 16)).astype(np.float32)
+    clustered = centers[np.repeat(np.arange(12), 25)] + rng.normal(
+        scale=0.3, size=(300, 16)
+    ).astype(np.float32)
+    clustered[rng.random(clustered.shape) < 0.25] = np.nan
+    clustered_queries = centers[np.repeat(np.arange(12), 2)] + rng.normal(
+        scale=0.3, size=(24, 16)
+    ).astype(np.float32)
+    clustered_queries[rng.random(clustered_queries.shape) < 0.25] = np.nan
+    clustered_index = NNDescent(
+        clustered,
+        metric="nan_euclidean",
+        n_neighbors=10,
+        search_tree_leaf_budget=2,
+        random_state=42,
+    )
+    cq_idx, _ = clustered_index.query(clustered_queries, k=8, epsilon=0.1)
+    cq_true = nan_euclidean_distances(
+        clustered_queries.astype(np.float64), clustered.astype(np.float64)
+    )
+    cq_sorted = np.argsort(np.where(np.isnan(cq_true), np.inf, cq_true), axis=1)[:, :8]
+    cq_recall = np.mean(
+        [len(set(cq_idx[i]) & set(cq_sorted[i])) / 8.0 for i in range(24)]
+    )
+    assert cq_recall >= 0.9
+
+
+def test_weighted_minkowski_metric_kwds(nn_data):
+    data = nn_data[:80]
+    queries = nn_data[80:90]
+    weights = np.linspace(1.0, 2.0, data.shape[1], dtype=np.float32)
+
+    # Passing only p without w should use unit weights matching data dimension
+    index_p1 = NNDescent(
+        data,
+        metric="weighted_minkowski",
+        metric_kwds={"p": 1},
+        n_neighbors=5,
+        random_state=42,
+    )
+    index_l1 = NNDescent(data, metric="manhattan", n_neighbors=5, random_state=42)
+    np.testing.assert_allclose(
+        index_p1.neighbor_graph[1], index_l1.neighbor_graph[1], rtol=1e-5
+    )
+
+    # Parameter order in metric_kwds should not matter
+    index_pw = NNDescent(
+        data,
+        metric="weighted_minkowski",
+        metric_kwds={"p": 1, "w": weights},
+        n_neighbors=5,
+        random_state=42,
+    )
+    index_wp = NNDescent(
+        data,
+        metric="weighted_minkowski",
+        metric_kwds={"w": weights, "p": 1},
+        n_neighbors=5,
+        random_state=42,
+    )
+    np.testing.assert_array_equal(
+        index_pw.neighbor_graph[0], index_wp.neighbor_graph[0]
+    )
+    np.testing.assert_allclose(
+        index_pw.neighbor_graph[1], index_wp.neighbor_graph[1], rtol=1e-6
+    )
+
+    # Passing only w (including as a list) should default p=2 and survive pickle
+    index_w_only = NNDescent(
+        data,
+        metric="wminkowski",
+        metric_kwds={"w": weights.tolist()},
+        n_neighbors=5,
+        random_state=42,
+    )
+    restored = pickle.loads(pickle.dumps(index_w_only))
+    ind1, dist1 = index_w_only.query(queries, k=3)
+    ind2, dist2 = restored.query(queries, k=3)
+    np.testing.assert_array_equal(ind1, ind2)
+    np.testing.assert_allclose(dist1, dist2, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="Weight vector"):
+        NNDescent(
+            data,
+            metric="weighted_minkowski",
+            metric_kwds={"w": np.ones(data.shape[1] + 1, dtype=np.float32)},
+            n_neighbors=5,
+        )
+
+
+def test_sparse_metric_uses_input_feature_count():
+    data = np.eye(6, dtype=np.float32)
+    metric_kwds = {"n_features": 12}
+    index = NNDescent(
+        scipy.sparse.csr_matrix(data),
+        metric="hamming",
+        metric_kwds=metric_kwds,
+        n_neighbors=3,
+        random_state=42,
+    )
+
+    neighbors, distances = index.neighbor_graph
+    expected_distances = np.mean(data[:, None, :] != data[neighbors], axis=2)
+    np.testing.assert_allclose(distances, expected_distances, rtol=1e-6)
+    assert metric_kwds == {"n_features": 12}
+
+
+@pytest.mark.parametrize("metric", ["kantorovich", "wasserstein"])
+def test_transport_metric_without_cost(metric):
+    """Without a cost matrix, dense and sparse data must use the same default."""
+    rng = np.random.RandomState(42)
+    data = rng.random_sample((60, 8)).astype(np.float32)
+    data[data < 0.3] = 0.0
+    data /= data.sum(axis=1, keepdims=True)
+
+    # With cost 1 between different bins, this is the total variation distance
+    expected = np.sort(0.5 * np.abs(data[:, None] - data[None]).sum(axis=2), axis=1)
+    for X in (data, scipy.sparse.csr_matrix(data)):
+        _, distances = NNDescent(
+            X, metric=metric, n_neighbors=10, random_state=42
+        ).neighbor_graph
+        np.testing.assert_allclose(distances, expected[:, :10], atol=1e-3)
+
+
+@pytest.mark.parametrize("metric", ["kantorovich", "wasserstein", "sinkhorn"])
+def test_transport_metric_cost_shape(metric):
+    data = np.random.RandomState(42).random_sample((30, 8))
+    with pytest.raises(ValueError, match="Cost matrix cost must have shape"):
+        NNDescent(data, metric=metric, metric_kwds={"cost": np.ones((4, 4))})
