@@ -469,6 +469,30 @@ def test_hellinger_proportional_inputs(x, scale):
     assert dist.correct_alternative_hellinger(np.float32(-1e-7)) == 0.0
 
 
+@pytest.mark.parametrize("metric", [dist.kantorovich, dist.sinkhorn])
+def test_default_transport_cost(metric):
+    x = np.array([1.0, 0.0])
+    y = np.array([0.0, 1.0])
+    assert metric(x, y) == pytest.approx(1.0)
+
+    # Only bin 2 overlaps, despite both distributions having two occupied bins.
+    x = np.array([3.0, 0.0, 1.0, 0.0])
+    y = np.array([0.0, 0.0, 2.0, 2.0])
+    assert metric(x, y) == pytest.approx(metric(x, y, 1.0 - np.eye(4)))
+
+
+@pytest.mark.parametrize("metric", [dist.kantorovich, dist.sinkhorn])
+def test_transport_cost_shape(metric):
+    x = np.array([1.0, 0.0])
+    y = np.array([0.0, 0.0, 2.0])
+    cost = np.arange(6, dtype=np.float32).reshape(2, 3)
+    assert metric(x, y, cost) == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="Cost matrix"):
+        metric(x, y, np.ones((3, 3)))
+    with pytest.raises(ValueError, match="Cost matrix"):
+        metric(x, y, cost.ravel())
+
+
 @pytest.mark.parametrize("p", [1.0, 2.0, 3.0, 0.5])
 def test_wasserstein_1d(p):
     test_data = np.random.random(size=(10, 100))

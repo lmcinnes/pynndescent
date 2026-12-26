@@ -22,7 +22,6 @@ from llvmlite import ir as llvm_ir
 
 _mock_identity = np.eye(2, dtype=np.float32)
 _mock_ones = np.ones(2, dtype=np.float32)
-_dummy_cost = np.zeros((2, 2), dtype=np.float64)
 
 FLOAT32_EPS = np.finfo(np.float32).eps
 FLOAT32_MAX = np.finfo(np.float32).max
@@ -1509,8 +1508,23 @@ def spearmanr(x, y):
     return correlation(x_rank, y_rank)
 
 
+@numba.njit
+def _transport_sub_cost(cost, row_mask, col_mask):
+    """Return costs between the occupied bins of the two distributions."""
+    if cost is None:
+        # Match NNDescent's unit cost without allocating the full matrix.
+        # Compare original bin indices, not positions in the masked vectors.
+        rows = np.flatnonzero(row_mask)
+        cols = np.flatnonzero(col_mask)
+        return (rows[:, None] != cols).astype(np.float64)
+
+    if cost.ndim != 2 or cost.shape != (row_mask.size, col_mask.size):
+        raise ValueError("Cost matrix must have shape (len(x), len(y)).")
+    return np.asarray(cost[row_mask, :][:, col_mask], dtype=np.float64)
+
+
 @numba.njit(nogil=True)
-def kantorovich(x, y, cost=_dummy_cost, max_iter=100000):
+def kantorovich(x, y, cost=None, max_iter=100000):
     r"""Kantorovich distance (Earth Mover's Distance / Wasserstein distance).
 
     The optimal transport distance between two probability distributions.
@@ -1521,8 +1535,9 @@ def kantorovich(x, y, cost=_dummy_cost, max_iter=100000):
     ----------
     x, y : array-like
         Input vectors treated as probability distributions (will be normalized).
-    cost : array-like
-        Cost matrix where cost[i,j] is the cost of moving mass from bin i to bin j.
+    cost : ndarray of shape (len(x), len(y)), optional
+        Cost of moving mass from bin i to bin j. By default, moving mass
+        between different bins costs one and keeping it in place costs zero.
     max_iter : int
         Maximum number of iterations for the network simplex algorithm.
 
@@ -1549,7 +1564,7 @@ def kantorovich(x, y, cost=_dummy_cost, max_iter=100000):
     a /= a_sum
     b /= b_sum
 
-    sub_cost = cost[row_mask, :][:, col_mask]
+    sub_cost = _transport_sub_cost(cost, row_mask, col_mask)
 
     node_arc_data, spanning_tree, graph = allocate_graph_structures(
         a.shape[0], b.shape[0], False
@@ -1578,7 +1593,7 @@ def kantorovich(x, y, cost=_dummy_cost, max_iter=100000):
 
 
 @numba.njit(fastmath=True)
-def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
+def sinkhorn(x, y, cost=None, regularization=1.0):
     r"""Sinkhorn distance (entropy-regularized optimal transport).
 
     An approximation to the Kantorovich distance using entropy regularization.
@@ -1588,8 +1603,9 @@ def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
     ----------
     x, y : array-like
         Input vectors treated as probability distributions (will be normalized).
-    cost : array-like
-        Cost matrix where cost[i,j] is the cost of moving mass from bin i to bin j.
+    cost : ndarray of shape (len(x), len(y)), optional
+        Cost of moving mass from bin i to bin j. By default, moving mass
+        between different bins costs one and keeping it in place costs zero.
     regularization : float
         Entropy regularization parameter. Smaller values give results closer
         to exact Kantorovich distance but may be less stable.
@@ -1611,7 +1627,7 @@ def sinkhorn(x, y, cost=_dummy_cost, regularization=1.0):
     a /= a_sum
     b /= b_sum
 
-    sub_cost = cost[row_mask, :][:, col_mask].astype(np.float64)
+    sub_cost = _transport_sub_cost(cost, row_mask, col_mask)
 
     transport_plan = sinkhorn_transport_plan(
         a, b, cost=sub_cost, regularization=regularization
