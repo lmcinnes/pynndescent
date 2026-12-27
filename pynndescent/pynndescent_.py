@@ -1060,6 +1060,27 @@ def rerank(nn_inds, queries, data, dist, n_neighbors, deheap_sort_function):
     return result_nn_inds, result_nn_dists
 
 
+def _quantile_codes(data, quantized_values):
+    """Return the code of the nearest of the sorted ``quantized_values`` for each entry.
+
+    Entries outside the range of the values, which come from a sample of the data, get
+    the first or the last code.
+    """
+    midpoints = 0.5 * (quantized_values[:-1] + quantized_values[1:])
+    return np.searchsorted(midpoints, data).astype(np.uint8, order="C")
+
+
+def _pack_uint4_codes(codes):
+    """Pack two 4-bit codes per byte, with the even features in the low nibbles.
+
+    This is the order the ``quantized_uint4_*`` distances read. With an odd number of
+    features the last high nibble is not used.
+    """
+    packed = codes[:, ::2].copy(order="C")
+    packed[:, : codes.shape[1] // 2] |= codes[:, 1::2] << 4
+    return packed
+
+
 def _quantize_int8_rows(data):
     """Encode dense rows with independent symmetric signed-int8 scales."""
     max_abs = np.max(np.abs(data), axis=1, keepdims=True)
@@ -3558,9 +3579,9 @@ class NNDescent:
                     self._quantized_values = np.quantile(
                         sample_data, np.linspace(0, 1, 256)
                     ).astype(np.float32)
-                self._quantized_data = np.searchsorted(
-                    self._quantized_values, self._raw_data
-                ).astype(np.uint8, order="C")
+                self._quantized_data = _quantile_codes(
+                    self._raw_data, self._quantized_values
+                )
                 if self.metric in pynnd_dist.quantized_distances["uint8"]:
                     self._quantized_distance_func_base = pynnd_dist.quantized_distances[
                         "uint8"
@@ -3590,13 +3611,10 @@ class NNDescent:
                 self._quantized_values = np.quantile(
                     sample_data, np.linspace(0, 1, 16)
                 ).astype(np.float32)
-                quantized_data_8bit = np.searchsorted(
-                    self._quantized_values, self._raw_data
-                ).astype(np.uint8, order="C")
                 # Pack two uint4 into one uint8
-                self._quantized_data = (
-                    (quantized_data_8bit[:, ::2] << 4) | (quantized_data_8bit[:, 1::2])
-                ).astype(np.uint8, order="C")
+                self._quantized_data = _pack_uint4_codes(
+                    _quantile_codes(self._raw_data, self._quantized_values)
+                )
                 if self.metric in pynnd_dist.quantized_distances["uint4"]:
                     self._quantized_distance_func_base = pynnd_dist.quantized_distances[
                         "uint4"

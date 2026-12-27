@@ -15,6 +15,8 @@ from sklearn.neighbors import NearestNeighbors
 
 import pynndescent.pynndescent_ as pynnd_module
 from pynndescent import NNDescent, PyNNDescentTransformer
+from pynndescent.distances import quantized_uint4_sq_euclidean
+from pynndescent.pynndescent_ import _pack_uint4_codes, _quantile_codes
 
 
 def _recall(found, truth):
@@ -1114,6 +1116,43 @@ def test_low_bit_quantization_returns_exact_reranked_distances(data, queries, sc
 	np.testing.assert_allclose(
 		distances, np.take_along_axis(true, found, axis=1), rtol=1e-4, atol=1e-5
 	)
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine", "dot"])
+@pytest.mark.parametrize("dim", [16, 15])
+def test_uint4_quantization_finds_the_nearest_neighbors(metric, dim):
+	rng = np.random.RandomState(0)
+	train = rng.normal(size=(1000, dim)).astype(np.float32)
+	test = rng.normal(size=(50, dim)).astype(np.float32)
+	found, _ = _build(train, metric=metric, quantization="uint4").query(
+		test, k=10, epsilon=0.3
+	)
+	true = cdist(test, train, "euclidean" if metric == "euclidean" else "cosine")
+	assert _recall(found, np.argsort(true, axis=1)[:, :10]) >= 0.9
+
+
+@pytest.mark.parametrize("dim", [6, 5, 1])
+def test_uint4_codes_are_read_back_by_the_distance(dim):
+	values = np.linspace(-1.0, 1.0, 16).astype(np.float32)
+	codes = np.random.RandomState(1).randint(0, 16, size=(20, dim)).astype(np.uint8)
+	packed = _pack_uint4_codes(codes)
+	assert packed.shape == (20, (dim + 1) // 2)
+	for row in range(20):
+		assert quantized_uint4_sq_euclidean(values[codes[row]], packed[row], values) == 0.0
+
+
+@pytest.mark.parametrize("n_values", [16, 256])
+def test_quantile_codes_are_the_nearest_values(n_values):
+	rng = np.random.RandomState(2)
+	values = np.sort(rng.normal(size=n_values)).astype(np.float32)
+	# the values come from a sample, so entries can lie outside of their range
+	data = np.append(rng.normal(size=500), [-9.0, 9.0]).astype(np.float32)[:, None]
+	codes = _quantile_codes(data, values)
+	assert codes.dtype == np.uint8
+	assert codes[-2, 0] == 0 and codes[-1, 0] == n_values - 1
+	error = np.abs(values[codes] - data)[:, 0]
+	np.testing.assert_allclose(error, np.abs(values - data).min(axis=1), atol=1e-6)
+	np.testing.assert_array_equal(_quantile_codes(values, values), np.arange(n_values))
 
 
 def test_bit_hamming_on_packed_bits():
