@@ -629,21 +629,21 @@ def _exact_knn(vecs, n_neighbors, block=2048):
 
 
 @numba.njit(parallel=True, fastmath=True, cache=True)
-def _score_cluster_neighbors(vecs, idx):
-    """Recover squared L2 on the original shard, even for nonpositive dots."""
-    dist = np.empty(idx.shape, np.float32)
+def _score_cluster_neighbors(vecs, idx, n_neighbors):
+    """Keep the best candidates by squared L2 on the original shard."""
+    neighbors = np.full((len(idx), n_neighbors), -1, dtype=np.int32)
+    dist = np.full((len(idx), n_neighbors), np.inf, dtype=np.float32)
     for i in numba.prange(len(idx)):
         for j in range(idx.shape[1]):
             q = idx[i, j]
             if q < 0:
-                dist[i, j] = np.inf
-            else:
-                value = np.float32(0)
-                for d in range(vecs.shape[1]):
-                    diff = vecs[i, d] - vecs[q, d]
-                    value += diff * diff
-                dist[i, j] = value
-    return dist
+                continue
+            value = np.float32(0)
+            for d in range(vecs.shape[1]):
+                diff = vecs[i, d] - vecs[q, d]
+                value += diff * diff
+            checked_heap_push(dist[i], neighbors[i], value, q)
+    return deheap_sort(neighbors, dist)
 
 
 def _cluster_graph(
@@ -679,20 +679,18 @@ def _cluster_graph(
         )
         # Use the internal graph to avoid inserting the public self entry.
         idx, dist = index._neighbor_graph
-        # Entries past the k-th of a cluster's list can never enter the merged
-        # top-k, since that list alone already offers k closer candidates.
-        idx = np.array(idx[:, :n_neighbors], dtype=np.int32)
         if leaders:
-            # The merge, certification and optional refinement all require
-            # squared distances, not the index's log-transformed scores.
+            # Nonpositive dot products tie in the leader index. Score the full
+            # candidate list before trimming it to the width used by the merge.
             original_threads = numba.get_num_threads()
             try:
                 if n_jobs not in (None, -1):
                     numba.set_num_threads(n_jobs)
-                dist = _score_cluster_neighbors(vecs, idx)
+                idx, dist = _score_cluster_neighbors(vecs, idx, n_neighbors)
             finally:
                 numba.set_num_threads(original_threads)
         else:
+            idx = np.array(idx[:, :n_neighbors], dtype=np.int32)
             dist = np.array(dist[:, :n_neighbors], dtype=np.float32)
         del index
     gidx = np.where(idx >= 0, ids[np.maximum(idx, 0)], -1).astype(np.int32)
