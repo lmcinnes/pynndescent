@@ -190,6 +190,22 @@ def test_cosine_and_inputs(blobs, tmp_path):
     np.testing.assert_allclose(d1[rows], cos_d, atol=1e-4)
 
 
+def test_leader_shards_rerank_before_truncating():
+    from pynndescent.out_of_core import _cluster_graph
+
+    # All distinct pairs tie in the leader index (dot product <= 0). Any four
+    # candidates include at most one antipode, so the best two are orthogonal.
+    axes = np.eye(3, dtype=np.float32)
+    data = np.vstack([axes, -axes])
+    ids = np.arange(len(data), dtype=np.int64)
+    options = {"tree_init": "leaders", "n_iters": 0}
+    found, scores = _cluster_graph(ids, data, 0, 2, 4, 42, 1, 0, options, "cosine")
+    assert (found >= 0).all()
+    assert (found[:, 0] != found[:, 1]).all()
+    np.testing.assert_array_equal(scores, 2.0)
+    np.testing.assert_array_equal((data[:, None] * data[found]).sum(axis=2), 0.0)
+
+
 def test_leader_shards_preserve_distances_and_resume_guard(tmp_path, monkeypatch):
     from pynndescent import leader_init
     from pynndescent.out_of_core import _cluster_graph
