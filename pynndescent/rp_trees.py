@@ -1655,7 +1655,6 @@ def sparse_angular_hub_split(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_hub_euclidean_tree(
@@ -1735,7 +1734,6 @@ def make_sparse_hub_euclidean_tree(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_hub_angular_tree(
@@ -1876,7 +1874,7 @@ def make_sparse_hub_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
     else:
         make_sparse_hub_euclidean_tree(
@@ -1892,7 +1890,7 @@ def make_sparse_hub_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
 
     max_leaf_size = leaf_size
@@ -2467,7 +2465,6 @@ def make_bit_tree(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_euclidean_tree(
@@ -2540,7 +2537,6 @@ def make_sparse_euclidean_tree(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_angular_tree(
@@ -2680,7 +2676,7 @@ def make_sparse_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
     else:
         make_sparse_euclidean_tree(
@@ -2694,7 +2690,7 @@ def make_sparse_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
 
     max_leaf_size = leaf_size

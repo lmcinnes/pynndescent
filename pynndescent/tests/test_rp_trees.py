@@ -6,6 +6,11 @@ the data directly.
 """
 
 import itertools
+import os
+import pathlib
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
@@ -1056,3 +1061,85 @@ def _descendants(loc, planes, node):
 		_, _, left, right, _ = planes[node]
 		mask = _descendants(loc, planes, left) | _descendants(loc, planes, right)
 	return mask
+
+
+# ----------------------------------------------------------- warm cache reload
+
+
+SPARSE_TREE_WARM_CACHE_SCRIPT = textwrap.dedent(
+	"""
+	import numba
+	import numpy as np
+	import scipy.sparse as sp
+	from pynndescent import rp_trees as rpt
+
+	rng = np.random.default_rng(0)
+	m = sp.random(120, 32, density=0.2, format="csr", random_state=0, dtype=np.float32)
+	nb = rng.integers(0, 120, size=(120, 10), dtype=np.int32)
+	state = np.array([12345, 67890, 13579], dtype=np.int64)
+	indices = np.arange(m.shape[0], dtype=np.int32)
+
+	for angular in (False, True):
+		t = rpt.make_sparse_tree(m.indices, m.indptr, m.data, state, 30, angular)
+		assert len(t.children) > 0
+		th = rpt.make_sparse_hub_tree(m.indices, m.indptr, m.data, nb, state, 30, angular)
+		assert len(th.children) > 0
+
+	for fn in (rpt.make_sparse_euclidean_tree, rpt.make_sparse_angular_tree):
+		h = numba.typed.List.empty_list(rpt.sparse_hyperplane_type)
+		o = numba.typed.List.empty_list(rpt.offset_type)
+		c = numba.typed.List.empty_list(rpt.children_type)
+		p = numba.typed.List.empty_list(rpt.point_indices_type)
+		fn(m.indices, m.indptr, m.data, indices, h, o, c, p, state)
+		assert len(c) > 0
+
+	degrees = rpt.compute_global_degrees(nb)
+	for fn in (rpt.make_sparse_hub_euclidean_tree, rpt.make_sparse_hub_angular_tree):
+		h = numba.typed.List.empty_list(rpt.sparse_hyperplane_type)
+		o = numba.typed.List.empty_list(rpt.offset_type)
+		c = numba.typed.List.empty_list(rpt.children_type)
+		p = numba.typed.List.empty_list(rpt.point_indices_type)
+		fn(m.indices, m.indptr, m.data, indices, nb, degrees, h, o, c, p, state)
+		assert len(c) > 0
+
+	hits_st = sum(rpt.make_sparse_tree.stats.cache_hits.values())
+	hits_hst = sum(rpt.make_sparse_hub_tree.stats.cache_hits.values())
+	print(f"RESULT {hits_st} {hits_hst}")
+	"""
+)
+
+
+@pytest.mark.skipif(
+	"NUMBA_DISABLE_JIT" in os.environ, reason="Caching needs Numba compilation"
+)
+def test_sparse_tree_builders_survive_warm_disk_cache(tmp_path):
+	"""Default max_depth omitted must not segfault on warm Numba cache reload."""
+	checkout = str(pathlib.Path(rpt.__file__).parents[1])
+	existing_pythonpath = os.environ.get("PYTHONPATH", "")
+	env = {
+		**os.environ,
+		"NUMBA_CACHE_DIR": str(tmp_path),
+		"PYTHONPATH": os.pathsep.join([checkout, existing_pythonpath]),
+	}
+	cold = subprocess.run(
+		[sys.executable, "-c", SPARSE_TREE_WARM_CACHE_SCRIPT],
+		env=env,
+		capture_output=True,
+		text=True,
+		timeout=180,
+	)
+	assert cold.returncode == 0, cold.stdout + cold.stderr
+	warm = subprocess.run(
+		[sys.executable, "-c", SPARSE_TREE_WARM_CACHE_SCRIPT],
+		env=env,
+		capture_output=True,
+		text=True,
+		timeout=180,
+	)
+	assert warm.returncode == 0, warm.stdout + warm.stderr
+	result_line = next(
+		line for line in warm.stdout.splitlines() if line.startswith("RESULT ")
+	)
+	_, hits_st, hits_hst = result_line.split()
+	assert int(hits_st) > 0
+	assert int(hits_hst) > 0
