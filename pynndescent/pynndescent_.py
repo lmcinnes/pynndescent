@@ -3397,12 +3397,7 @@ class NNDescent:
     # to spend on rare outliers. Setting _sq_clip_quantile overrides both.
     _sq_clip_quantiles = {8: None, 4: 0.003}
 
-    def _set_query_sample(self, query_sample, query_neighbors):
-        if hasattr(self, "_search_graph"):
-            raise ValueError(
-                "query_sample must be given before the search index is built: call "
-                "prepare(query_sample=...) before the index is first queried"
-            )
+    def _validate_query_sample(self, query_sample):
         if self._is_sparse:
             raise NotImplementedError("query_sample is not supported for sparse data")
         if self.quantization is not None and self.quantization not in SQ_MODES:
@@ -3420,6 +3415,28 @@ class NNDescent:
                 f"query_sample must have {self.dim} features, "
                 f"got {query_sample.shape[1]}"
             )
+        return query_sample
+
+    @staticmethod
+    def _validate_query_neighbors(query_neighbors, n_queries, n_samples):
+        query_neighbors = np.asarray(query_neighbors)
+        if query_neighbors.ndim != 2 or query_neighbors.shape[0] != n_queries:
+            raise ValueError(
+                "query_neighbors must be a 2-D array with a row for each sample query"
+            )
+        if not np.issubdtype(query_neighbors.dtype, np.integer):
+            raise ValueError("query_neighbors must hold integer indices")
+        if query_neighbors.size and query_neighbors.max() >= n_samples:
+            raise ValueError("query_neighbors holds indices beyond the indexed data")
+        return query_neighbors
+
+    def _set_query_sample(self, query_sample, query_neighbors):
+        if hasattr(self, "_search_graph"):
+            raise ValueError(
+                "query_sample must be given before the search index is built: call "
+                "prepare(query_sample=...) before the index is first queried"
+            )
+        query_sample = self._validate_query_sample(query_sample)
         if self._mips_max_norm is not None:
             query_sample, _ = _mips_pad_queries(query_sample, self.dim)
         if self._normalized_data:
@@ -3429,15 +3446,9 @@ class NNDescent:
             query_neighbors = self._query_sample_neighbors(
                 query_sample, self._query_edge_candidates
             )
-        query_neighbors = np.asarray(query_neighbors)
-        if query_neighbors.ndim != 2 or query_neighbors.shape[0] != query_sample.shape[0]:
-            raise ValueError(
-                "query_neighbors must be a 2-D array with a row for each sample query"
-            )
-        if not np.issubdtype(query_neighbors.dtype, np.integer):
-            raise ValueError("query_neighbors must hold integer indices")
-        if query_neighbors.size and query_neighbors.max() >= self._raw_data.shape[0]:
-            raise ValueError("query_neighbors holds indices beyond the indexed data")
+        query_neighbors = self._validate_query_neighbors(
+            query_neighbors, query_sample.shape[0], self._raw_data.shape[0]
+        )
         self._query_sample = np.ascontiguousarray(query_sample, dtype=np.float32)
         self._query_neighbors = np.ascontiguousarray(query_neighbors, dtype=np.int32)
 
@@ -4422,10 +4433,6 @@ class NNDescent:
             raise ValueError("Cannot update a compressed index without a neighbor graph")
         if query_neighbors is not None and query_sample is None:
             raise ValueError("query_neighbors requires query_sample")
-        current_random_state = check_random_state(self.random_state)
-        rng_state = current_random_state.randint(INT32_MIN, INT32_MAX, 3).astype(
-            np.int64
-        )
         # input checks
         if xs_updated is not None:
             xs_updated = _check_array(
@@ -4497,6 +4504,20 @@ class NNDescent:
                 xs_fresh = _mips_augment(xs_fresh, self._mips_max_norm)
         if self._mips_max_norm is not None and len(updated_indices) > 0:
             xs_updated = _mips_augment(xs_updated, self._mips_max_norm)
+        # Check the sample before changing the index. Neighbors may refer to
+        # rows about to be appended, but finding them requires the new graph.
+        if query_sample is not None:
+            query_sample = self._validate_query_sample(query_sample)
+            if query_neighbors is not None:
+                query_neighbors = self._validate_query_neighbors(
+                    query_neighbors,
+                    query_sample.shape[0],
+                    self._raw_data.shape[0] + xs_fresh.shape[0],
+                )
+        current_random_state = check_random_state(self.random_state)
+        rng_state = current_random_state.randint(INT32_MIN, INT32_MAX, 3).astype(
+            np.int64
+        )
         # data preparation
         if hasattr(self, "_vertex_order"):
             original_order = np.argsort(self._vertex_order)
