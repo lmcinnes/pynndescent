@@ -133,6 +133,17 @@ def test_progressive_build_pads_tiny_inputs(data, n, tree_init, metric):
 	                           rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("metric", ["cosine", "hellinger"])
+def test_sparse_graph_pads_missing_neighbors(data, metric):
+	x = sp.csr_matrix(np.abs(data[:5]))
+	with pytest.warns(UserWarning, match="n_neighbors"):
+		index = _build(x, n_neighbors=7, metric=metric)
+	ids, distances = index.neighbor_graph
+	np.testing.assert_array_equal(ids[:, 5:], -1)
+	np.testing.assert_array_equal(distances[:, 5:], 1.0)
+	assert (distances[:, 1:5] < 1.0).all()
+
+
 @pytest.mark.parametrize("option", ["max_candidates", "leaf_size", "search_tree_leaf_size"])
 def test_invalid_build_sizes(data, option):
 	with pytest.raises(ValueError, match=option):
@@ -680,6 +691,25 @@ def test_sparse_query_input_types_agree(sparse_pair):
 	unsorted.data[row] = unsorted.data[row][::-1].copy()
 	unsorted.has_sorted_indices = False
 	np.testing.assert_array_equal(index.query(unsorted, k=5, epsilon=0.3)[0], reference)
+
+
+@pytest.mark.parametrize("metric", ["cosine", "hellinger"])
+def test_sparse_query_keeps_missing_neighbors(metric):
+	# Six topics that only share the first word. No edge of the search graph joins two
+	# topics, so a query reaches the 60 rows of its own topic.
+	rng = np.random.default_rng(0)
+	x = np.zeros((360, 73), dtype=np.float32)
+	x[:, 0] = 1
+	for i in range(len(x)):
+		words = 1 + 12 * (i // 60) + rng.choice(12, 7, replace=False)
+		x[i, words] = rng.integers(1, 6, 7)
+	index = _build(sp.csr_matrix(x), n_neighbors=10, metric=metric)
+	ids, distances = index.query(sp.csr_matrix(x[::60]), k=100)
+	missing = ids == -1
+	assert missing.any()
+	np.testing.assert_array_equal(distances[missing], 1.0)
+	assert all(len(set(row[row >= 0])) == (row >= 0).sum() for row in ids)
+	assert (np.diff(distances, axis=1) >= 0).all()
 
 
 def test_sparse_pre_normalized_is_rejected(sparse_pair):

@@ -6,7 +6,12 @@ from __future__ import print_function
 import numpy as np
 import numba
 
-from pynndescent.utils import norm, hash_uniform, _deheap_rows_inplace
+from pynndescent.utils import (
+    norm,
+    hash_uniform,
+    _deheap_rows_inplace,
+    _original_index,
+)
 from pynndescent.distances import (
     kantorovich,
     jensen_shannon_divergence,
@@ -735,7 +740,7 @@ def sparse_alternative_cosine(ind1, data1, ind2, data2):
 
 @numba.vectorize(fastmath=True, cache=True)
 def sparse_correct_alternative_cosine(d):
-    if isclose(0.0, abs(d), atol=1e-7) or d < 0.0:
+    if d <= 1e-7:
         return 0.0
     else:
         return 1.0 - pow(2.0, -d)
@@ -875,7 +880,7 @@ def sparse_alternative_hellinger(ind1, data1, ind2, data2):
 
 @numba.vectorize(fastmath=True, cache=True)
 def sparse_correct_alternative_hellinger(d):
-    if isclose(0.0, abs(d), atol=1e-7) or d < 0.0:
+    if d <= 1e-7:
         return 0.0
     else:
         return np.sqrt(1.0 - pow(2.0, -d))
@@ -1153,9 +1158,9 @@ def finish_query_sparse_alternative_cosine(indices, distances, vertex_order):
     out_distances = np.empty((n, k), dtype=np.float64)
     for i in range(n):
         for j in range(k):
-            out_indices[i, j] = vertex_order[indices[i, j]]
+            out_indices[i, j] = _original_index(vertex_order, indices[i, j])
             d = np.float64(distances[i, j])
-            if isclose(0.0, abs(d), atol=1e-7) or d < 0.0:
+            if d <= 1e-7:
                 out_distances[i, j] = 0.0
             else:
                 out_distances[i, j] = 1.0 - pow(2.0, -d)
@@ -1170,9 +1175,9 @@ def finish_query_sparse_alternative_hellinger(indices, distances, vertex_order):
     out_distances = np.empty((n, k), dtype=np.float64)
     for i in range(n):
         for j in range(k):
-            out_indices[i, j] = vertex_order[indices[i, j]]
+            out_indices[i, j] = _original_index(vertex_order, indices[i, j])
             d = np.float64(distances[i, j])
-            if isclose(0.0, abs(d), atol=1e-7) or d < 0.0:
+            if d <= 1e-7:
                 out_distances[i, j] = 0.0
             else:
                 out_distances[i, j] = np.sqrt(1.0 - pow(2.0, -d))
