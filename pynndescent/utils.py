@@ -1603,6 +1603,19 @@ def initalize_heap_from_graph_indices(heap, graph_indices, data, metric):
     return heap
 
 
+@numba.njit(cache=False)
+def initalize_heap_from_csr_graph(heap, indptr, indices, data, metric):
+
+    for i in range(indptr.shape[0] - 1):
+        for idx in range(indptr[i], indptr[i + 1]):
+            j = indices[idx]
+            if j != i:
+                d = metric(data[i], data[j])
+                checked_flagged_heap_push(heap[1][i], heap[0][i], heap[2][i], d, j, 1)
+
+    return heap
+
+
 @numba.njit(cache=True)
 def initalize_heap_from_graph_indices_and_distances(
     heap, graph_indices, graph_distances
@@ -1629,6 +1642,26 @@ def sparse_initalize_heap_from_graph_indices(
                 continue
             ind1 = data_indices[data_indptr[i] : data_indptr[i + 1]]
             data1 = data_vals[data_indptr[i] : data_indptr[i + 1]]
+            ind2 = data_indices[data_indptr[j] : data_indptr[j + 1]]
+            data2 = data_vals[data_indptr[j] : data_indptr[j + 1]]
+            d = metric(ind1, data1, ind2, data2)
+            checked_flagged_heap_push(heap[1][i], heap[0][i], heap[2][i], d, j, 1)
+
+    return heap
+
+
+@numba.njit(parallel=True, cache=False)
+def sparse_initalize_heap_from_csr_graph(
+    heap, indptr, indices, data_indptr, data_indices, data_vals, metric
+):
+
+    for i in numba.prange(indptr.shape[0] - 1):
+        ind1 = data_indices[data_indptr[i] : data_indptr[i + 1]]
+        data1 = data_vals[data_indptr[i] : data_indptr[i + 1]]
+        for idx in range(indptr[i], indptr[i + 1]):
+            j = indices[idx]
+            if j == i:
+                continue
             ind2 = data_indices[data_indptr[j] : data_indptr[j + 1]]
             data2 = data_vals[data_indptr[j] : data_indptr[j + 1]]
             d = metric(ind1, data1, ind2, data2)
