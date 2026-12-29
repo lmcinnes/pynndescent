@@ -1767,6 +1767,37 @@ def test_list_input_is_accepted():
     assert indices.shape == (50, 5)
 
 
+@pytest.mark.parametrize("compress_index", [False, True])
+def test_transformer_fit_accepts_lists(compress_index):
+    data = [[0, 0], [1, 0], [0, 2], [3, 3]]
+    transformer = PyNNDescentTransformer(n_neighbors=2, random_state=0, n_jobs=1).fit(
+        data, compress_index=compress_index
+    )
+    assert transformer.n_samples_fit == len(data)
+
+
+def test_transformer_transform_accepts_lists():
+    data = np.array([[0, 0], [1, 0], [0, 2], [3, 3]], dtype=np.float32)
+    transformer = PyNNDescentTransformer(n_neighbors=2, random_state=0, n_jobs=1).fit(
+        data
+    )
+    queries = [[0, 0], [3, 3]]
+    graph = transformer.transform(queries)
+    assert graph.shape == (2, 4)
+    np.testing.assert_array_equal(graph.indptr, [0, 2, 4])
+    np.testing.assert_array_equal(graph.indices, [0, 1, 3, 2])
+    np.testing.assert_allclose(graph.data, [0, 1, 0, np.sqrt(10)])
+
+
+def test_transformer_fit_transform_accepts_lists():
+    data = [[0, 0], [1, 0], [0, 2], [3, 3]]
+    transformer = PyNNDescentTransformer(n_neighbors=2, random_state=0, n_jobs=1)
+    graph = transformer.fit_transform(data)
+    assert graph.shape == (4, 4)
+    np.testing.assert_array_equal(graph.indptr, [0, 3, 6, 9, 12])
+    np.testing.assert_array_equal(graph.diagonal(), np.zeros(4))
+
+
 def test_transformer_transform_none_after_query(nn_data):
     """https://github.com/lmcinnes/pynndescent/issues/294 (10)"""
     data = nn_data[:200]
