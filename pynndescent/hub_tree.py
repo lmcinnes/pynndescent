@@ -30,6 +30,7 @@ import numpy as np
 import numba
 
 from pynndescent.distances import popcnt_u8
+from pynndescent.duplicates import distinct_hub_degrees
 from pynndescent.hybrid_forest import _mix64
 from pynndescent.rp_trees import (
     EPS,
@@ -386,6 +387,28 @@ def _choose(n_left, cuts, n_cand, n_points, criterion, min_balance):
 
 
 @numba.njit()
+def _drop_tied(margins, lo, hi, n_cand, n_left):
+    """Rule out candidates whose margins are all ties, if some other is not.
+
+    Two identical hubs define no hyperplane. Ties alternate sides, so such a
+    candidate looks perfectly balanced, but queries could not follow the split.
+    """
+    tied = np.zeros(3, dtype=np.bool_)
+    n_tied = 0
+    for c in range(n_cand):
+        i = lo
+        while i < hi and abs(margins[c, i]) <= EPS:
+            i += 1
+        if i == hi:
+            tied[c] = True
+            n_tied += 1
+    if 0 < n_tied < n_cand:
+        for c in range(n_cand):
+            if tied[c]:
+                n_left[c] = 0
+
+
+@numba.njit()
 def _decide(
     margins, base, start, end, n_cand, n_left, cuts, perm,
     criterion, min_balance, fallback, seed,
@@ -396,6 +419,7 @@ def _decide(
     are the candidate margins of the point at permutation position ``pos``.
     """
     n_points = end - start
+    _drop_tied(margins, start - base, end - base, n_cand, n_left)
     best, balance = _choose(n_left, cuts, n_cand, n_points, criterion, min_balance)
     if best >= 0 and balance >= min_balance:
         return ACTION_SPLIT, best, 0.0, n_left[best], False
@@ -407,7 +431,7 @@ def _decide(
         # Keep the most balanced hub direction but move the hyperplane to the
         # median margin, which splits the node evenly unless margins are tied.
         direction = 0
-        top = -1
+        top = 0
         for c in range(n_cand):
             nl = min(n_left[c], n_points - n_left[c])
             if nl > top:
@@ -1034,6 +1058,8 @@ def make_hub_search_tree(
         degrees = np.ascontiguousarray(degrees, dtype=np.int32)
         if degrees.shape != (n,):
             raise ValueError("degrees must have one entry per point")
+    # Copies of a point tie in degree, so they would be picked as hubs together
+    degrees = distinct_hub_degrees(data, degrees)
 
     n_threads = numba.get_num_threads()
     use_scatter = (
