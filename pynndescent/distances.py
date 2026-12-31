@@ -356,6 +356,9 @@ def alternative_jaccard(x, y):
 
     if num_non_zero == 0.0:
         return np.float32(0.0)
+    elif num_equal == 0.0:
+        # Disjoint neighbors must rank ahead of empty heap slots (infinity).
+        return np.float32(FLOAT32_MAX)
     else:
         return np.float32(-np.log2(num_equal / num_non_zero))
 
@@ -1861,6 +1864,8 @@ def bit_jaccard(x, y):
 
     if denom == 0:
         return np.float32(0.0)
+    elif result == 0:
+        return np.float32(FLOAT32_MAX)
     else:
         return np.float32(-np.log2(np.float32(result) / np.float32(denom)))
 
