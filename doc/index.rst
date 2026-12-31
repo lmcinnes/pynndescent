@@ -159,6 +159,7 @@ or via pip:
    sparse_data_with_pynndescent
    pynndescent_in_pipelines
    quantization_and_query_adaptation
+   semantic_search
 
 .. toctree::
    :maxdepth: 2
