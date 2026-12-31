@@ -104,6 +104,77 @@ more than enough to put the neighbors in the right order.
 
     index = NNDescent(data, quantization="sq8", rerank_precision="float16")
 
+Getting a set of neighbor IDs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If only membership matters, ``query_indices_unordered`` can save some of
+the cost of reading FP16 rows. Suppose we want 100 neighbors and the SQ
+search finds 110 candidates. We can accept the best 80 SQ matches and
+score the other 30 in half precision to fill the last 20 slots.
+
+.. code:: python
+
+    ids = index.query_indices_unordered(
+        queries, k=100, candidate_width=110, keep_approximate=80
+    )
+
+The result has one row per query, in no particular order. A positive
+``keep_approximate`` can change which IDs you get, so compare recall on
+held-out queries. Zero (the default) selects entirely by FP16 score.
+Setting it to ``k`` selects entirely by code score. If the shortlist already
+fits in ``k`` slots, no FP16 rows need to be read. Ties in selection are
+broken by internal row number. Use ``query_indices`` for nearest-first order.
+
+This method requires an SQ4, rotated SQ4 or SQ8 index prepared with
+``rerank_precision="float16"``. Partial selection supports dense Euclidean,
+cosine and dot searches. For maximum inner product search, use zero for
+``keep_approximate``.
+
+Rotating the SQ4 codes
+~~~~~~~~~~~~~~~~~~~~~~
+
+When a few coordinates dominate the vectors, a random rotation can help
+four-bit codes represent the other coordinates. Try it on the same queries
+and with the same graph seed as ordinary SQ4.
+
+.. code:: python
+
+    rotated = NNDescent(
+        data, metric="cosine", quantization="sq4_rotated",
+        rerank_precision="float16", random_state=42,
+    )
+    ids, distances = rotated.query(queries, k=10, candidate_width=40)
+
+Both data and queries get the same seeded signs and a normalized
+Walsh–Hadamard transform for code scoring. A 200-dimensional vector uses
+separate blocks of 128, 64 and 8 features, so the codes have the same
+width as SQ4. The index stores four additional bytes per feature in total.
+Tree traversal and reranking use the original coordinates. Rotation adds
+work once per query and during encoding. It supports Euclidean, cosine and
+dot searches and cannot be combined with ``quantization_dims`` or MIPS.
+
+Limiting the number of expansions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For all three SQ encodings, you can replace the epsilon stopping rule with
+a positive ``expansion_budget`` for one call to ``query``, ``query_indices``
+or ``query_indices_unordered``. Each expansion examines the neighbors of
+one vertex and can involve many distance computations. The search expands
+one vertex first and then up to four at a time, staying within the budget.
+
+.. code:: python
+
+    ids = rotated.query_indices_unordered(
+        queries, k=100, candidate_width=110, expansion_budget=64,
+        keep_approximate=80,
+    )
+
+A small budget can return fewer than ``k`` valid neighbors. Missing IDs
+are padded with -1 and missing distances with infinity. Check recall and
+throughput against the usual epsilon search on your data. An out-of-core
+``GlobalIndex`` with SQ codes also accepts a budget in ``query`` and can
+store rotated codes. It continues to rerank from float32 rows.
+
 Searching fewer dimensions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -141,6 +212,21 @@ PyNNDescent supports it with ``metric="mips"``.
 
     index = NNDescent(data, metric="mips")
     indices, distances = index.query(queries, k=10, epsilon=0.02)
+
+For MIPS with SQ4, a representative sample of queries can improve code
+rounding. The fit uses up to 4,096 sample queries to estimate which
+directions matter for inner products. Keep evaluation queries separate.
+
+.. code:: python
+
+    learn = rng.normal(size=(5000, data.shape[1])).astype(np.float32)
+    index = NNDescent(data, metric="mips", quantization="sq4")
+    index.prepare(query_sample=learn, query_aware_sq4=True)
+
+With this flag, passing just the sample fits the codes alone. Provide
+``query_neighbors`` as well to adapt the graph and tree. This option needs
+the original feature dimensions. To refit on update, pass a sample and
+``query_aware_sq4=True`` again.
 
 Inner products don't behave like a distance (a point need not even be its own
 nearest neighbor), so a ``mips`` index uses a well known trick. If ``M`` is the
