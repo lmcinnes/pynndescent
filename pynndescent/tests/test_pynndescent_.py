@@ -8,6 +8,7 @@ import pathlib
 import pytest
 from contextlib import redirect_stdout
 
+import numba
 import numpy as np
 from sklearn.neighbors import KDTree
 from sklearn.neighbors import NearestNeighbors
@@ -1667,7 +1668,8 @@ def test_hellinger_distances_are_not_nan():
 
 
 @pytest.mark.parametrize(
-    "metric", ["euclidean", "cosine", "proxy_inner_product", "inner_product"]
+    "metric",
+    ["euclidean", "cosine", "proxy_inner_product", "inner_product", "proxy_symmetric_kl"],
 )
 def test_build_matches_generic_nn_descent(metric):
     from pynndescent.pynndescent_ import nn_descent, INT32_MIN, INT32_MAX
@@ -1697,22 +1699,25 @@ CACHE_HITS_IN_FRESH_PROCESS = """
 import numpy as np
 from pynndescent import NNDescent, pynndescent_
 
-data = np.random.RandomState(0).normal(size=(300, 10)).astype(np.float32)
-for metric in ("euclidean", "cosine", "proxy_inner_product", "inner_product"):
-    NNDescent(data, metric=metric, n_neighbors=10, random_state=42).prepare()
-cache_hits = [
-    sum(getattr(pynndescent_, name).stats.cache_hits.values())
-    for name in (
-        "nn_descent_squared_euclidean",
-        "nn_descent_alternative_dot",
-        "nn_descent_proxy_inner_product",
-        "nn_descent_alternative_inner_product",
-        "diversify_squared_euclidean",
-        "diversify_alternative_dot",
-        "diversify_proxy_inner_product",
-        "diversify_alternative_inner_product",
-    )
+data = np.random.RandomState(0).normal(size=(300, 16)).astype(np.float32)
+for metric in (
+    "euclidean", "cosine", "proxy_inner_product", "inner_product", "proxy_symmetric_kl"
+):
+    index = NNDescent(data, metric=metric, n_neighbors=10, random_state=42)
+    print("GRAPH", index._neighbor_graph[1].tobytes().hex())
+    index.prepare()
+cached_functions = [
+    pynndescent_.cached_nn_descent("squared_euclidean"),
+    pynndescent_.cached_nn_descent("alternative_dot"),
+    pynndescent_.cached_nn_descent("proxy_inner_product"),
+    pynndescent_.cached_nn_descent("alternative_inner_product"),
+    pynndescent_.cached_nn_descent("proxy_symmetric_kl"),
+    pynndescent_.diversify_squared_euclidean,
+    pynndescent_.diversify_alternative_dot,
+    pynndescent_.diversify_proxy_inner_product,
+    pynndescent_.diversify_alternative_inner_product,
 ]
+cache_hits = [sum(f.stats.cache_hits.values()) for f in cached_functions]
 print("RESULT", pynndescent_.__file__, *cache_hits)
 """
 
@@ -1723,9 +1728,14 @@ print("RESULT", pynndescent_.__file__, *cache_hits)
 def test_dense_build_is_reused_from_disk_cache():
     from pynndescent import pynndescent_
 
-    data = np.random.RandomState(0).normal(size=(300, 10)).astype(np.float32)
-    for metric in ("euclidean", "cosine", "proxy_inner_product", "inner_product"):
-        NNDescent(data, metric=metric, n_neighbors=10, random_state=42).prepare()
+    data = np.random.RandomState(0).normal(size=(300, 16)).astype(np.float32)
+    distances = []
+    for metric in (
+        "euclidean", "cosine", "proxy_inner_product", "inner_product", "proxy_symmetric_kl"
+    ):
+        index = NNDescent(data, metric=metric, n_neighbors=10, random_state=42)
+        distances.append(index._neighbor_graph[1].tobytes().hex())
+        index.prepare()
 
     checkout = str(pathlib.Path(pynndescent_.__file__).parents[1])
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([checkout, os.environ.get("PYTHONPATH", "")])}
@@ -1736,7 +1746,32 @@ def test_dense_build_is_reused_from_disk_cache():
     _, child_module, *cache_hits = next(line for line in output if line.startswith("RESULT ")).split()
 
     assert child_module == pynndescent_.__file__
-    assert [int(hits) > 0 for hits in cache_hits] == [True] * 8
+    assert [int(hits) > 0 for hits in cache_hits] == [True] * 9
+    assert [line.split()[1] for line in output if line.startswith("GRAPH ")] == distances
+
+
+@pytest.mark.skipif(
+    "NUMBA_DISABLE_JIT" in os.environ, reason="Caching needs Numba compilation"
+)
+def test_each_distance_has_its_own_cache_files():
+    from pynndescent.pynndescent_ import cached_nn_descent
+
+    # Sharing them, two processes saving different distances at once can swap them.
+    manhattan, chebyshev = cached_nn_descent("manhattan"), cached_nn_descent("chebyshev")
+    assert manhattan._cache._impl.filename_base != chebyshev._cache._impl.filename_base
+
+
+def test_custom_metric_named_like_a_built_in_is_used():
+    @numba.njit()
+    def manhattan(x, y):
+        return np.abs(x[0] - y[0])
+
+    data = np.random.RandomState(0).normal(size=(100, 5)).astype(np.float32)
+    index = NNDescent(data, metric=manhattan, n_neighbors=5, random_state=42)
+
+    indices, distances = index.neighbor_graph
+    expected = np.abs(data[:, None, 0] - data[indices, 0])
+    np.testing.assert_allclose(distances, expected, rtol=1e-6)
 
 
 @pytest.mark.parametrize(

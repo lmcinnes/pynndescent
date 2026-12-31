@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 from warnings import catch_warnings, simplefilter, warn
+import functools
 import inspect
 import numbers
 
@@ -667,53 +668,33 @@ def nn_descent_with_threads(
     return deheap_sort(current_graph[0], current_graph[1])
 
 
+@numba.extending.intrinsic(prefer_literal=True)
+def _built_in_distance(typingctx, name):
+    """The function called ``name`` in distances.py, looked up at compile time."""
+    dist = numba.typeof(getattr(pynnd_dist, name.literal_value))
+    return dist(name), lambda context, builder, sig, args: context.get_dummy_value()
+
+
 # Same reason as diversify_squared_euclidean: a fixed distance lets numba cache it.
-@numba.njit(cache=True)
-def nn_descent_squared_euclidean(
-    data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
-):
-    return nn_descent_with_threads(
-        data, n_neighbors, rng_state, max_candidates, pynnd_dist.squared_euclidean,
-        n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads, propagation_width,
-    )
+# The distance is given by name because numba also stores the closure variables in
+# the cache key, and the distance function itself differs between processes.
+@functools.lru_cache(maxsize=None)
+def cached_nn_descent(dist_name):
+    def nn_descent_fixed_distance(
+        data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
+        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+        propagation_width,
+    ):
+        return nn_descent_with_threads(
+            data, n_neighbors, rng_state, max_candidates, _built_in_distance(dist_name),
+            n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
+            kernel, n_threads, propagation_width,
+        )
 
-
-@numba.njit(cache=True)
-def nn_descent_alternative_dot(
-    data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
-):
-    return nn_descent_with_threads(
-        data, n_neighbors, rng_state, max_candidates, pynnd_dist.alternative_dot,
-        n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads, propagation_width,
-    )
-
-
-@numba.njit(cache=True)
-def nn_descent_proxy_inner_product(
-    data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
-):
-    return nn_descent_with_threads(
-        data, n_neighbors, rng_state, max_candidates, pynnd_dist.proxy_inner_product,
-        n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads, propagation_width,
-    )
-
-
-@numba.njit(cache=True)
-def nn_descent_alternative_inner_product(
-    data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
-):
-    return nn_descent_with_threads(
-        data, n_neighbors, rng_state, max_candidates,
-        pynnd_dist.alternative_inner_product, n_iters, delta, init_graph,
-        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width,
-    )
+    # Numba names the cache files after the function. With one name for all distances,
+    # two processes that save different ones at the same time can swap them.
+    nn_descent_fixed_distance.__qualname__ = f"nn_descent_{dist_name}"
+    return numba.njit(cache=True)(nn_descent_fixed_distance)
 
 
 # Leaf size of the hub search tree when search_tree_leaf_size is None.
@@ -751,21 +732,19 @@ def run_nn_descent(
             leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
             propagation_width=propagation_width, leaders=leaders, quantized=quantized,
         )
-    if kernel == KERNEL_SQEUCLIDEAN:
-        cached_nn_descent = nn_descent_squared_euclidean
-    elif kernel == KERNEL_ALT_DOT:
-        cached_nn_descent = nn_descent_alternative_dot
-    elif dist is pynnd_dist.proxy_inner_product:
-        cached_nn_descent = nn_descent_proxy_inner_product
-    elif dist is pynnd_dist.alternative_inner_product:
-        cached_nn_descent = nn_descent_alternative_inner_product
-    else:
+    dist_name = getattr(dist, "__name__", "")
+    is_built_in = getattr(pynnd_dist, dist_name, None) is dist
+    if numba.config.DISABLE_JIT or not is_built_in:
         return nn_descent(
             data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
             init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
             propagation_width,
         )
-    return cached_nn_descent(
+    # Where numba did not inline the distance, a build loaded from disk calls the
+    # copy that is loaded first. Load the one a fresh compile calls, as the two can
+    # round differently.
+    dist(data[0], data[0])
+    return cached_nn_descent(dist_name)(
         data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
         rp_tree_init, leaf_array, low_memory, verbose, kernel, numba.get_num_threads(),
         propagation_width,
@@ -821,7 +800,7 @@ def diversify(
     return indices, distances
 
 
-# Disk-cached diversify for the dense distances with cached builds. A
+# Disk-cached diversify for euclidean, cosine and inner product. A
 # function that takes the distance as an argument cannot be reused from the
 # on-disk cache (its argument type differs between processes), so these fix the
 # distance at compile time; other distances compile diversify per process.
