@@ -4833,8 +4833,6 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
         transformer : PyNNDescentTransformer
             The trained transformer
         """
-        self.n_samples_fit = X.shape[0]
-
         if self.metric_kwds is None:
             metric_kwds = {}
         else:
@@ -4873,6 +4871,7 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
             progressive_build=self.progressive_build,
             propagation_width=self.propagation_width,
         )
+        self.n_samples_fit = self.index_._raw_data.shape[0]
 
         return self
 
@@ -4892,11 +4891,6 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
         """
 
         if X is None:
-            n_samples_transform = self.n_samples_fit
-        else:
-            n_samples_transform = X.shape[0]
-
-        if X is None:
             neighbor_graph = self.index_.neighbor_graph
             if neighbor_graph is None:
                 raise ValueError(
@@ -4910,6 +4904,7 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
                 X, k=self.n_neighbors, epsilon=self.search_epsilon
             )
 
+        n_samples_transform = indices.shape[0]
         if self.verbose:
             print(ts(), "Constructing neighbor matrix")
         # Build CSR directly so rows stay in distance order. Converting from
