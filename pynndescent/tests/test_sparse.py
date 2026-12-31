@@ -325,6 +325,14 @@ def test_dense_union_hand_case():
 	assert d1.dtype == np.float32 and d2.dtype == np.float32
 
 
+def test_dense_union_keeps_shared_entries_that_cancel():
+    x = _vec([0, 1, 2, 4], [1.0, 0.0, 4.0, 8.0])
+    y = _vec([0, 1, 3, 5], [-1.0, 0.0, 16.0, 32.0])
+    d1, d2 = spdist.dense_union(*x, *y)
+    np.testing.assert_array_equal(d1, [1.0, 4.0, 0.0, 8.0, 0.0])
+    np.testing.assert_array_equal(d2, [-1.0, 0.0, 16.0, 0.0, 32.0])
+
+
 def test_dense_union_matches_dense_restricted_to_union_support(positive_csr):
 	dense = positive_csr.toarray()
 	for i, j, (i1, d1), (i2, d2) in _pairs(positive_csr):
