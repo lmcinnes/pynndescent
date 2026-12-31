@@ -60,8 +60,10 @@ from pynndescent.utils import (
     apply_graph_update_array,
     sort_updates_by_block,
     apply_sorted_graph_update_array,
+    initalize_heap_from_csr_graph,
     initalize_heap_from_graph_indices,
     initalize_heap_from_graph_indices_and_distances,
+    sparse_initalize_heap_from_csr_graph,
     sparse_initalize_heap_from_graph_indices,
     EMPTY_GRAPH,
     CANDIDATE_CAP_MULTIPLIER,
@@ -1101,6 +1103,31 @@ def _int8_code_inv_norms(codes):
     )
 
 
+def _checked_csr_graph(graph):
+    """Convert a sparse graph to CSR, rejecting indices that are out of bounds.
+
+    Neither the conversion nor the numba kernels check bounds.
+    """
+
+    def check(compressed):
+        # check_format skips this test if there are no entries
+        if np.any(compressed.indptr[1:] < compressed.indptr[:-1]):
+            raise ValueError("init_graph has invalid index pointers")
+        compressed.check_format(full_check=True)
+
+    # check_format can modify the matrix, so work on a copy
+    graph = graph.copy()
+    if graph.format == "bsr" and any(
+        n % block for n, block in zip(graph.shape, graph.blocksize)
+    ):
+        raise ValueError("init_graph has blocks that do not fit its shape")
+    if graph.format in ("csr", "csc", "bsr"):
+        check(graph)
+    graph = graph.tocsr()
+    check(graph)
+    return graph
+
+
 class NNDescent:
     """NNDescent for fast approximate nearest neighbor queries. NNDescent is
     very flexible and supports a wide variety of distances, including
@@ -1285,15 +1312,24 @@ class NNDescent:
         Supplying an initial graph or setting n_trees=0 disables both
         partitioning methods.
 
-    init_graph: np.ndarray (optional, default=None)
+    init_graph: np.ndarray or scipy sparse matrix (optional, default=None)
         2D array of indices of candidate neighbours of the shape
         (data.shape[0], n_neighbours). If the j-th neighbour of the i-th
         instances is unknown, use init_graph[i, j] = -1
 
+        Alternatively, a valid sparse adjacency matrix or array of the shape
+        (data.shape[0], data.shape[0]) that scipy can convert to CSR, such as
+        the output of scikit-learn's kneighbors_graph. BSR blocks must evenly
+        divide the shape. The column indices stored in row i are the candidate
+        neighbours of instance i, and rows may differ in length. The stored
+        values are ignored: distances are computed with the metric. Formats
+        that lose stored zeros when converted to CSR, such as DIA, also lose
+        those neighbours.
+
     init_dist: np.ndarray (optional, default=None)
         2D array with the same shape as init_graph,
         such that metric(data[i], data[init_graph[i, j]]) equals
-        init_dist[i, j]
+        init_dist[i, j]. Not supported with a sparse init_graph.
 
     random_state: int, RandomState instance or None, optional (default: None)
         If int, random_state is the seed used by the random number generator;
@@ -1481,7 +1517,13 @@ class NNDescent:
                 "metric='nan_euclidean' is only supported for dense data"
             )
 
-        if init_graph is not None:
+        if issparse(init_graph):
+            if init_graph.shape != (data.shape[0], data.shape[0]):
+                raise ValueError("Init graph size does not match dataset size!")
+            if init_dist is not None:
+                raise ValueError("init_dist requires init_graph to be a dense array")
+            init_graph = _checked_csr_graph(init_graph)
+        elif init_graph is not None:
             init_graph = np.asarray(init_graph)
             if init_graph.ndim != 2 or init_graph.shape[0] != data.shape[0]:
                 raise ValueError("Init graph size does not match dataset size!")
@@ -1702,6 +1744,17 @@ class NNDescent:
 
             if init_graph is None:
                 _init_graph = EMPTY_GRAPH
+            elif issparse(init_graph):
+                _init_graph = make_heap(init_graph.shape[0], self.n_neighbors)
+                _init_graph = sparse_initalize_heap_from_csr_graph(
+                    _init_graph,
+                    init_graph.indptr,
+                    init_graph.indices,
+                    self._raw_data.indptr,
+                    self._raw_data.indices,
+                    self._raw_data.data,
+                    self._distance_func,
+                )
             else:
                 _init_graph = make_heap(init_graph.shape[0], self.n_neighbors)
                 _init_graph = sparse_initalize_heap_from_graph_indices(
@@ -1741,7 +1794,15 @@ class NNDescent:
                 _init_graph = EMPTY_GRAPH
             else:
                 _init_graph = make_heap(init_graph.shape[0], self._build_width)
-                if init_dist is None:
+                if issparse(init_graph):
+                    _init_graph = initalize_heap_from_csr_graph(
+                        _init_graph,
+                        init_graph.indptr,
+                        init_graph.indices,
+                        data,
+                        self._distance_func,
+                    )
+                elif init_dist is None:
                     _init_graph = initalize_heap_from_graph_indices(
                         _init_graph, init_graph, data, self._distance_func
                     )

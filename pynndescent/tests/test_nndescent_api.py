@@ -11,7 +11,7 @@ import scipy.sparse as sp
 import sklearn.utils
 from scipy.spatial.distance import cdist
 from sklearn.base import clone
-from sklearn.neighbors import NearestNeighbors
+from sklearn.neighbors import NearestNeighbors, kneighbors_graph
 
 import pynndescent.pynndescent_ as pynnd_module
 from pynndescent import NNDescent, PyNNDescentTransformer
@@ -334,6 +334,96 @@ def test_init_graph_with_unknown_entries_is_completed(data):
 	partial[:, 7:] = -1
 	index = _build(data, init_graph=partial)
 	assert _graph_recall(index, data) >= 0.95
+
+
+@pytest.mark.parametrize("sparse_data", [False, True])
+@pytest.mark.parametrize("container", [sp.csr_matrix, sp.csr_array, sp.coo_array])
+def test_sparse_init_graph_with_exact_neighbours_is_preserved(
+	data, sparse_data, container
+):
+	x = sp.csr_array(data) if sparse_data else data
+	graph = container(kneighbors_graph(data, 15, mode="distance"))
+	index = _build(x, init_graph=graph, n_iters=0)
+	assert index.tree_init is False
+	truth = NearestNeighbors(n_neighbors=16).fit(data).kneighbors(data)[1][:, 1:]
+	np.testing.assert_array_equal(index.neighbor_graph[0][:, 1:], truth[:, :14])
+
+
+@pytest.mark.parametrize("sparse_data", [False, True])
+def test_sparse_init_graph_matches_dense_init_graph(data, sparse_data):
+	x = sp.csr_array(data) if sparse_data else data
+	# Rows of different lengths, one of them empty, and one longer than n_neighbors
+	rng = np.random.RandomState(0)
+	adjacency = rng.uniform(size=(len(data), len(data))) < 0.02
+	adjacency[3] = False
+	adjacency[4, :100] = True
+	dense = np.full((len(data), adjacency.sum(axis=1).max()), -1)
+	for i, row in enumerate(adjacency):
+		dense[i, : row.sum()] = np.flatnonzero(row)
+	# The stored values do not matter, not even when they are zero
+	graph = sp.csr_array(adjacency.astype(np.float64))
+	graph.data[:] = rng.randint(0, 3, size=graph.nnz)
+	before = graph.copy()
+
+	expected = _build(x, init_graph=dense, n_iters=0).neighbor_graph
+	index = _build(x, init_graph=graph, n_iters=0)
+	np.testing.assert_array_equal(index.neighbor_graph[0], expected[0])
+	np.testing.assert_array_equal(index.neighbor_graph[1], expected[1])
+	for name in ("data", "indices", "indptr"):
+		np.testing.assert_array_equal(getattr(graph, name), getattr(before, name))
+	assert _graph_recall(_build(x, init_graph=graph), data) >= 0.95
+
+
+def test_index_from_sparse_init_graph_can_be_queried(data, queries):
+	index = _build(data, init_graph=kneighbors_graph(data, 15))
+	indices, _ = index.query(queries, k=10)
+	assert _recall(indices, _brute(queries, data, 10)) >= 0.95
+
+
+def test_sparse_init_graph_errors(data):
+	graph = kneighbors_graph(data, 5)
+	with pytest.raises(ValueError, match="size"):
+		NNDescent(data, n_neighbors=5, init_graph=graph[:, :-1])
+	with pytest.raises(ValueError, match="size"):
+		NNDescent(data, n_neighbors=5, init_graph=graph[:-1])
+	with pytest.raises(ValueError, match="init_dist"):
+		NNDescent(data, n_neighbors=5, init_graph=graph, init_dist=graph)
+
+
+@pytest.mark.parametrize("container", [sp.csr_array, sp.csc_array])
+def test_malformed_sparse_init_graph_is_rejected(data, container):
+	graph = container(kneighbors_graph(data, 5))
+	n = len(data)
+	bad_index = graph.copy()
+	bad_index.indices[0] = n
+	not_monotonic = graph.copy()
+	not_monotonic.indptr[1] = graph.nnz + 1
+	too_long = graph.copy()
+	too_long.indptr = np.append(graph.indptr, graph.nnz)
+	no_entries = container((n, n))
+	no_entries.indptr[1] = 1
+	for malformed, message in (
+		(bad_index, "indices must be <"),
+		(not_monotonic, "invalid index pointers"),
+		(too_long, "index pointer size"),
+		(no_entries, "invalid index pointers"),
+	):
+		with pytest.raises(ValueError, match=message):
+			NNDescent(data, n_neighbors=5, init_graph=malformed)
+
+
+def test_bsr_init_graph_with_wrong_block_size_is_rejected():
+	# Converting these blocks to CSR gives a valid but wrong graph
+	graph = sp.bsr_array((np.ones((3, 1, 2)), [0, 0, 0], [0, 1, 2, 3]), shape=(3, 3))
+	with pytest.raises(ValueError, match="blocks that do not fit"):
+		NNDescent(np.eye(3), n_neighbors=2, init_graph=graph)
+
+
+def test_lil_init_graph_with_bad_index_is_rejected(data):
+	graph = sp.lil_array(kneighbors_graph(data, 5))
+	graph.rows[0][0] = len(data)
+	with pytest.raises(ValueError, match="indices must be <"):
+		NNDescent(data, n_neighbors=5, init_graph=graph)
 
 
 def test_init_graph_errors(data):
