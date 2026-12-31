@@ -91,10 +91,12 @@ from pynndescent.progressive_build import (
 )
 from pynndescent.hub_tree import make_hub_search_tree
 from pynndescent.search_graph import build_search_graph, permute_graph, permute_rows
-from pynndescent.integer_dot import MAX_CODE_BYTES, aligned_padded_codes
+from pynndescent.integer_dot import MAX_CODE_BYTES, TARGET_HAS_VNNI, aligned_padded_codes
+from pynndescent.sq_encoding import adjust_sq4, query_moments, rotation_weights
 from pynndescent.quantized_search import (
     SQ_MODES,
     encode as sq_encode,
+    encode_rotated_sq4,
     encode_float16,
     fit_pca_projection,
     fit_scalar_quantizer,
@@ -1278,15 +1280,18 @@ class NNDescent:
             * ``"sq8"`` / ``"sq4"``: per-feature affine codes of 8 or 4 bits
               (two 4-bit codes per byte), searched with the float32 query
               against the codes, with the best candidates reranked exactly in
-              the same compiled call; euclidean, cosine and dot metrics on dense
-              data. The fastest quantized search: ``candidate_width`` plays the
-              role of a search beam width.
+              the same compiled call for dense Euclidean, cosine, dot and
+              maximum inner product searches.
+            * ``"sq4_rotated"`` applies a seeded, signed Hadamard transform to
+              SQ4 search codes for dense Euclidean, cosine and dot data. Trees
+              and reranking use the original coordinates. Incompatible with
+              ``quantization_dims``.
 
         Quantization is applied when the index is prepared. The full precision
         data is kept for reranking, so it does not reduce memory use.
 
     rerank_precision: string (optional, default="float32")
-        With ``"sq8"`` or ``"sq4"`` quantization, the precision of the data the
+        With SQ8, SQ4 or rotated SQ4, the precision of the data the
         best candidates are reranked with. ``"float16"`` keeps an extra half
         precision copy (2 bytes per feature) and reranks from it: half the
         memory traffic for the reranking step, which dominates its cost, with
@@ -1582,12 +1587,20 @@ class NNDescent:
         self.max_rptree_depth = max_rptree_depth
         self.max_candidates = max_candidates
         self.quantization = quantization
+        if quantization == "sq4_rotated" and (
+            metric not in ("euclidean", "l2", "sqeuclidean", "cosine", "dot")
+            or quantization_dims is not None
+            or issparse(data)
+        ):
+            raise ValueError(
+                "sq4_rotated requires dense euclidean, cosine or dot data without quantization_dims"
+            )
         if rerank_precision not in ("float32", "float16"):
             raise ValueError(
                 f"rerank_precision must be 'float32' or 'float16', got {rerank_precision!r}"
             )
         if rerank_precision == "float16" and quantization not in SQ_MODES:
-            raise ValueError("rerank_precision='float16' requires sq8 or sq4 quantization")
+            raise ValueError("rerank_precision='float16' requires sq8 or sq4 quantization (including sq4_rotated)")
         self.rerank_precision = rerank_precision
         if quantization_dims is not None:
             if quantization not in SQ_MODES:
@@ -3481,7 +3494,26 @@ class NNDescent:
             False,
         )
 
-    def prepare(self, compile_search=False, query_sample=None, query_neighbors=None):
+    def _check_query_aware_sq4(self, query_sample):
+        if (
+            self.metric != "mips"
+            or self.quantization != "sq4"
+            or self.quantization_dims is not None
+            or query_sample is None
+        ):
+            raise ValueError(
+                "query_aware_sq4 requires metric='mips', quantization='sq4', "
+                "query_sample and no quantization_dims"
+            )
+        sample = _check_array(query_sample, dtype=np.float32, order="C")
+        if sample.shape[1] != self.dim:
+            raise ValueError(f"query_sample must have {self.dim} features")
+        return sample
+
+    def prepare(
+        self, compile_search=False, query_sample=None, query_neighbors=None, *,
+        query_aware_sq4=False,
+    ):
         """Prepare the index for querying.
 
         Builds the search tree (a graph-informed "hub" tree, built in parallel)
@@ -3514,7 +3546,7 @@ class NNDescent:
             queries as well as the data. Searches of queries like the sample
             reach a given recall with less work; a few tens of thousands of
             sample queries or more work best. Only dense data, and no
-            quantization or sq8/sq4 quantization, are supported. The sample
+            quantization or SQ8, SQ4 or rotated SQ4, are supported. The sample
             must be given before the search index is built, that is before
             the index is first queried or prepared.
 
@@ -3524,9 +3556,23 @@ class NNDescent:
             negative values are ignored); 64 or more are best. If None, they are
             found with a search of the index prepared without the sample, which
             adds that preparation and search to the cost of this one.
+
+        query_aware_sq4: bool (optional, default=False)
+            For a ``metric="mips"`` index using unprojected ``quantization="sq4"``,
+            use the sample to adjust code rounding for inner products. If
+            ``query_neighbors`` is omitted in this mode, fit the codes alone,
+            without adapting the graph or tree.
         """
         compile_search = bool(compile_search)
-        if query_sample is not None:
+        if query_aware_sq4:
+            if hasattr(self, "_search_graph"):
+                raise ValueError("query_aware_sq4 must be set before the search index is built")
+            sample = self._check_query_aware_sq4(query_sample)
+            if query_neighbors is not None:
+                self._set_query_sample(sample, query_neighbors)
+            self._sq_moments = query_moments(sample)
+            self._query_sample_used = True
+        elif query_sample is not None:
             self._set_query_sample(query_sample, query_neighbors)
         elif query_neighbors is not None:
             raise ValueError("query_neighbors requires query_sample")
@@ -3774,19 +3820,29 @@ class NNDescent:
                 if self._sq_projection is not None:
                     encoded = project_rows(encoded, *self._sq_projection)
             clip = getattr(self, "_sq_clip_quantile", self._sq_clip_quantiles[bits])
-            self._sq_offsets, self._sq_scales = fit_scalar_quantizer(
-                encoded,
-                bits,
-                clip_quantile=clip,
-                random_state=int(self.rng_state[0]) & 0x7FFFFFFF,
-            )
-            self._sq_codes = sq_encode(encoded, self._sq_offsets, self._sq_scales, bits)
+            seed = int(self.rng_state[0]) & 0x7FFFFFFF
+            if self.quantization == "sq4_rotated":
+                self._sq_rotation = rotation_weights(encoded.shape[1], seed)
+                self._sq_offsets, self._sq_scales, self._sq_codes = encode_rotated_sq4(
+                    encoded, self._sq_rotation, clip
+                )
+            else:
+                self._sq_offsets, self._sq_scales = fit_scalar_quantizer(
+                    encoded, bits, clip_quantile=clip, random_state=seed
+                )
+                self._sq_codes = sq_encode(encoded, self._sq_offsets, self._sq_scales, bits)
+                moments = self.__dict__.pop("_sq_moments", None)
+                if moments is not None:
+                    adjust_sq4(encoded, self._sq_codes, self._sq_offsets, self._sq_scales, *moments)
             del encoded
             self.__dict__.pop("_query_pca_sample", None)
         integer_query = (
             bool(getattr(self, "_sq_integer_query", False))
             and self._sq_codes.shape[1] <= MAX_CODE_BYTES
         )
+        self._sq_kernel = "float"
+        if integer_query:
+            self._sq_kernel = "vnni" if TARGET_HAS_VNNI else "integer"
         if integer_query or getattr(self, "_sq_align_codes", False):
             self._sq_codes = aligned_padded_codes(self._sq_codes)
         projection = getattr(self, "_sq_projection", None)
@@ -3833,6 +3889,7 @@ class NNDescent:
             route_bias=getattr(self, "_route_bias", None),
             graph_layout=getattr(self, "_graph_layout", "padded"),
             code_statistics=getattr(self, "_sq_code_statistics", None),
+            rotation=getattr(self, "_sq_rotation", None),
             parallel=self.parallel_batch_queries,
         )
         self._uses_cached_search = True
@@ -3889,6 +3946,8 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
+        expansion_budget=None,
+        keep_approximate=-1,
     ):
         search, n_features, normalizes, correct = self._sq_plan
         if pre_normalized and not normalizes:
@@ -3898,8 +3957,8 @@ class NNDescent:
             )
         if candidate_width is None:
             candidate_width = proxy_beam_size * k if proxy_beam_size is not None else 2 * k
-        if candidate_width < k:
-            raise ValueError("candidate_width must be at least k")
+        candidate_width = _check_count("candidate_width", candidate_width, k)
+        budget = 0 if expansion_budget is None else _check_count("expansion_budget", expansion_budget)
         if rerank_width is None or rerank_width == candidate_width:
             rerank_width = 0  # all candidates
         elif not k <= rerank_width <= candidate_width:
@@ -3920,14 +3979,20 @@ class NNDescent:
             k,
             candidate_width,
             epsilon,
-            rerank_width,
+            (rerank_width, budget, keep_approximate),
             self._visited,
             pre_normalized,
             self.search_rng_state,
         )
         if not return_distances:
             return indices
-        return indices, (dists if correct is None else correct(dists))
+        if correct is not None:
+            dists = correct(dists)
+            # The angular correction maps even infinity to 1. A short
+            # shortlist must still have infinite distance for missing IDs.
+            if budget and normalizes:
+                dists[indices < 0] = np.inf
+        return indices, dists
 
     def query(
         self,
@@ -3939,6 +4004,8 @@ class NNDescent:
         rerank_width=None,
         return_distances=True,
         pre_normalized=False,
+        *,
+        expansion_budget=None,
     ):
         """Query the training graph_data for the k nearest neighbors
 
@@ -3968,13 +4035,13 @@ class NNDescent:
             Only applies to proxy and quantized searches and must be at least
             ``k``. Defaults to ``proxy_beam_size * k`` if ``proxy_beam_size`` is
             given, otherwise ``int(1.66 * k)`` for int8 quantization, ``2 * k``
-            for sq8/sq4 quantization and ``4 * k`` for other proxy searches.
+            for SQ8, SQ4 or rotated SQ4 and ``4 * k`` for other proxy searches.
 
         rerank_width: int or None (optional, default=None)
             Number of proxy finalists to score with the exact distance. Defaults
             to all proxy candidates. Set to zero to return proxy-ranked results
             without retaining the cost of exact reranking (not available with
-            sq8/sq4 quantization, which needs ``k <= rerank_width``). For
+            SQ8, SQ4 or rotated SQ4, which need ``k <= rerank_width``). For
             ``proxy_inner_product`` these results are ranked, and their distances
             given, by ``-log2(<q, y> / (|q| * max |y|))``.
 
@@ -3987,6 +4054,11 @@ class NNDescent:
             that each query row is already unit-normalized. This skips query and
             search tree normalization. Callers are responsible for preserving the
             unit-norm invariant; other metrics reject this option.
+
+        expansion_budget: positive int or None (optional, default=None)
+            For SQ8, SQ4 and rotated SQ4, limit how many graph vertices are
+            expanded per query. This replaces epsilon stopping for this call.
+            A small budget may leave missing IDs (-1) and distances (infinity).
 
         Returns
         -------
@@ -4013,6 +4085,7 @@ class NNDescent:
                 rerank_width,
                 return_distances,
                 pre_normalized,
+                expansion_budget,
             )
         return self._query(
             query_data,
@@ -4023,6 +4096,7 @@ class NNDescent:
             rerank_width,
             return_distances,
             pre_normalized,
+            expansion_budget,
         )
 
     def _mips_query(
@@ -4035,6 +4109,7 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
+        expansion_budget=None,
     ):
         """query() for metric='mips': searches with zero-padded queries and
         returns negative inner products as distances."""
@@ -4053,6 +4128,7 @@ class NNDescent:
             rerank_width,
             return_distances,
             False,
+            expansion_budget,
         )
         if not return_distances:
             return result
@@ -4073,6 +4149,7 @@ class NNDescent:
         rerank_width,
         return_distances,
         pre_normalized,
+        expansion_budget=None,
     ):
         """query() on the indexed data as stored (see query for the parameters)."""
         k = _check_count("k", k)
@@ -4089,7 +4166,11 @@ class NNDescent:
                 rerank_width,
                 return_distances,
                 pre_normalized,
+                expansion_budget,
             )
+
+        if expansion_budget is not None:
+            raise ValueError("expansion_budget requires SQ4 or SQ8 search")
 
         # Fast path for plain dense and sparse queries; every per-index decision
         # (including whether the index is sparse) is made once, in the plan.
@@ -4339,6 +4420,36 @@ class NNDescent:
 
         return indices, dists
 
+    def query_indices_unordered(
+        self, query_data, k=10, epsilon=0.1, *, candidate_width=None,
+        keep_approximate=0, expansion_budget=None, pre_normalized=False,
+    ):
+        """Return a set of k IDs per query without ordering them by distance.
+
+        For dense SQ indexes with FP16 reranking, accept the best
+        ``keep_approximate`` code matches (0 through k) and select the rest
+        using FP16 scores. A positive value can change membership. If the
+        shortlist fits in k slots no FP16 rows are read. Missing IDs are -1.
+        MIPS supports full selection or skipping it when the width is k.
+        See :meth:`query` for the remaining arguments.
+        """
+        k = _check_count("k", k)
+        keep = _check_count("keep_approximate", keep_approximate, 0)
+        if keep > k:
+            raise ValueError("keep_approximate must be at most k")
+        if self.quantization not in SQ_MODES or self.rerank_precision != "float16":
+            raise ValueError("unordered selection requires SQ4 or SQ8 with FP16 reranking")
+        if self._mips_max_norm is not None:
+            if keep:
+                raise ValueError("partial FP16 selection is unavailable for mips")
+            query_data, _ = _mips_pad_queries(query_data, self.dim)
+        if not hasattr(self, "_search_function"):
+            self.prepare()
+        return self._sq_query(
+            query_data, k, epsilon, None, candidate_width, None, False,
+            pre_normalized, expansion_budget, keep,
+        )
+
     def query_indices(
         self,
         query_data,
@@ -4348,6 +4459,8 @@ class NNDescent:
         candidate_width=None,
         rerank_width=None,
         pre_normalized=False,
+        *,
+        expansion_budget=None,
     ):
         """Query for the k nearest neighbors, returning only their indices.
 
@@ -4369,6 +4482,7 @@ class NNDescent:
                 rerank_width,
                 False,
                 pre_normalized,
+                expansion_budget,
             )
         return self._query(
             query_data,
@@ -4379,6 +4493,7 @@ class NNDescent:
             rerank_width,
             False,
             pre_normalized,
+            expansion_budget,
         )
 
     def update(
@@ -4388,6 +4503,8 @@ class NNDescent:
         updated_indices=None,
         query_sample=None,
         query_neighbors=None,
+        *,
+        query_aware_sq4=False,
     ):
         """
         Updates the index with a) fresh data (that is appended to
@@ -4421,12 +4538,19 @@ class NNDescent:
         query_neighbors: array of shape (n_samples, n_query_neighbors) (optional, default=None)
             The indices of each sample query's nearest neighbours in the
             updated data (the original data followed by ``xs_fresh``), as in
-            ``prepare``. If None they are found with a search of the index.
+            ``prepare``. If None they are found with a search of the index
+            unless only fitting query-aware codes.
+
+        query_aware_sq4: bool (optional, default=False)
+            Fit SQ4 rounding to the supplied MIPS queries, as in ``prepare``.
+            Supply both the flag and a new sample to refit on update.
 
         Returns
         -------
             None
         """
+        if query_aware_sq4:
+            self._check_query_aware_sq4(query_sample)
         error_sparse_to_do = NotImplementedError("Sparse update not complete yet")
         if self._is_sparse:
             raise error_sparse_to_do
@@ -4595,6 +4719,8 @@ class NNDescent:
                     "_sq_rerank16",
                     "_sq_rerank_scale",
                     "_sq_projection",
+                    "_sq_rotation",
+                    "_sq_moments",
                     "_sq_workspace",
                 ):
                     if hasattr(self, attribute):
@@ -4611,9 +4737,13 @@ class NNDescent:
                     compile_search=getattr(self, "_compile_search", False),
                     query_sample=query_sample,
                     query_neighbors=query_neighbors,
+                    query_aware_sq4=query_aware_sq4,
                 )
             elif query_sample is not None:
-                self.prepare(query_sample=query_sample, query_neighbors=query_neighbors)
+                self.prepare(
+                    query_sample=query_sample, query_neighbors=query_neighbors,
+                    query_aware_sq4=query_aware_sq4,
+                )
 
 
 class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
@@ -4773,7 +4903,7 @@ class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
         ``fit_transform`` is not affected.
 
     rerank_precision: string (optional, default="float32")
-        With ``"sq8"`` or ``"sq4"`` quantization, the precision of the data the
+        With SQ8, SQ4 or rotated SQ4, the precision of the data the
         best candidates are reranked with (see :class:`NNDescent`).
 
     quantization_dims: int, float or None (optional, default=None)

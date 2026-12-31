@@ -694,6 +694,16 @@ def test_global_index(blobs, tmp_path, metric):
     )
     np.testing.assert_array_equal(index.query(queries, k=10, epsilon=0.2)[0], idx)
 
+    prepare_global(wd, name="rotated", index_kwds={"quantization": "sq4_rotated"})
+    rotated = GlobalIndex(wd, name="rotated")
+    assert rotated.index._sq_codes.shape[1] == sq4.index._sq_codes.shape[1]
+    capped = rotated.query(queries, k=10, expansion_budget=50)
+    assert recall(capped[0], truth) >= recall(ref_idx, truth) - 0.05
+    restored = GlobalIndex(wd, name="rotated", memory_budget=0, parallel_batch_queries=False)
+    with_hints = restored.query(queries, k=10, epsilon=1, expansion_budget=50)
+    np.testing.assert_array_equal(capped[0], with_hints[0])
+    np.testing.assert_allclose(capped[1], with_hints[1], rtol=1e-4, atol=1e-6)
+
     # The default routes each query to its cluster's sample tree; one tree over
     # all rows, or one over a larger sample, are about as good.
     state = index.index
