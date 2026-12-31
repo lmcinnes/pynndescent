@@ -1,7 +1,7 @@
 import numpy as np
 import numba
 
-from pynndescent.utils import tau_rand_int, norm
+from pynndescent.utils import tau_rand_int, norm, sample_tree_pivots
 
 ######################################################
 # Alternative tree approach; should be the basis
@@ -46,12 +46,7 @@ def apply_hyperplane(
 
 @numba.njit(fastmath=True, nogil=True)
 def make_euclidean_hyperplane(data, indices, rng_state):
-    left_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     # Compute the normal vector to the hyperplane (the vector between
     # the two points) and the offset from the origin
@@ -69,12 +64,7 @@ def make_euclidean_hyperplane(data, indices, rng_state):
 
 @numba.njit(fastmath=True, nogil=True)
 def make_angular_hyperplane(data, indices, rng_state):
-    left_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     left_norm = norm(data[left])
     right_norm = norm(data[right])

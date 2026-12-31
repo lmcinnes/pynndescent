@@ -946,6 +946,7 @@ def make_hub_search_tree(
     fallback=None,
     local_bytes=LOCAL_SUBTREE_BYTES,
     segment_size=SEGMENT_SIZE,
+    degrees=None,
 ):
     """Build the hub-based search tree in parallel and return it as a flat tree.
 
@@ -954,8 +955,10 @@ def make_hub_search_tree(
     data: array of shape (n_samples, n_features), CSR matrix, or uint8 array
         Dense float32 data, a CSR matrix with sorted indices, or bit-packed uint8
         data.
-    neighbor_indices: array of shape (n_samples, n_neighbors)
-        The k-NN graph (int32, -1 padded).
+    neighbor_indices: array of shape (n_samples, n_neighbors) or None
+        The k-NN graph (int32, -1 padded). Only its in-degrees are used, unless
+        ``criterion`` counts edge cuts; may be None if ``degrees`` is given and
+        it does not.
     leaf_size, max_depth, angular:
         As for the serial hub tree builders.
     seed: int
@@ -967,6 +970,10 @@ def make_hub_search_tree(
         Nodes whose rows fit in this many bytes are finished depth-first.
     segment_size: int
         Number of positions per unit of parallel work in large nodes.
+    degrees: array of shape (n_samples,), optional
+        The points' in-degrees, which rank hubs, in place of those of
+        ``neighbor_indices``: for a tree over a sample of a larger graph's
+        points, their in-degrees in the whole graph.
 
     Returns
     -------
@@ -1016,8 +1023,17 @@ def make_hub_search_tree(
     base_seed = np.uint64(int(seed) & 0xFFFFFFFFFFFFFFFF)
     local_points = max(leaf_size, local_bytes // row_bytes)
 
+    if neighbor_indices is None:
+        if degrees is None or need_cuts:
+            raise ValueError("neighbor_indices is required")
+        neighbor_indices = np.full((n, 1), -1, dtype=np.int32)
     neighbor_indices = np.ascontiguousarray(neighbor_indices, dtype=np.int32)
-    degrees = compute_global_degrees(neighbor_indices)
+    if degrees is None:
+        degrees = compute_global_degrees(neighbor_indices)
+    else:
+        degrees = np.ascontiguousarray(degrees, dtype=np.int32)
+        if degrees.shape != (n,):
+            raise ValueError("degrees must have one entry per point")
 
     n_threads = numba.get_num_threads()
     use_scatter = (

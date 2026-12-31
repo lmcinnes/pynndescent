@@ -15,7 +15,7 @@ from pynndescent.sparse import (
     sparse_dot_product,
     sparse_dot_accumulate,
 )
-from pynndescent.utils import tau_rand_int, norm
+from pynndescent.utils import tau_rand_int, norm, sample_tree_pivots
 from pynndescent.distances import popcnt_u8
 import joblib
 
@@ -55,8 +55,6 @@ point_indices_list_type = numba.types.ListType(point_indices_type)
         "margin": numba.float32,
         "d": numba.uint32,
         "i": numba.uint32,
-        "left_index": numba.uint32,
-        "right_index": numba.uint32,
     },
     fastmath=True,
     nogil=True,
@@ -90,12 +88,7 @@ def angular_random_projection_split(data, indices, rng_state):
     dim = data.shape[1]
 
     # Select two random points, set the hyperplane between them
-    left_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     left_norm = norm(data[left])
     right_norm = norm(data[right])
@@ -185,8 +178,6 @@ def angular_random_projection_split(data, indices, rng_state):
         "margin": numba.float32,
         "d": numba.uint32,
         "i": numba.uint32,
-        "left_index": numba.uint32,
-        "right_index": numba.uint32,
     },
     fastmath=True,
     nogil=True,
@@ -220,12 +211,7 @@ def angular_bitpacked_random_projection_split(data, indices, rng_state):
     dim = data.shape[1]
 
     # Select two random points, set the hyperplane between them
-    left_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     left_norm = 0.0
     right_norm = 0.0
@@ -312,8 +298,6 @@ def angular_bitpacked_random_projection_split(data, indices, rng_state):
         "margin": numba.float32,
         "d": numba.uint32,
         "i": numba.uint32,
-        "left_index": numba.uint32,
-        "right_index": numba.uint32,
     },
     fastmath=True,
     nogil=True,
@@ -347,12 +331,7 @@ def euclidean_random_projection_split(data, indices, rng_state):
     dim = data.shape[1]
 
     # Select two random points, set the hyperplane between them
-    left_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     # Compute the normal vector to the hyperplane (the vector between
     # the two points) and the offset from the origin
@@ -466,12 +445,7 @@ def sparse_angular_random_projection_split(inds, indptr, data, indices, rng_stat
         random hyperplane.
     """
     # Select two random points, set the hyperplane between them
-    left_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index = tau_rand_int(rng_state) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     left_inds = inds[indptr[left] : indptr[left + 1]]
     left_data = data[indptr[left] : indptr[left + 1]]
@@ -594,12 +568,7 @@ def sparse_euclidean_random_projection_split(inds, indptr, data, indices, rng_st
         random hyperplane.
     """
     # Select two random points, set the hyperplane between them
-    left_index = np.abs(tau_rand_int(rng_state)) % indices.shape[0]
-    right_index = np.abs(tau_rand_int(rng_state)) % indices.shape[0]
-    right_index += left_index == right_index
-    right_index = right_index % indices.shape[0]
-    left = indices[left_index]
-    right = indices[right_index]
+    left, right = sample_tree_pivots(indices, rng_state)
 
     left_inds = inds[indptr[left] : indptr[left + 1]]
     left_data = data[indptr[left] : indptr[left + 1]]
@@ -1623,7 +1592,6 @@ def sparse_angular_hub_split(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_hub_euclidean_tree(
@@ -1703,7 +1671,6 @@ def make_sparse_hub_euclidean_tree(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_hub_angular_tree(
@@ -1844,7 +1811,7 @@ def make_sparse_hub_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
     else:
         make_sparse_hub_euclidean_tree(
@@ -1860,7 +1827,7 @@ def make_sparse_hub_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
 
     max_leaf_size = leaf_size
@@ -2402,7 +2369,6 @@ def make_bit_tree(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_euclidean_tree(
@@ -2475,7 +2441,6 @@ def make_sparse_euclidean_tree(
 
 @numba.njit(
     nogil=True,
-    cache=True,
     locals={"left_node_num": numba.types.int32, "right_node_num": numba.types.int32},
 )
 def make_sparse_angular_tree(
@@ -2615,7 +2580,7 @@ def make_sparse_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
     else:
         make_sparse_euclidean_tree(
@@ -2629,7 +2594,7 @@ def make_sparse_tree(
             point_indices,
             rng_state,
             leaf_size,
-            max_depth=max_depth,
+            max_depth=np.int64(max_depth),
         )
 
     max_leaf_size = leaf_size

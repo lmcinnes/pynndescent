@@ -3,9 +3,9 @@
   :align: center
   :alt: PyNNDescent Logo
 
-.. image:: https://dev.azure.com/TutteInstitute/build-pipelines/_apis/build/status%2Flmcinnes.pynndescent?branchName=master
-    :target: https://dev.azure.com/TutteInstitute/build-pipelines/_build?definitionId=17
-    :alt: Azure Pipelines Build Status
+.. image:: https://github.com/lmcinnes/pynndescent/actions/workflows/run-tests.yml/badge.svg?branch=master
+    :target: https://github.com/lmcinnes/pynndescent/actions/workflows/run-tests.yml
+    :alt: Test Status
 .. image:: https://readthedocs.org/projects/pynndescent/badge/?version=latest
     :target: https://pynndescent.readthedocs.io/en/latest/?badge=latest
     :alt: Documentation Status
@@ -134,6 +134,21 @@ set ``query_data`` you can do something like
 and that is pretty much all there is to it. You can find more details in the
 `documentation <https://pynndescent.readthedocs.org>`_.
 
+If the queries come from a different distribution than the data (text queries
+against image embeddings, for example) and you have a sample of them, you can
+prepare the index for them before querying; searches for queries like the
+sample then reach a given accuracy with less work:
+
+.. code:: python
+
+    index = NNDescent(data)
+    index.prepare(query_sample=sample_queries)
+    index.query(query_data, k=15)
+
+If you already know the sample queries' nearest neighbors in ``data`` pass them
+as well (``query_neighbors=...``); otherwise they are found with a search of the
+index.
+
 ----------
 Installing
 ----------
@@ -141,11 +156,14 @@ Installing
 PyNNDescent is designed to be easy to install being a pure python module with
 relatively light requirements:
 
-* numpy
-* scipy >= 1.0
-* scikit-learn >= 0.18
-* numba >= 0.55
+* Python >= 3.11
+* numpy >= 1.23
+* scipy >= 1.9
+* scikit-learn >= 1.1
+* numba >= 0.57
+* llvmlite >= 0.40
 * joblib >= 0.11
+* threadpoolctl >= 2.0
 
 all of which should be pip or conda installable. The easiest way to install should be
 via conda:

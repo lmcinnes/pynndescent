@@ -169,3 +169,143 @@ def test_partial_diversify_is_deterministic():
     n_half = (single[0] >= 0).sum()
     n_none = (run(0.0)[0] >= 0).sum()
     assert n_full < n_half < n_none == (rows >= 0).sum()
+
+
+def test_padded_adjacency_rows_are_cache_aligned_and_match_csr():
+    from pynndescent.search import padded_adjacency
+
+    rng = np.random.default_rng(0)
+    degrees = rng.integers(0, 41, size=500)
+    degrees[7] = 0
+    indptr = np.concatenate([[0], np.cumsum(degrees)]).astype(np.int32)
+    indices = rng.integers(0, 500, size=indptr[-1]).astype(np.int32)
+
+    adjacency = padded_adjacency(indptr, indices)
+
+    assert adjacency.dtype == np.int32 and adjacency.flags.c_contiguous
+    assert adjacency.ctypes.data % 64 == 0
+    assert adjacency.shape == (500, 48)  # max degree 40 rounded up to 16 slots
+    for i in range(500):
+        row = adjacency[i]
+        np.testing.assert_array_equal(row[: degrees[i]], indices[indptr[i] : indptr[i + 1]])
+        assert np.all(row[degrees[i] :] == -1)
+
+
+@pytest.mark.parametrize(
+    "kwds",
+    [{}, {"metric": "cosine"}, {"quantization": "sq8"},
+     {"quantization": "sq4", "quantization_dims": 8}],
+)
+def test_csr_graph_layout_searches_like_padded(kwds):
+    from sklearn.datasets import make_blobs
+
+    from pynndescent import NNDescent
+    from pynndescent.search import graph_arrays
+
+    X, _ = make_blobs(4000, 16, centers=20, random_state=0)
+    X = X.astype(np.float32)
+    Q = X[:200] + 0.05
+    results = {}
+    for layout in ("padded", "csr"):
+        index = NNDescent(X, n_neighbors=10, random_state=1, **kwds)
+        index._graph_layout = layout
+        index.prepare()
+        results[layout] = index.query(Q, k=10, epsilon=0.1)
+    np.testing.assert_array_equal(results["padded"][0], results["csr"][0])
+    np.testing.assert_allclose(results["padded"][1], results["csr"][1])
+
+    g = index._search_graph
+    adjacency, indptr, indices, lines = graph_arrays(g.indptr, g.indices, "csr")
+    assert adjacency.shape == (0, np.diff(g.indptr).max())
+    assert indptr.dtype == np.int64 and indices.dtype == np.int32 and lines == 1
+    with pytest.raises(ValueError, match="graph layout"):
+        graph_arrays(g.indptr, g.indices, "ragged")
+
+
+def test_seed_heap_pops_in_heapq_order():
+    import heapq
+
+    from pynndescent.search import _grow_seeds, _seed_pop, _seed_push
+
+    rng = np.random.default_rng(0)
+    distances = rng.integers(0, 20, 400).astype(np.float32)  # many ties
+    seed_d = np.empty(4, dtype=np.float32)
+    seed_i = np.empty(4, dtype=np.int32)
+    n_seeds = 0
+    reference, popped, expected = [], [], []
+    for candidate, d in enumerate(distances):
+        if n_seeds == seed_d.shape[0]:
+            seed_d, seed_i = _grow_seeds(seed_d, seed_i, n_seeds, n_seeds + 1)
+        n_seeds = _seed_push(seed_d, seed_i, n_seeds, d, np.int32(candidate))
+        heapq.heappush(reference, (float(d), candidate))
+        if candidate % 3 == 2:
+            popped.append((float(seed_d[0]), int(seed_i[0])))
+            n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
+            expected.append(heapq.heappop(reference))
+    while n_seeds > 0:
+        popped.append((float(seed_d[0]), int(seed_i[0])))
+        n_seeds = _seed_pop(seed_d, seed_i, n_seeds)
+        expected.append(heapq.heappop(reference))
+    assert seed_d.shape[0] >= 256
+    assert popped == expected
+
+
+@pytest.mark.parametrize("kwds", [{}, {"quantization": "sq8"}])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_searches_leave_visited_clear(kwds, parallel):
+    """Searches clear only what they marked (or everything, past the record's
+    capacity): the visited set is clear after every query, and answers do not
+    depend on what was searched before."""
+    from sklearn.datasets import make_blobs
+
+    from pynndescent import NNDescent
+    from pynndescent.search import MARKED_CAPACITY
+
+    X, _ = make_blobs(20000, 8, centers=20, random_state=0)
+    X = X.astype(np.float32)
+    Q = X[:100] + 0.05
+    index = NNDescent(X, n_neighbors=10, random_state=1,
+                      parallel_batch_queries=parallel, **kwds)
+    index.prepare()
+    first = index.query(Q, k=10, epsilon=0.1)
+    assert not index._visited.any()
+    n_sets = numba.get_num_threads() if parallel else 1
+    assert index._visited.shape[0] == n_sets * (X.shape[0] // 8 + 1)
+    # A wide search marks more vertices than the record holds.
+    wide = index.query(Q[:3], k=10, epsilon=3.0)
+    assert not index._visited.any()
+    exact = np.argsort(((X[None, :, :] - Q[:3, None, :]) ** 2).sum(-1), axis=1)[:, :10]
+    assert np.mean([len(np.intersect1d(a, b)) for a, b in zip(wide[0], exact)]) > 9.5
+    singles = np.vstack([index.query(q[None], k=10, epsilon=0.1)[0] for q in Q])
+    np.testing.assert_array_equal(singles, first[0])
+    np.testing.assert_array_equal(index.query(Q, k=10, epsilon=0.1)[0], first[0])
+    assert MARKED_CAPACITY < X.shape[0]
+
+
+@pytest.mark.parametrize(
+    "kwds",
+    [{"quantization": "sq8"}, {"quantization": "sq4"},
+     {"quantization": "sq8", "metric": "cosine"},
+     {"quantization": "sq8", "quantization_dims": 4},
+     {"quantization": "sq8", "metric": "dot"},
+     {"quantization": "sq4", "metric": "mips"}],
+)
+def test_parallel_quantized_batch_matches_serial(kwds):
+    from sklearn.datasets import make_blobs
+
+    from pynndescent import NNDescent
+
+    X, _ = make_blobs(6000, 12, centers=20, random_state=0)
+    X = X.astype(np.float32)
+    Q = X[:400] + 0.05
+    results = {}
+    for parallel in (False, True):
+        index = NNDescent(X, n_neighbors=10, random_state=1,
+                          parallel_batch_queries=parallel, **kwds)
+        results[parallel] = index.query(Q, k=10, epsilon=0.1)
+        assert not index._visited.any()
+    np.testing.assert_array_equal(results[True][0], results[False][0])
+    # The parallel build of the search may round differently (fastmath
+    # vectorises it differently on some CPUs), so distances may differ in the
+    # last bits.
+    np.testing.assert_allclose(results[True][1], results[False][1], rtol=1e-4, atol=1e-6)

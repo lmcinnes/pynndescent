@@ -2,7 +2,10 @@
 #
 # License: BSD 2 clause
 
-from warnings import warn
+from contextlib import contextmanager
+from warnings import catch_warnings, simplefilter, warn
+import inspect
+import numbers
 
 import numba
 import numpy as np
@@ -11,11 +14,11 @@ from sklearn.preprocessing import normalize
 from sklearn.base import BaseEstimator, TransformerMixin
 from scipy.sparse import (
     csr_array,
-    coo_array,
     isspmatrix_csr,
     vstack as sparse_vstack,
     issparse,
 )
+from scipy.sparse.csgraph import reverse_cuthill_mckee
 
 import heapq
 
@@ -24,11 +27,18 @@ import pynndescent.sparse_nndescent as sparse_nnd
 import pynndescent.distances as pynnd_dist
 
 from pynndescent.utils import (
+    _check_count,
     finish_query_alternative_hellinger,
     finish_query_no_correction,
     finish_query_sqrt,
     finish_query_alternative_cosine,
+    correct_sorted_sqrt,
+    correct_sorted_alternative_cosine,
+    correct_sorted_alternative_hellinger,
     l2_normalize_rows,
+    l2_normalize_rows_into,
+    rows_are_unit_norm,
+    leaf_tree_ranges,
     hash_uniform,
     int32_bits_as_float32,
     float32_bits_as_int32,
@@ -38,6 +48,7 @@ from pynndescent.utils import (
     deheap_sort,
     new_build_candidates,
     build_candidates_owner,
+    candidate_order,
     ts,
     simple_heap_push,
     checked_flagged_heap_push,
@@ -52,21 +63,52 @@ from pynndescent.utils import (
     initalize_heap_from_graph_indices_and_distances,
     sparse_initalize_heap_from_graph_indices,
     EMPTY_GRAPH,
+    CANDIDATE_CAP_MULTIPLIER,
 )
 
 from pynndescent.kernels import (
     KERNEL_ALT_DOT,
+    KERNEL_MIPS,
     KERNEL_PROXY_IP_QUERY,
     KERNEL_SQEUCLIDEAN,
     select_kernel,
     generate_graph_update_array_batched,
     four_distances,
+    _emit,
 )
 from pynndescent.hybrid_forest import make_hybrid_leaf_array
+from pynndescent.leader_init import make_leader_leaves, resolve_tree_init
+from pynndescent import leader_join
+from pynndescent.progressive_build import (
+    TREE_MULTIPLIER,
+    TREE_PROJECTION_MIN_DIMENSION,
+    leaf_order,
+    progressive_build_applies,
+    progressive_nn_descent,
+    project_for_trees,
+    sq8_build_codes,
+)
 from pynndescent.hub_tree import make_hub_search_tree
 from pynndescent.search_graph import build_search_graph, permute_graph, permute_rows
+from pynndescent.integer_dot import MAX_CODE_BYTES, aligned_padded_codes
+from pynndescent.quantized_search import (
+    SQ_MODES,
+    encode as sq_encode,
+    encode_float16,
+    fit_pca_projection,
+    fit_scalar_quantizer,
+    make_quantized_search_function,
+    project_rows,
+)
+from pynndescent.query_sample import (
+    merge_edge_rows,
+    query_induced_edges,
+    query_search_tree,
+)
 from pynndescent.search import (
+    _distance_bound,
     make_cached_search_function,
+    parallel_visited,
     deheap_sort_serial,
     deheap_sort_parallel,
 )
@@ -90,6 +132,19 @@ INT32_MAX = np.iinfo(np.int32).max - 1
 FLOAT32_EPS = np.finfo(np.float32).eps
 
 
+@contextmanager
+def _numba_threads(n_jobs):
+    if n_jobs in (None, -1):
+        yield
+        return
+    previous = numba.get_num_threads()
+    numba.set_num_threads(n_jobs)
+    try:
+        yield
+    finally:
+        numba.set_num_threads(previous)
+
+
 def _canonicalize_sparse_data(data):
     """Normalize CSR storage without changing the caller's arrays."""
     if not data.has_canonical_format or np.any(data.data == 0):
@@ -104,13 +159,116 @@ def is_c_contiguous(array_like):
     return flags is not None and flags["C_CONTIGUOUS"]
 
 
+_ALLOW_NAN_KWARG = (
+    "ensure_all_finite"
+    if "ensure_all_finite" in inspect.signature(check_array).parameters
+    else "force_all_finite"
+)
+
+
+def _check_array(array, allow_nan=False, **kwargs):
+    if allow_nan:
+        kwargs[_ALLOW_NAN_KWARG] = "allow-nan"
+    return check_array(array, **kwargs)
+
+
+def _compute_nan_column_means(data):
+    with catch_warnings():
+        simplefilter("ignore", RuntimeWarning)
+        col_means = np.nanmean(data, axis=0)
+    return np.where(np.isnan(col_means), np.float32(0.0), col_means).astype(
+        np.float32, copy=False
+    )
+
+
+def _nan_impute_with_means(data, col_means):
+    if not np.isnan(data).any():
+        return data
+    imputed = data.copy()
+    nan_rows, nan_cols = np.where(np.isnan(imputed))
+    imputed[nan_rows, nan_cols] = col_means[nan_cols]
+    return imputed
+
+
+def _nan_impute_column_means(data):
+    """Return a NaN-free copy with NaNs replaced by column means for trees."""
+    if not np.isnan(data).any():
+        return data
+    return _nan_impute_with_means(data, _compute_nan_column_means(data))
+
+
+def _default_transport_cost(dim):
+    """Cost 1 between different bins, as in ``sparse.dummy_ground_metric``."""
+    return 1.0 - np.eye(dim)
+
+
+_METRIC_ARRAY_PARAMS = {
+    "weighted_minkowski": (
+        "w",
+        1,
+        "Weight vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "wminkowski": (
+        "w",
+        1,
+        "Weight vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "standardised_euclidean": (
+        "sigma",
+        1,
+        "Sigma vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "seuclidean": (
+        "sigma",
+        1,
+        "Sigma vector",
+        lambda dim: np.ones(dim, dtype=np.float32),
+    ),
+    "mahalanobis": (
+        "vinv",
+        2,
+        "Inverse covariance matrix",
+        lambda dim: np.eye(dim, dtype=np.float32),
+    ),
+    "kantorovich": ("cost", 2, "Cost matrix", _default_transport_cost),
+    "wasserstein": ("cost", 2, "Cost matrix", _default_transport_cost),
+    "sinkhorn": ("cost", 2, "Cost matrix", _default_transport_cost),
+}
+
+
+def _resolve_dist_args(func, metric_kwds, n_leading_args, default_kwds=None):
+    """Resolve keyword arguments into positional trailing args."""
+    kwds = dict(metric_kwds) if metric_kwds else {}
+    if default_kwds:
+        for key, value in default_kwds.items():
+            kwds.setdefault(key, value)
+    if not kwds:
+        return ()
+
+    sig = inspect.signature(func)
+    if any(
+        param.kind
+        in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for param in sig.parameters.values()
+    ):
+        return tuple(kwds.values())
+
+    bound = sig.bind(*([None] * n_leading_args), **kwds)
+    bound.apply_defaults()
+    return tuple(bound.args[n_leading_args:])
+
+
 @numba.njit(parallel=True, cache=False, fastmath=True)
 def generate_leaf_updates(
     updates, n_updates_per_thread, leaf_block, current_graph, data, dist, n_threads
 ):
     """Generate leaf updates into pre-allocated arrays for parallel efficiency."""
     n_leaves = leaf_block.shape[0]
-    leaves_per_thread = (n_leaves // n_threads) + 1
+    # Ceiling division: the buffers hold block_size / n_threads full leaves.
+    leaves_per_thread = (n_leaves + n_threads - 1) // n_threads
     heap_distances = current_graph[1]
 
     # Reset update counts
@@ -135,13 +293,12 @@ def generate_leaf_updates(
                         break
 
                     d = dist(data[p], data[q])
-                    max_threshold = max(heap_distances[p, 0], heap_distances[q, 0])
-                    if d < max_threshold:
-                        if count < max_updates:
-                            updates[t, count, 0] = int32_bits_as_float32(p)
-                            updates[t, count, 1] = int32_bits_as_float32(q)
-                            updates[t, count, 2] = d
-                            count += 1
+                    # one-sided where only one heap can take it (see _emit)
+                    if count < max_updates:
+                        count = _emit(
+                            updates, t, count, p, q, d, heap_distances[p, 0],
+                            heap_distances,
+                        )
 
         n_updates_per_thread[t] = count
 
@@ -154,7 +311,51 @@ def generate_leaf_updates(
     parallel=True,
     fastmath=True,
 )
+def init_rp_tree_direct(data, dist, current_graph, leaf_array, tree_ranges):
+    """Leaf join writing straight into the heaps, one tree at a time.
+
+    ``tree_ranges`` comes from :func:`pynndescent.utils.leaf_tree_ranges`:
+    within a tree each point is in one leaf, so threads own whole leaves.
+    Each heap gets the pushes of the bucketed path in the same order, and the
+    ``d < threshold`` checks match the emit filter (which also skips NaNs).
+    """
+    indices = current_graph[0]
+    priorities = current_graph[1]
+    flags = current_graph[2]
+    max_leaf_size = leaf_array.shape[1]
+    for r in range(tree_ranges.shape[0]):
+        for leaf in numba.prange(tree_ranges[r, 0], tree_ranges[r, 1]):
+            for i in range(max_leaf_size):
+                p = leaf_array[leaf, i]
+                if p < 0:
+                    break
+                for j in range(i + 1, max_leaf_size):
+                    q = leaf_array[leaf, j]
+                    if q < 0:
+                        break
+                    d = dist(data[p], data[q])
+                    if d < priorities[p, 0]:
+                        checked_flagged_heap_push(
+                            priorities[p], indices[p], flags[p], d, q, np.uint8(1)
+                        )
+                    if d < priorities[q, 0]:
+                        checked_flagged_heap_push(
+                            priorities[q], indices[q], flags[q], d, p, np.uint8(1)
+                        )
+
+
+@numba.njit(
+    locals={"d": numba.float32, "p": numba.int32, "q": numba.int32},
+    cache=False,
+    parallel=True,
+    fastmath=True,
+)
 def init_rp_tree(data, dist, current_graph, leaf_array, n_threads=8):
+    tree_ranges = leaf_tree_ranges(leaf_array, current_graph[0].shape[0])
+    if tree_ranges.shape[0] > 0:
+        init_rp_tree_direct(data, dist, current_graph, leaf_array, tree_ranges)
+        return
+
     n_leaves = leaf_array.shape[0]
     block_size = n_threads * 64
     n_blocks = n_leaves // block_size
@@ -200,13 +401,14 @@ def init_rp_tree(data, dist, current_graph, leaf_array, n_threads=8):
     cache=False,
 )
 def init_random(n_neighbors, data, heap, dist, rng_state):
+    if data.shape[0] < 2:
+        return
     for i in range(data.shape[0]):
         if heap[0][i, 0] < 0.0:
             for j in range(n_neighbors - np.sum(heap[0][i] >= 0.0)):
                 idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
-                if data.shape[0] > 1:
-                    while idx == i:
-                        idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
+                while idx == i:
+                    idx = np.abs(tau_rand_int(rng_state)) % data.shape[0]
                 d = dist(data[idx], data[i])
                 checked_flagged_heap_push(
                     heap[1][i], heap[0][i], heap[2][i], d, idx, np.uint8(1)
@@ -233,43 +435,40 @@ def process_candidates(
     current_graph,
     new_candidate_neighbors,
     old_candidate_neighbors,
-    n_blocks,
     block_size,
     n_threads,
     update_array,
     n_updates_per_thread,
     sorted_updates,
     block_offsets,
+    order,
     kernel=0,
 ):
-    """Process candidate neighbors using array-based update generation.
+    """Join pivot blocks, then apply their updates to the full graph.
 
-    This is more efficient than the list-based approach because:
-    1. No dynamic memory allocation during parallel loops
-    2. Better cache locality with contiguous array storage
-    3. Each thread writes to its own section of the array
+    The batched kernels gather compact rows in the requested pivot order.
+    Generic metrics continue to consume contiguous blocks of reservoirs.
     """
     c = 0
     n_vertices = new_candidate_neighbors.shape[0]
-    for i in range(n_blocks + 1):
-        block_start = i * block_size
-        block_end = min(n_vertices, (i + 1) * block_size)
-
-        new_candidate_block = new_candidate_neighbors[block_start:block_end]
-        old_candidate_block = old_candidate_neighbors[block_start:block_end]
-
+    n_pivots = n_vertices if kernel == 0 else len(order)
+    for start in range(0, n_pivots, block_size):
+        end = start + block_size
         if kernel != 0:
             generate_graph_update_array_batched(
                 update_array,
                 n_updates_per_thread,
-                new_candidate_block,
-                old_candidate_block,
+                new_candidate_neighbors,
+                old_candidate_neighbors,
                 current_graph,
                 data,
                 kernel,
                 n_threads,
+                order[start:end],
             )
         else:
+            new_candidate_block = new_candidate_neighbors[start:end]
+            old_candidate_block = old_candidate_neighbors[start:end]
             generate_graph_update_array(
                 update_array,
                 n_updates_per_thread,
@@ -316,21 +515,18 @@ def nn_descent_internal(
     delta=0.001,
     verbose=False,
     kernel=0,
+    propagation_width=0,
+    leaf_array=None,
 ):
     n_vertices = data.shape[0]
     block_size = 16384
-    n_blocks = n_vertices // block_size
+    leaves = np.empty(0, dtype=np.int64)
+    if kernel != 0 and leaf_array is not None and leaf_array.shape[1] > 1:
+        leaves = leaf_order(leaf_array, n_vertices)
 
-    # Pre-allocate update arrays for efficiency
-    # Estimate max updates: each candidate pair can generate one update
-    max_updates_per_thread = (
-        int(
-            (max_candidates**2 + max_candidates * (max_candidates - 1) / 2)
-            * block_size
-            / n_threads
-        )
-        + 1024
-    )
+    # Each worker joins at most block_size // n_threads + 1 rows.
+    rows = min(block_size, n_vertices) // n_threads + 1
+    max_updates_per_thread = rows * (max_candidates * (3 * max_candidates - 1) // 2)
     update_array = np.empty((n_threads, max_updates_per_thread, 3), dtype=np.float32)
     n_updates_per_thread = np.zeros(n_threads, dtype=np.int32)
     # Each update is written to at most two destination blocks.
@@ -354,8 +550,9 @@ def nn_descent_internal(
     )
     active = np.ones(n_vertices, dtype=np.uint8)
     # Cross-block reverse edges, bucketed by owning thread (at most one per edge).
-    reverse_dst = np.empty(n_vertices * n_neighbors, dtype=np.int32)
-    reverse_src = np.empty(n_vertices * n_neighbors, dtype=np.int32)
+    degree = min(propagation_width or n_neighbors, n_neighbors)
+    reverse_dst = np.empty(n_vertices * degree, dtype=np.int32)
+    reverse_src = np.empty_like(reverse_dst)
     bucket_bounds = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
 
     for n in range(n_iters):
@@ -375,21 +572,28 @@ def nn_descent_internal(
             reverse_dst,
             reverse_src,
             bucket_bounds,
+            CANDIDATE_CAP_MULTIPLIER * max_candidates,
+            np.int64(n + 1) * np.int64(7919) + rng_state[0],
+            propagation_width,
         )
 
+        order = (
+            candidate_order(active, leaves, n)
+            if kernel != 0 else np.empty(0, dtype=np.int32)
+        )
         c = process_candidates(
             data,
             dist,
             current_graph,
             new_candidate_neighbors,
             old_candidate_neighbors,
-            n_blocks,
             block_size,
             n_threads,
             update_array,
             n_updates_per_thread,
             sorted_updates,
             block_offsets,
+            order,
             kernel,
         )
 
@@ -414,11 +618,12 @@ def nn_descent(
     low_memory=True,
     verbose=False,
     kernel=0,
+    propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
         init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
-        numba.get_num_threads(),
+        numba.get_num_threads(), propagation_width,
     )
 
 
@@ -426,7 +631,7 @@ def nn_descent(
 @numba.njit()
 def nn_descent_with_threads(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     if init_graph[0].shape[0] == 1:  # EMPTY_GRAPH
         current_graph = make_heap(data.shape[0], n_neighbors)
@@ -455,6 +660,8 @@ def nn_descent_with_threads(
         delta=delta,
         verbose=verbose,
         kernel=kernel,
+        propagation_width=propagation_width,
+        leaf_array=leaf_array,
     )
 
     return deheap_sort(current_graph[0], current_graph[1])
@@ -464,56 +671,86 @@ def nn_descent_with_threads(
 @numba.njit(cache=True)
 def nn_descent_squared_euclidean(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.squared_euclidean,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads,
+        kernel, n_threads, propagation_width,
     )
 
 
 @numba.njit(cache=True)
 def nn_descent_alternative_dot(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.alternative_dot,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads,
+        kernel, n_threads, propagation_width,
     )
 
 
 @numba.njit(cache=True)
 def nn_descent_proxy_inner_product(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates, pynnd_dist.proxy_inner_product,
         n_iters, delta, init_graph, rp_tree_init, leaf_array, low_memory, verbose,
-        kernel, n_threads,
+        kernel, n_threads, propagation_width,
     )
 
 
 @numba.njit(cache=True)
 def nn_descent_alternative_inner_product(
     data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+    rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width=0,
 ):
     return nn_descent_with_threads(
         data, n_neighbors, rng_state, max_candidates,
         pynnd_dist.alternative_inner_product, n_iters, delta, init_graph,
-        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads,
+        rp_tree_init, leaf_array, low_memory, verbose, kernel, n_threads, propagation_width,
     )
+
+
+# Leaf size of the hub search tree when search_tree_leaf_size is None.
+DEFAULT_SEARCH_TREE_LEAF_SIZE = 30
 
 
 def run_nn_descent(
     data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta, init_graph,
-    rp_tree_init, leaf_array, low_memory, verbose,
+    rp_tree_init, leaf_array, low_memory, verbose, progressive="auto", codes=None,
+    propagation_width=0, leaders=False,
 ):
+    """NN-descent with the fastest available kernels.
+
+    With ``progressive`` ("auto", True, "sq8" or False) and a fresh build from
+    leaves on dense float32 squared euclidean / alternative dot data, the
+    early phases run on 8-bit codes (see ``progressive_build``); "auto" does so
+    from ``progressive_build.MIN_DIMENSION`` features up.
+    """
     kernel = select_kernel(dist, data)
+    quantized = (
+        progressive is not False
+        and rp_tree_init
+        and init_graph[0].shape[0] == 1
+        and leaf_array is not None
+        and leaf_array.shape[1] > 1
+        and kernel in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
+        and (
+            (progressive in (True, "sq8") and data.shape[1] <= MAX_CODE_BYTES)
+            or progressive_build_applies(kernel, data)
+        )
+    )
+    if quantized or leaders:
+        return progressive_nn_descent(
+            data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
+            leaf_array, numba.get_num_threads(), verbose=verbose, codes=codes,
+            propagation_width=propagation_width, leaders=leaders, quantized=quantized,
+        )
     if kernel == KERNEL_SQEUCLIDEAN:
         cached_nn_descent = nn_descent_squared_euclidean
     elif kernel == KERNEL_ALT_DOT:
@@ -526,10 +763,12 @@ def run_nn_descent(
         return nn_descent(
             data, n_neighbors, rng_state, max_candidates, dist, n_iters, delta,
             init_graph, rp_tree_init, leaf_array, low_memory, verbose, kernel,
+            propagation_width,
         )
     return cached_nn_descent(
         data, n_neighbors, rng_state, max_candidates, n_iters, delta, init_graph,
         rp_tree_init, leaf_array, low_memory, verbose, kernel, numba.get_num_threads(),
+        propagation_width,
     )
 
 
@@ -541,12 +780,16 @@ def _prune_edge(prune_probability, seed, i, j, m):
 
 
 @numba.njit(parallel=True)
-def diversify(indices, distances, data, dist, rng_state, prune_probability=1.0):
+def diversify(
+    indices, distances, data, dist, rng_state, prune_probability=1.0, relax=1.0
+):
     """Relative-neighbourhood pruning of each row of a k-NN graph, in place.
 
     Each row is scanned in order of increasing distance; a candidate u is dropped
     if some already retained neighbour c (other than an exact duplicate of the
-    row's point) is closer to u than the row's point is, with probability
+    row's point) is closer to u than the row's point is -- by a factor
+    ``relax`` (``relax * dist(u, c) < dist(row, u)``, so ``relax > 1`` keeps
+    more of the longer edges, as in alpha-pruning) -- with probability
     ``prune_probability`` per such c. Retained neighbours keep their order and
     the row is padded with (-1, inf).
     """
@@ -563,7 +806,7 @@ def diversify(indices, distances, data, dist, rng_state, prune_probability=1.0):
             keep = True
             for m in range(n_retained):
                 if distances[i, m] > FLOAT32_EPS:
-                    if dist(data[u], data[indices[i, m]]) < d_iu:
+                    if relax * dist(data[u], data[indices[i, m]]) < d_iu:
                         if _prune_edge(prune_probability, seed, i, j, m):
                             keep = False
                             break
@@ -583,18 +826,22 @@ def diversify(indices, distances, data, dist, rng_state, prune_probability=1.0):
 # on-disk cache (its argument type differs between processes), so these fix the
 # distance at compile time; other distances compile diversify per process.
 @numba.njit(cache=True)
-def diversify_squared_euclidean(indices, distances, data, rng_state, prune_probability):
+def diversify_squared_euclidean(
+    indices, distances, data, rng_state, prune_probability, relax=1.0
+):
     return diversify(
         indices, distances, data, pynnd_dist.squared_euclidean, rng_state,
-        prune_probability,
+        prune_probability, relax,
     )
 
 
 @numba.njit(cache=True)
-def diversify_alternative_dot(indices, distances, data, rng_state, prune_probability):
+def diversify_alternative_dot(
+    indices, distances, data, rng_state, prune_probability, relax=1.0
+):
     return diversify(
         indices, distances, data, pynnd_dist.alternative_dot, rng_state,
-        prune_probability,
+        prune_probability, relax,
     )
 
 
@@ -782,12 +1029,15 @@ def compute_degrees_csr(graph_indptr, graph_indices):
 
 
 def resort_tree_indices(tree, tree_order):
-    """Given a new data indexing, resort the tree indices to match"""
+    """Given a new data indexing, resort the tree indices to match
+
+    ``tree_order[old]`` is the new index of old point ``old``.
+    """
     new_tree = FlatTree(
         tree.hyperplanes,
         tree.offsets,
         tree.children,
-        tree.indices[tree_order].astype(np.int32, order="C"),
+        np.asarray(tree_order)[tree.indices].astype(np.int32, order="C"),
         tree.leaf_size,
     )
     return new_tree
@@ -825,6 +1075,41 @@ def _quantize_int8_rows(data):
     return np.ascontiguousarray(scaled.astype(np.int8))
 
 
+def _mips_augment(data, max_norm):
+    """Append ``sqrt(max_norm**2 - |x|**2)`` to each row, so that all rows have
+    norm ``max_norm`` and, for a query padded with a zero, euclidean order is
+    inner-product order: ``|q' - x'|**2 = |q|**2 + max_norm**2 - 2 <q, x>``."""
+    data = np.asarray(data, dtype=np.float32)
+    squared_norms = np.einsum("ij,ij->i", data, data)
+    if squared_norms.size and squared_norms.max() > np.float32(max_norm) ** 2 * (
+        1.0 + 1e-5
+    ):
+        raise ValueError(
+            "With metric='mips' new data may not have a larger norm than the "
+            "data the index was built on; build a new index instead"
+        )
+    augmented = np.empty((data.shape[0], data.shape[1] + 1), dtype=np.float32)
+    augmented[:, :-1] = data
+    augmented[:, -1] = np.sqrt(
+        np.maximum(np.float32(max_norm) ** 2 - squared_norms, 0.0)
+    )
+    return augmented
+
+
+def _mips_pad_queries(query_data, n_features):
+    """Pad queries with a zero feature for a ``metric='mips'`` index; returns
+    the padded queries and their squared norms."""
+    query_data = np.asarray(query_data, dtype=np.float32)
+    if query_data.ndim != 2 or query_data.shape[1] != n_features:
+        raise ValueError(
+            "query_data must be a 2-D array with "
+            f"{n_features} features, got shape {query_data.shape}"
+        )
+    padded = np.zeros((query_data.shape[0], n_features + 1), dtype=np.float32)
+    padded[:, :-1] = query_data
+    return padded, np.einsum("ij,ij->i", query_data, query_data)
+
+
 def _int8_code_inv_norms(codes):
     """Return reciprocal L2 norms for rows of signed-int8 codes."""
     float_codes = codes.astype(np.float32)
@@ -855,6 +1140,7 @@ class NNDescent:
         include:
 
             * euclidean
+            * nan_euclidean
             * manhattan
             * chebyshev
             * minkowski
@@ -879,11 +1165,22 @@ class NNDescent:
             * yule
             * hellinger
             * wasserstein-1d
+            * mips
 
-        Metrics that take arguments (such as minkowski, mahalanobis etc.)
-        can have arguments passed via the metric_kwds dictionary. At this
-        time care must be taken and dictionary elements must be ordered
-        appropriately; this will hopefully be fixed in the future.
+        Pass metric arguments by name through ``metric_kwds``. For a custom
+        metric with variadic arguments, pass values in positional order.
+
+        ``mips`` (maximum inner product search, dense data only) finds the
+        points with the largest inner product with each query, without
+        normalizing the data. The index appends ``sqrt(M**2 - |x|**2)``, where
+        ``M`` is the largest norm in the data, to each point and queries are
+        padded with a zero, so that euclidean distance on the augmented data
+        orders points by inner product; the index is otherwise a euclidean
+        one. Query distances are negative inner products. As the augmented
+        distances share a large constant term, ``mips`` searches need much
+        smaller ``epsilon`` values than other metrics for the same recall
+        (typically 0.002 to 0.05 rather than the default 0.1, which can come
+        close to an exhaustive search).
 
     metric_kwds: dict (optional, default {})
         Arguments to pass on to the metric, such as the ``p`` value for
@@ -936,6 +1233,13 @@ class NNDescent:
         up to about 10% more edges than standard diversification, 3.0 up to
         about 25%).
 
+    diversify_alpha: float (optional, default=1.0)
+        Relaxation of the standard diversification for dense euclidean, cosine
+        and dot data: an edge to a neighbor is only pruned when a retained
+        neighbor is closer to it by a factor of ``diversify_alpha`` (as in
+        alpha-pruning). Values above 1.0 keep more long edges, giving a denser
+        but easier to navigate search graph.
+
     n_search_trees: int (optional, default=None)
         No longer has any effect; a single search tree is always used.
 
@@ -962,12 +1266,45 @@ class NNDescent:
               l2, cosine and dot metrics.
             * ``"int8"``: symmetric signed 8-bit codes with a per-row scale;
               cosine, direct_cosine and dot metrics on dense data.
+            * ``"sq8"`` / ``"sq4"``: per-feature affine codes of 8 or 4 bits
+              (two 4-bit codes per byte), searched with the float32 query
+              against the codes, with the best candidates reranked exactly in
+              the same compiled call; euclidean, cosine and dot metrics on dense
+              data. The fastest quantized search: ``candidate_width`` plays the
+              role of a search beam width.
 
         Quantization is applied when the index is prepared. The full precision
         data is kept for reranking, so it does not reduce memory use.
 
-    tree_init: bool (optional, default=True)
-        Whether to use random projection trees for initialization.
+    rerank_precision: string (optional, default="float32")
+        With ``"sq8"`` or ``"sq4"`` quantization, the precision of the data the
+        best candidates are reranked with. ``"float16"`` keeps an extra half
+        precision copy (2 bytes per feature) and reranks from it: half the
+        memory traffic for the reranking step, which dominates its cost, with
+        distances accurate to about three significant digits.
+
+    quantization_dims: int, float or None (optional, default=None)
+        With ``"sq8"`` or ``"sq4"`` quantization, search over codes of the data
+        projected onto its top principal components rather than over every
+        feature; candidates are still reranked with all features. An integer
+        is the number of components; a float in (0, 1) keeps the fewest
+        components that explain that fraction of the variance. Shorter codes
+        make each search step cheaper, at the cost of a less exact search
+        distance (so a larger ``candidate_width`` may be needed) and of
+        projecting each query. This pays off for high dimensional data whose
+        variance is concentrated in fewer directions (such as many text
+        embeddings); if more than two thirds of the features would be kept no
+        projection is used. None (the default) searches every feature.
+
+    tree_init: "auto", "leaders", True or False (optional, default="auto")
+        Use overlapping leaders for dense cosine or dot data, random projection
+        trees (True), or random initialization (False). "auto" chooses leaders
+        for at least one million rows on those metrics with default tree
+        settings. Otherwise it selects random projection trees. Leaders use
+        two levels of overlapping spherical partitions, independent of the
+        search tree. This can reduce build time at some cost in recall.
+        Supplying an initial graph or setting n_trees=0 disables both
+        partitioning methods.
 
     init_graph: np.ndarray (optional, default=None)
         2D array of indices of candidate neighbours of the shape
@@ -989,13 +1326,21 @@ class NNDescent:
         Whether to use a lower memory, but more computationally expensive
         approach to index construction.
 
+    propagation_width: int (optional, default=None)
+        Number of outgoing neighbours per point used to build candidate
+        lists on dense data. A smaller width than n_neighbors keeps the
+        full result heap but only its closest entries can propose forward
+        or reverse candidates. A larger width retains extra neighbours
+        during construction, then discards them after sorting. Both can
+        change build time and recall. None uses n_neighbors. Progressive
+        builds retain their extra SQ8 headroom before exact rescoring.
+
     max_candidates: int (optional, default=None)
-        Internally each "self-join" keeps a maximum number of candidates (
-        nearest neighbors and reverse nearest neighbors) to be considered.
-        This value controls this aspect of the algorithm. Larger values will
-        provide more accurate search results later, but potentially at
-        non-negligible computation cost in building the index. Don't tweak
-        this value unless you know what you're doing.
+        Limit on each of the new and old candidate lists after combining
+        forward and reverse neighbours. Defaults to the smaller of 60 and
+        the propagation width. Leader builds round widths 30 and 31 up to
+        32 slots, retaining the original occurrence cap. Set max_candidates
+        explicitly to hold the list capacity fixed.
 
     max_rptree_depth: int (optional, default=200)
         Maximum depth of random projection trees used for initializing NN-descent.
@@ -1027,6 +1372,34 @@ class NNDescent:
         Whether to prune out data not needed for searching the index. This will
         result in a significantly smaller index, particularly useful for saving,
         but will remove information that might otherwise be useful.
+
+    progressive_build: "auto", True, "sq8" or False (optional, default="auto")
+        Whether to build the graph progressively. The initial leaf join and the
+        first NN-descent iterations run on 8-bit scalar-quantized codes (scored
+        with integer dot products, several times faster than float32 on wide
+        data) with somewhat wider neighbour lists, which are then re-scored
+        exactly and refined with float32 NN-descent. The final graph has exact
+        distances and typically equal or better recall. It applies to dense
+        float32 data with euclidean, cosine or dot metrics and tree
+        initialisation; "auto" uses it from 512 features up, where it is
+        faster (around 25% at 784 features, 45% at 4096). It needs about half
+        the data's memory again during the build. The initialisation forest
+        then decides its splits on the same codes (see ``tree_codes``); with
+        ``tree_codes=False``, from 1024 features up it is instead built on a
+        128-dimensional random projection of the data, with 1.5 times as many
+        trees. ``True`` and ``"sq8"`` enable progressive construction even for
+        shorter vectors. ``False`` keeps the original build throughout.
+
+    tree_codes: "auto", True or False (optional, default="auto")
+        Whether to decide the sides of the initialisation forest's splits on
+        8-bit scalar-quantized (SQ8) codes of the data. Splits are still chosen
+        on the float32 data, but every point's side is computed with an integer
+        dot product, reading a quarter of the bytes. It applies to dense
+        float32 data with euclidean, cosine or dot metrics; "auto" uses it
+        whenever the build is progressive (see ``progressive_build``), which
+        reuses the same codes, so encoding costs nothing extra. When used, the
+        forest is built on the full-dimensional codes rather than a random
+        projection.
 
     parallel_batch_queries: bool (optional, default=False)
         Whether to use parallelism of batched queries. This can be useful for large
@@ -1064,11 +1437,12 @@ class NNDescent:
         diversify_prob=1.0,
         diversify_method="standard",
         degree_prune_aggressiveness=1.0,
+        diversify_alpha=1.0,
         n_search_trees=None,
         search_tree_leaf_size=None,
         max_search_tree_depth=None,
         quantization=None,
-        tree_init=True,
+        tree_init="auto",
         init_graph=None,
         init_dist=None,
         random_state=None,
@@ -1084,10 +1458,20 @@ class NNDescent:
         bit_metric=False,
         angular_trees=False,
         search_tree_leaf_budget=1,
+        rerank_precision="float32",
+        quantization_dims=None,
+        progressive_build="auto",
+        tree_codes="auto",
+        propagation_width=None,
     ):
 
-        if n_neighbors < 1:
-            raise ValueError(f"n_neighbors must be at least 1, got {n_neighbors}")
+        n_neighbors = _check_count("n_neighbors", n_neighbors)
+        if max_candidates is not None:
+            max_candidates = _check_count("max_candidates", max_candidates)
+        if leaf_size is not None:
+            leaf_size = _check_count("leaf_size", leaf_size)
+        if search_tree_leaf_size is not None:
+            search_tree_leaf_size = _check_count("search_tree_leaf_size", search_tree_leaf_size)
 
         # Decided on the input as given, before check_array may copy or convert it.
         if getattr(data, "dtype", None) == np.float32 and (
@@ -1105,9 +1489,52 @@ class NNDescent:
             data = check_array(data, dtype=np.uint8, order="C")
             self._input_dtype = np.uint8
         else:
-            data = check_array(data, dtype=np.float32, accept_sparse="csr", order="C")
+            data = _check_array(
+                data,
+                allow_nan=(metric == "nan_euclidean"),
+                dtype=np.float32,
+                accept_sparse="csr",
+                order="C",
+            )
             self._input_dtype = np.float32
+        if metric == "nan_euclidean" and issparse(data):
+            raise ValueError(
+                "metric='nan_euclidean' is only supported for dense data"
+            )
 
+        if init_graph is not None:
+            init_graph = np.asarray(init_graph)
+            if init_graph.ndim != 2 or init_graph.shape[0] != data.shape[0]:
+                raise ValueError("Init graph size does not match dataset size!")
+            if not np.issubdtype(init_graph.dtype, np.integer):
+                raise ValueError("init_graph must contain integer indices")
+            if init_graph.size and (
+                init_graph.min() < -1 or init_graph.max() >= data.shape[0]
+            ):
+                raise ValueError("init_graph indices must be -1 or valid data row indices")
+            if init_dist is not None:
+                init_dist = np.asarray(init_dist)
+                if init_graph.shape != init_dist.shape:
+                    raise ValueError(
+                        "The shapes of init graph and init distances do not match!"
+                    )
+
+        if propagation_width is not None:
+            if (
+                isinstance(propagation_width, (bool, np.bool_))
+                or not isinstance(propagation_width, (int, np.integer))
+                or propagation_width < 1
+                or propagation_width >= data.shape[0]
+            ):
+                raise ValueError("propagation_width must be a positive integer below n_samples")
+            if issparse(data):
+                raise ValueError("propagation_width is only supported for dense data")
+        self.propagation_width = propagation_width
+
+        self.tree_init = resolve_tree_init(
+            tree_init, data, metric, n_trees, leaf_size, max_rptree_depth,
+            tree_codes, init_graph, issparse(data),
+        )
         if n_trees is None:
             n_trees = max(3, min(12, int(round(2.0 * np.log10(data.shape[0])))))
         if n_iters is None:
@@ -1125,6 +1552,9 @@ class NNDescent:
         self.diversify_prob = diversify_prob
         self.diversify_method = diversify_method
         self.degree_prune_aggressiveness = degree_prune_aggressiveness
+        if diversify_alpha < 1.0:
+            raise ValueError("diversify_alpha must be at least 1")
+        self.diversify_alpha = diversify_alpha
         if n_search_trees is not None:
             warn(
                 "n_search_trees no longer has any effect and will be removed in "
@@ -1140,6 +1570,39 @@ class NNDescent:
         self.max_rptree_depth = max_rptree_depth
         self.max_candidates = max_candidates
         self.quantization = quantization
+        if rerank_precision not in ("float32", "float16"):
+            raise ValueError(
+                f"rerank_precision must be 'float32' or 'float16', got {rerank_precision!r}"
+            )
+        if rerank_precision == "float16" and quantization not in SQ_MODES:
+            raise ValueError("rerank_precision='float16' requires sq8 or sq4 quantization")
+        self.rerank_precision = rerank_precision
+        if quantization_dims is not None:
+            if quantization not in SQ_MODES:
+                raise ValueError("quantization_dims requires sq8 or sq4 quantization")
+            if isinstance(quantization_dims, (bool, np.bool_)) or not (
+                (isinstance(quantization_dims, numbers.Integral) and quantization_dims >= 1)
+                or (
+                    isinstance(quantization_dims, numbers.Real)
+                    and not isinstance(quantization_dims, numbers.Integral)
+                    and 0.0 < quantization_dims < 1.0
+                )
+            ):
+                raise ValueError(
+                    "quantization_dims must be a positive integer or a fraction of "
+                    f"variance in (0, 1), got {quantization_dims!r}"
+                )
+        self.quantization_dims = quantization_dims
+        if progressive_build not in ("auto", True, "sq8", False):
+            raise ValueError(
+                f"progressive_build must be 'auto', True, 'sq8' or False, got {progressive_build!r}"
+            )
+        self.progressive_build = progressive_build
+        if tree_codes not in ("auto", True, False):
+            raise ValueError(
+                f"tree_codes must be 'auto', True or False, got {tree_codes!r}"
+            )
+        self.tree_codes = tree_codes
         self.low_memory = low_memory
         self.n_iters = n_iters
         self.delta = delta
@@ -1154,14 +1617,6 @@ class NNDescent:
 
         self._raw_data = data
 
-        if not tree_init or n_trees == 0 or init_graph is not None:
-            self.tree_init = False
-        else:
-            self.tree_init = True
-
-        metric_kwds = metric_kwds or {}
-        self._dist_args = tuple(metric_kwds.values())
-
         self.random_state = random_state
 
         current_random_state = check_random_state(self.random_state)
@@ -1174,7 +1629,10 @@ class NNDescent:
             metric == "cosine" and not issparse(data)
         )
 
-        self._set_distance_func()
+        self._is_proxy_distance = False
+        self._is_sparse = isspmatrix_csr(data) or isinstance(data, csr_array)
+        if not self._is_sparse:
+            self._set_distance_func()
 
         if metric in (
             "cosine",
@@ -1204,7 +1662,22 @@ class NNDescent:
                 self._bit_trees = False
 
         if self._normalized_data:
-            data = normalize(data, norm="l2", copy=copy_on_normalize)
+            if issparse(data):
+                data = normalize(data, norm="l2", copy=copy_on_normalize)
+            elif not rows_are_unit_norm(data):
+                # Parallel; sklearn's normalize is single threaded (4s vs 0.2s
+                # for 8GB). Already unit-norm data skips this, and the copy.
+                out = np.empty_like(data) if copy_on_normalize else data
+                data = l2_normalize_rows_into(data, out)
+            self._raw_data = data
+
+        self._mips_max_norm = None
+        if metric == "mips":
+            if issparse(data):
+                raise ValueError("metric='mips' is only supported for dense data")
+            max_norm = np.sqrt(np.einsum("ij,ij->i", data, data).max(initial=0.0))
+            self._mips_max_norm = np.float32(max_norm)
+            data = _mips_augment(data, self._mips_max_norm)
             self._raw_data = data
 
         self.rng_state = current_random_state.randint(INT32_MIN, INT32_MAX, 3).astype(
@@ -1217,14 +1690,18 @@ class NNDescent:
         for i in range(10):
             _ = tau_rand_int(self.search_rng_state)
 
-        # Set threading constraints (the forest build is numba-parallel too)
-        self._original_num_threads = numba.get_num_threads()
-        if self.n_jobs != -1 and self.n_jobs is not None:
-            numba.set_num_threads(self.n_jobs)
+        with _numba_threads(self.n_jobs):
+            self._build_neighbor_graph(init_graph, init_dist, current_random_state)
 
+    def _build_neighbor_graph(self, init_graph, init_dist, current_random_state):
+        data = self._raw_data
+        n_trees, n_iters, verbose = self.n_trees, self.n_iters, self.verbose
         if self.tree_init:
             if verbose:
-                print(ts(), "Building RP forest with", str(n_trees), "trees")
+                if self.tree_init == "leaders":
+                    print(ts(), "Building overlapping leader partitions")
+                else:
+                    print(ts(), "Building RP forest with", str(n_trees), "trees")
             leaf_array = self._build_init_forest(
                 data, n_trees, self.rng_state, current_random_state
             )
@@ -1232,28 +1709,21 @@ class NNDescent:
             self._rp_forest = None
             leaf_array = np.array([[-1]])
 
-        if self.max_candidates is None:
-            effective_max_candidates = min(60, self.n_neighbors)
-        else:
-            effective_max_candidates = self.max_candidates
-
         if isspmatrix_csr(self._raw_data) or isinstance(self._raw_data, csr_array):
 
             self._is_sparse = True
+            effective_max_candidates = self.max_candidates
+            if effective_max_candidates is None:
+                effective_max_candidates = min(60, self.n_neighbors)
 
             if not self._raw_data.has_sorted_indices:
                 self._raw_data.sort_indices()
 
-            if metric in sparse.sparse_need_n_features:
-                metric_kwds["n_features"] = self._raw_data.shape[1]
-            self._dist_args = tuple(metric_kwds.values())
             self._set_sparse_distance_func()
 
             if init_graph is None:
                 _init_graph = EMPTY_GRAPH
             else:
-                if init_graph.shape[0] != self._raw_data.shape[0]:
-                    raise ValueError("Init graph size does not match dataset size!")
                 _init_graph = make_heap(init_graph.shape[0], self.n_neighbors)
                 _init_graph = sparse_initalize_heap_from_graph_indices(
                     _init_graph,
@@ -1291,16 +1761,10 @@ class NNDescent:
             if init_graph is None:
                 _init_graph = EMPTY_GRAPH
             else:
-                if init_graph.shape[0] != self._raw_data.shape[0]:
-                    raise ValueError("Init graph size does not match dataset size!")
-                _init_graph = make_heap(init_graph.shape[0], self.n_neighbors)
+                _init_graph = make_heap(init_graph.shape[0], self._build_width)
                 if init_dist is None:
                     _init_graph = initalize_heap_from_graph_indices(
                         _init_graph, init_graph, data, self._distance_func
-                    )
-                elif init_graph.shape != init_dist.shape:
-                    raise ValueError(
-                        "The shapes of init graph and init distances do not match!"
                     )
                 else:
                     _init_graph = initalize_heap_from_graph_indices_and_distances(
@@ -1310,20 +1774,9 @@ class NNDescent:
             if verbose:
                 print(ts(), "NN descent for", str(n_iters), "iterations")
 
-            self._neighbor_graph = run_nn_descent(
-                self._raw_data,
-                self.n_neighbors,
-                self.rng_state,
-                effective_max_candidates,
-                self._distance_func,
-                self.n_iters,
-                self.delta,
-                low_memory=self.low_memory,
-                rp_tree_init=True,
-                init_graph=_init_graph,
-                leaf_array=leaf_array,
-                verbose=verbose,
-            )
+            self._neighbor_graph = self._build_dense_graph(_init_graph, leaf_array, True)
+            if hasattr(self, "_tree_codes"):
+                del self._tree_codes
 
         if np.any(self._neighbor_graph[0][:, :-1] < 0):
             warn(
@@ -1332,10 +1785,54 @@ class NNDescent:
                 " different parameters."
             )
 
-        numba.set_num_threads(self._original_num_threads)
+    @property
+    def _build_width(self):
+        return max(self.n_neighbors, int(self.propagation_width or 0))
+
+    def _build_dense_graph(self, init_graph, leaf_array, rp_tree_init):
+        width = self._build_width
+        limit = int(self.propagation_width or self.n_neighbors)
+        max_candidates = self.max_candidates
+        leaders = self.tree_init == "leaders" and rp_tree_init
+        if max_candidates is None:
+            max_candidates = min(60, limit)
+            if leaders and 30 <= limit <= 32:
+                # Use the entire 128-byte row. The occurrence cap still
+                # follows the requested propagation width.
+                max_candidates = 32
+        graph = run_nn_descent(
+            self._raw_data,
+            width,
+            self.rng_state,
+            max_candidates,
+            self._distance_func,
+            self.n_iters,
+            self.delta,
+            low_memory=self.low_memory,
+            rp_tree_init=rp_tree_init,
+            init_graph=init_graph,
+            leaf_array=leaf_array,
+            verbose=self.verbose,
+            progressive=self.progressive_build,
+            codes=getattr(self, "_tree_codes", None),
+            propagation_width=limit if limit < width else 0,
+            leaders=leaders,
+        )
+        if width == self.n_neighbors:
+            return graph
+        # Release the wider buffers before preparing the search graph.
+        return tuple(a[:, : self.n_neighbors].copy() for a in graph)
 
     def _build_init_forest(self, data, n_trees, rng_state, random_state):
-        """Build the NN-descent initialisation forest and return its leaf array."""
+        """Build the selected NN-descent partitions and return their leaves."""
+        if self.tree_init == "leaders":
+            seed = (
+                int(self.random_state)
+                if isinstance(self.random_state, numbers.Integral)
+                else int(random_state.randint(0, 2**31))
+            )
+            self._rp_forest = make_leader_leaves(data, seed)
+            return self._rp_forest
         if self._bit_trees:
             self._rp_forest = make_forest(
                 data,
@@ -1361,20 +1858,81 @@ class NNDescent:
             if self.leaf_size is not None
             else max(60, min(256, 5 * int(self.n_neighbors)))
         )
+        seed = int(random_state.randint(0, 2**62, dtype=np.int64))
+
+        tree_data = (
+            _nan_impute_column_means(data)
+            if self.metric == "nan_euclidean" and isinstance(data, np.ndarray)
+            else data
+        )
+        codes = None
+        if self._use_tree_codes(data):
+            # Sides on SQ8 codes of the full data; a progressive build reuses
+            # the codes (see run_nn_descent).
+            codes = sq8_build_codes(data)
+            self._tree_codes = codes
+        elif self._projected_trees(data):
+            # Build the forest on a random projection (see
+            # progressive_build.project_for_trees), with more trees to make
+            # up for the slightly less accurate leaves.
+            tree_data = project_for_trees(
+                tree_data, seed ^ 0x5DEECE66D, numba.get_num_threads()
+            )
+            n_trees = int(np.ceil(TREE_MULTIPLIER * n_trees))
         leaf_array = make_hybrid_leaf_array(
-            data,
+            tree_data,
             n_trees,
             forest_leaf_size,
-            int(random_state.randint(0, 2**62, dtype=np.int64)),
+            seed,
             angular=self._angular_trees,
             max_depth=self.max_rptree_depth,
+            codes=codes,
         )
+        del tree_data
         # Only the leaves are kept; prepare() checks for a construction forest
         # before building its graph-informed search tree.
         self._rp_forest = leaf_array
         return leaf_array
 
+    def _use_tree_codes(self, data):
+        """Whether to decide the initialisation forest's sides on SQ8 codes."""
+        mode = getattr(self, "tree_codes", False)
+        if mode is False or (
+            mode == "auto" and getattr(self, "progressive_build", "auto") is False
+        ):
+            return False
+        if not (
+            isinstance(data, np.ndarray)
+            and data.ndim == 2
+            and data.dtype == np.float32
+            and data.shape[1] <= MAX_CODE_BYTES
+            and select_kernel(self._distance_func, data)
+            in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
+        ):
+            return False
+        if mode is True:
+            return True
+        # "auto": only alongside a progressive build, which reuses the codes;
+        # on their own, encoding costs about what the faster forest saves.
+        progressive = getattr(self, "progressive_build", "auto")
+        kernel = select_kernel(self._distance_func, data)
+        return progressive in (True, "sq8") or progressive_build_applies(kernel, data)
+
+    def _projected_trees(self, data):
+        """Whether to build the initialisation forest on a random projection:
+        wide dense float32 data with a euclidean or angular metric, unless
+        ``progressive_build=False`` (which keeps the original build)."""
+        return (
+            getattr(self, "progressive_build", "auto") is not False
+            and isinstance(data, np.ndarray)
+            and data.ndim == 2
+            and data.shape[1] >= TREE_PROJECTION_MIN_DIMENSION
+            and select_kernel(self._distance_func, data)
+            in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
+        )
+
     def _set_sparse_distance_func(self):
+        self._is_proxy_distance = False
         metric = self.metric
         if metric in sparse.sparse_named_distances:
             if metric in sparse.sparse_fast_distance_alternatives:
@@ -1390,6 +1948,11 @@ class NNDescent:
             _distance_func = metric
         else:
             raise ValueError("Metric {} not supported for sparse data".format(metric))
+
+        metric_kwds = self.metric_kwds
+        if metric in sparse.sparse_need_n_features:
+            metric_kwds = {**(metric_kwds or {}), "n_features": self._raw_data.shape[1]}
+        self._dist_args = _resolve_dist_args(_distance_func, metric_kwds, 4)
 
         # Create a partial function for distances with arguments
         if len(self._dist_args) > 0:
@@ -1419,6 +1982,10 @@ class NNDescent:
             self._true_distance_func = pynnd_dist.proxy_distances[self.metric][
                 "true_dist"
             ]
+        elif self.metric == "mips":
+            # A euclidean index on the augmented data (see _mips_augment);
+            # query() turns its squared distances into inner products.
+            _distance_func = pynnd_dist.squared_euclidean
         elif self.metric in pynnd_dist.named_distances:
             if self.metric in pynnd_dist.fast_distance_alternatives:
                 _distance_func = pynnd_dist.fast_distance_alternatives[self.metric][
@@ -1433,6 +2000,28 @@ class NNDescent:
                 _distance_func = pynnd_dist.alternative_dot
         else:
             raise ValueError("Metric is neither callable, " + "nor a recognised string")
+
+        kwds = dict(self.metric_kwds) if self.metric_kwds else {}
+        default_kwds = None
+        if self.metric in _METRIC_ARRAY_PARAMS:
+            param_name, ndim, label, default_fn = _METRIC_ARRAY_PARAMS[self.metric]
+            expected_shape = (self.dim,) * ndim
+            if param_name in kwds:
+                arr = kwds[param_name]
+                if not isinstance(arr, np.ndarray):
+                    arr = np.asarray(arr, dtype=np.float32)
+                if arr.shape != expected_shape:
+                    raise ValueError(
+                        f"{label} {param_name} must have shape {expected_shape}, "
+                        f"got {arr.shape}"
+                    )
+                kwds[param_name] = arr
+            else:
+                default_kwds = {param_name: default_fn(self.dim)}
+
+        self._dist_args = _resolve_dist_args(
+            _distance_func, kwds, 2, default_kwds=default_kwds
+        )
 
         # Create a partial function for distances with arguments
         if len(self._dist_args) > 0:
@@ -1463,6 +2052,8 @@ class NNDescent:
         result.pop("_query_finisher_fn", None)
         result.pop("_query_ones", None)
         result.pop("_fast_plan", None)
+        result.pop("_sq_plan", None)
+        result.pop("_sq_workspace", None)
         if "_query_workspace" in result:
             del result["_query_workspace"]
         result["_search_forest"] = tuple(
@@ -1471,12 +2062,46 @@ class NNDescent:
         return result
 
     def __setstate__(self, d):
+        # Provide defaults for attributes added in newer versions so older
+        # pickled indexes remain loadable.
+        d.setdefault("_mips_max_norm", None)
+        d.setdefault("parallel_batch_queries", False)
+        d.setdefault("quantization", None)
+        d.setdefault("diversify_method", "standard")
+        d.setdefault("degree_prune_aggressiveness", 1.0)
+        d.setdefault("diversify_alpha", 1.0)
+        d.setdefault("search_tree_leaf_size", None)
+        d.setdefault("search_tree_leaf_budget", 1)
+        d.setdefault("max_search_tree_depth", None)
+        d.setdefault("max_rptree_depth", 200)
+        d.setdefault("rerank_precision", "float32")
+        d.setdefault("quantization_dims", None)
+        d.setdefault("progressive_build", "auto")
+        d.setdefault("propagation_width", None)
+        d.setdefault("angular_trees", False)
+        d.setdefault("bit_metric", False)
+        d.setdefault("_is_proxy_distance", False)
+        d.setdefault("_distance_correction", None)
+        d.setdefault("_dist_args", ())
+        d.setdefault("_min_distance", np.float32(0.0))
+        metric = d.get("metric")
+        if metric == "nan_euclidean" and "_nan_col_means" not in d:
+            d["_nan_col_means"] = _compute_nan_column_means(d["_raw_data"])
+        is_bit = metric in ("bit_hamming", "bit_jaccard") or (
+            callable(metric) and d["bit_metric"]
+        )
+        d.setdefault("_bit_trees", is_bit)
+        d.setdefault("_input_dtype", np.uint8 if d["_bit_trees"] else np.float32)
+        if "rng_state" in d:
+            d.setdefault("search_rng_state", d["rng_state"].copy())
+        if "_vertex_order" in d:
+            d["_vertex_order"] = np.ascontiguousarray(d["_vertex_order"], dtype=np.int32)
         self.__dict__ = d
-        self._set_distance_func()
         if self._is_sparse:
-            # _set_distance_func only knows the dense distances
             self._set_sparse_distance_func()
-        if self.quantization is not None:
+        else:
+            self._set_distance_func()
+        if self.quantization is not None and self.quantization not in SQ_MODES:
             # _set_distance_func resets the proxy state that prepare() set up
             self._is_proxy_distance = True
             self._true_distance_func = self._distance_func
@@ -1489,17 +2114,17 @@ class NNDescent:
             self._init_search_function()
 
     def _init_search_graph(self):
+        with _numba_threads(self.n_jobs):
+            self._build_search_graph()
 
-        # Set threading constraints
-        self._original_num_threads = numba.get_num_threads()
-        if self.n_jobs != -1 and self.n_jobs is not None:
-            numba.set_num_threads(self.n_jobs)
-
+    def _build_search_graph(self):
         # Determine search tree parameters (use dedicated params or fall back to init params)
+        # Independent of the construction leaf_size: VIBE sweeps show search
+        # QPS flat for 24..48 point leaves and falling beyond (-4% at 96).
         search_leaf_size = (
             self.search_tree_leaf_size
             if self.search_tree_leaf_size is not None
-            else (self.leaf_size if self.leaf_size is not None else 30)
+            else DEFAULT_SEARCH_TREE_LEAF_SIZE
         )
         search_tree_depth = (
             self.max_search_tree_depth
@@ -1507,13 +2132,54 @@ class NNDescent:
             else self.max_rptree_depth
         )
 
+        if self.metric == "nan_euclidean" and not self._is_sparse:
+            self._nan_col_means = _compute_nan_column_means(self._raw_data)
+
+        query_sample = getattr(self, "_query_sample", None)
+        query_tree = False
+        if (
+            query_sample is not None
+            and self.tree_init
+            and self._query_tree_leaf_size
+            and not hasattr(self, "_search_forest")
+        ):
+            if self.verbose:
+                print(ts(), "Building search tree over the query sample")
+            tree_query_sample = (
+                _nan_impute_with_means(query_sample, self._nan_col_means)
+                if self.metric == "nan_euclidean"
+                else query_sample
+            )
+            self._search_forest = [
+                query_search_tree(
+                    tree_query_sample,
+                    self._query_neighbors,
+                    self._raw_data.shape[0],
+                    self._query_tree_leaf_size,
+                    self._query_tree_entries,
+                    self._query_tree_ranks,
+                    self._angular_trees,
+                    self.rng_state,
+                    check_random_state(self.random_state),
+                    self.n_jobs,
+                )
+            ]
+            query_tree = True
+            if hasattr(self, "_rp_forest"):
+                del self._rp_forest
+
         if not hasattr(self, "_search_forest"):
             if self._rp_forest is None:
                 if self.tree_init:
                     # We don't have a forest, so make a small search forest
                     current_random_state = check_random_state(self.random_state)
+                    tree_data = (
+                        _nan_impute_column_means(self._raw_data)
+                        if self.metric == "nan_euclidean"
+                        else self._raw_data
+                    )
                     rp_forest = make_forest(
-                        self._raw_data,
+                        tree_data,
                         self.n_neighbors,
                         1,
                         search_leaf_size,
@@ -1539,6 +2205,8 @@ class NNDescent:
                 if self.quantization == "binary" and hasattr(self, "_quantized_data"):
                     tree_data = self._quantized_data
                     self._bit_trees = True
+                elif self.metric == "nan_euclidean":
+                    tree_data = _nan_impute_column_means(self._raw_data)
                 else:
                     tree_data = self._raw_data
                 del self._rp_forest
@@ -1609,13 +2277,18 @@ class NNDescent:
                     rows = self._neighbor_graph[0].copy()
                     dists = self._neighbor_graph[1].copy()
                 kernel = select_kernel(self._distance_func, self._raw_data)
+                # Both distances behave like squared distances, so an alpha
+                # relaxation of the (unsquared) distance is alpha**2 here.
+                relax = np.float32(getattr(self, "diversify_alpha", 1.0)) ** 2
                 if kernel == KERNEL_SQEUCLIDEAN:
                     diversified_rows, diversified_data = diversify_squared_euclidean(
-                        rows, dists, self._raw_data, self.rng_state, self.diversify_prob
+                        rows, dists, self._raw_data, self.rng_state, self.diversify_prob,
+                        relax,
                     )
                 elif kernel == KERNEL_ALT_DOT:
                     diversified_rows, diversified_data = diversify_alternative_dot(
-                        rows, dists, self._raw_data, self.rng_state, self.diversify_prob
+                        rows, dists, self._raw_data, self.rng_state, self.diversify_prob,
+                        relax,
                     )
                 elif self._distance_func is pynnd_dist.proxy_inner_product:
                     diversified_rows, diversified_data = diversify_proxy_inner_product(
@@ -1638,6 +2311,24 @@ class NNDescent:
                         self.diversify_prob,
                     )
 
+        if query_sample is not None and self._query_edges > 0:
+            if self.verbose:
+                print(ts(), "Adding query-induced edges")
+            extra_indices, extra_distances = query_induced_edges(
+                self._raw_data,
+                self._distance_func,
+                self._query_neighbors,
+                self._query_edge_candidates,
+                self._query_edges,
+                self._query_edge_pivots,
+            )
+            diversified_rows, diversified_data = merge_edge_rows(
+                np.ascontiguousarray(diversified_rows, dtype=np.int32),
+                np.ascontiguousarray(diversified_data, dtype=np.float32),
+                extra_indices,
+                extra_distances,
+            )
+
         # Preserve any distance 0 points
         diversified_data[diversified_data == 0.0] = FLOAT32_EPS
 
@@ -1648,6 +2339,21 @@ class NNDescent:
         graph_indptr, graph_indices, self._min_distance = build_search_graph(
             diversified_rows, diversified_data, max_degree
         )
+
+        if query_sample is not None:
+            if (
+                self._query_pca
+                and self.quantization in SQ_MODES
+                and getattr(self, "quantization_dims", None) is not None
+            ):
+                # Kept (a sample of it) until the quantization projection is fitted
+                rng = np.random.default_rng(int(self.rng_state[0]) & 0x7FFFFFFF)
+                rows = np.arange(query_sample.shape[0])
+                if rows.shape[0] > 100_000:
+                    rows = np.sort(rng.choice(rows.shape[0], 100_000, replace=False))
+                self._query_pca_sample = query_sample[rows]
+            del self._query_sample, self._query_neighbors
+            self._query_sample_used = True
 
         if self.verbose:
             print(
@@ -1662,12 +2368,27 @@ class NNDescent:
             (self._raw_data.shape[0] // 8) + 1, dtype=np.uint8, order="C"
         )
 
-        # reorder according to the search tree leaf order
+        # reorder: vertices are numbered so that graph neighbours get nearby indices
+        # (reverse Cuthill-McKee on the search graph), so the rows a search touches
+        # when it expands a vertex sit close together in memory. The rp-tree leaf
+        # order (``_vertex_order_method = "tree"``) is kept as an alternative.
         if self.verbose:
-            print(ts(), "Resorting data and graph based on tree order")
+            print(ts(), "Resorting data and graph")
 
         if self.tree_init:
             self._vertex_order = self._search_forest[0].indices
+            # A query search tree's leaves need not list every point once, so its
+            # order cannot be the vertex order.
+            if getattr(self, "_vertex_order_method", "rcm") == "rcm" or query_tree:
+                graph = csr_array(
+                    (
+                        np.ones(graph_indices.shape[0], dtype=np.uint8),
+                        graph_indices,
+                        graph_indptr,
+                    ),
+                    shape=(self._raw_data.shape[0], self._raw_data.shape[0]),
+                )
+                self._vertex_order = reverse_cuthill_mckee(graph, symmetric_mode=False)
             graph_indptr, graph_indices = permute_graph(
                 graph_indptr, graph_indices, self._vertex_order
             )
@@ -1691,7 +2412,9 @@ class NNDescent:
                 for tree in self._search_forest[:1]
             )
         else:
-            self._vertex_order = np.arange(self._raw_data.shape[0])
+            self._vertex_order = np.arange(self._raw_data.shape[0], dtype=np.int32)
+        # Query results are mapped through _vertex_order: keep them int32
+        self._vertex_order = np.ascontiguousarray(self._vertex_order, dtype=np.int32)
 
         n_vertices = self._raw_data.shape[0]
         self._search_graph = csr_array(
@@ -1710,8 +2433,6 @@ class NNDescent:
             if hasattr(self, "_rp_forest"):
                 del self._rp_forest
             del self._neighbor_graph
-
-        numba.set_num_threads(self._original_num_threads)
 
     @staticmethod
     def _compute_max_data_norm(data):
@@ -1761,8 +2482,19 @@ class NNDescent:
             angular_query,
             kernel,
             self.parallel_batch_queries,
+            prefetch_lines=getattr(self, "_prefetch_lines", None),
+            adjacency_lines=getattr(self, "_adjacency_lines", None),
+            route_centroids=getattr(self, "_route_centroids", None),
+            route_bias=getattr(self, "_route_bias", None),
+            graph_layout=getattr(self, "_graph_layout", "padded"),
         )
         self._uses_cached_search = True
+        # The cached search leaves the visited set clear after each query, and
+        # so needs it clear before the first (another search may have left it
+        # marked). A parallel batch search has one per thread.
+        self._visited = parallel_visited(
+            data.shape[0], numba.get_num_threads() if self.parallel_batch_queries else 1
+        )
         self._deheap_function = (
             deheap_sort_parallel if self.parallel_batch_queries else deheap_sort_serial
         )
@@ -1793,6 +2525,10 @@ class NNDescent:
         if self.verbose:
             print(ts(), "Building and compiling search function")
 
+        if self.quantization in SQ_MODES:
+            self._init_sq_search_function()
+            return
+
         # The shared, disk-cached search function is used unless
         # prepare(compile_search=True) asked for a specialised one; this also
         # covers query() building the search function, and indexes pickled
@@ -1802,6 +2538,11 @@ class NNDescent:
                 self._build_fast_query_plan()
                 return
         self._uses_cached_search = False
+        if getattr(self, "_route_centroids", None) is not None:
+            raise ValueError(
+                "a routed search forest needs the cached search function (dense "
+                "float32 data, euclidean, cosine or dot, compile_search=False)"
+            )
 
         if self.tree_init:
             n_search_trees = len(self._search_forest)
@@ -2209,8 +2950,8 @@ class NNDescent:
                             heapq.heappush(seed_set, (d, candidate))
 
                 ############ Search ##############
-                distance_bound = heap_priorities[0] + (
-                    epsilon * (heap_priorities[0] - min_distance)
+                distance_bound = _distance_bound(
+                    heap_priorities, heap_indices, epsilon, min_distance
                 )
 
                 # Find smallest seed point
@@ -2247,9 +2988,8 @@ class NNDescent:
                                                 pending[r],
                                             )
                                             heapq.heappush(seed_set, (d, pending[r]))
-                                            distance_bound = heap_priorities[0] + (
-                                                epsilon
-                                                * (heap_priorities[0] - min_distance)
+                                            distance_bound = _distance_bound(
+                                                heap_priorities, heap_indices, epsilon, min_distance
                                             )
                                     n_pending = 0
                         for r in range(n_pending):
@@ -2259,8 +2999,8 @@ class NNDescent:
                                     heap_priorities, heap_indices, d, pending[r]
                                 )
                                 heapq.heappush(seed_set, (d, pending[r]))
-                                distance_bound = heap_priorities[0] + (
-                                    epsilon * (heap_priorities[0] - min_distance)
+                                distance_bound = _distance_bound(
+                                    heap_priorities, heap_indices, epsilon, min_distance
                                 )
                     else:
                         for j in range(indptr[vertex], indptr[vertex + 1]):
@@ -2280,8 +3020,8 @@ class NNDescent:
                                     )
                                     heapq.heappush(seed_set, (d, candidate))
                                     # Update bound
-                                    distance_bound = heap_priorities[0] + (
-                                        epsilon * (heap_priorities[0] - min_distance)
+                                    distance_bound = _distance_bound(
+                                        heap_priorities, heap_indices, epsilon, min_distance
                                     )
 
                     # find new smallest seed point
@@ -2579,8 +3319,17 @@ class NNDescent:
             neighbors and the distances to them, sorted by increasing distance.
             Each point is listed as its own first neighbor (at distance 0). Rows
             with fewer neighbors found are padded with -1 indices. Returns None,
-            with a warning, for compressed indexes.
+            with a warning, for compressed indexes. Not available for
+            ``metric='mips'``.
         """
+        if self._mips_max_norm is not None:
+            # The graph holds euclidean neighbours of the augmented points, whose
+            # distances |x' - y'|**2 = 2 M**2 - 2 <x, y> - 2 a_x a_y depend on
+            # the appended features a; it is not an inner-product k-NN graph.
+            raise NotImplementedError(
+                "metric='mips' indexes have no inner-product neighbor graph; "
+                "query the index with its data for one"
+            )
         if self.compressed and not hasattr(self, "_neighbor_graph"):
             warn("Compressed indexes do not have neighbor graph information.")
             return None
@@ -2623,7 +3372,104 @@ class NNDescent:
         gc.collect()
         return
 
-    def prepare(self, compile_search=False):
+    # How a query_sample adapts the index (see pynndescent.query_sample):
+    # query-induced edges kept per point (0: none), the nearest data points of each
+    # sample query offered them, and the neighbours of each sample query they
+    # are drawn from; sample queries per query search tree leaf (0: no query
+    # tree), the most data points a leaf lists, and how many of each sample
+    # query's nearest data points leaves draw from; and whether a
+    # quantization_dims projection is fitted to the queries as well as the data.
+    _query_edges = 16
+    _query_edge_pivots = 4
+    _query_edge_candidates = 64
+    _query_tree_leaf_size = 30
+    _query_tree_entries = 32
+    _query_tree_ranks = 10
+    _query_pca = True
+
+    # Quantized search: score candidates with integer dot products of the codes
+    # and int8 query weights (pynndescent.integer_dot), and keep code rows in
+    # whole, aligned cache lines (one line fewer per candidate).
+    _sq_integer_query = True
+    _sq_align_codes = True
+    # Each feature's code range runs between these quantiles of the data (None:
+    # its full min to max range), by code bits: sixteen 4-bit levels are too few
+    # to spend on rare outliers. Setting _sq_clip_quantile overrides both.
+    _sq_clip_quantiles = {8: None, 4: 0.003}
+
+    def _set_query_sample(self, query_sample, query_neighbors):
+        if hasattr(self, "_search_graph"):
+            raise ValueError(
+                "query_sample must be given before the search index is built: call "
+                "prepare(query_sample=...) before the index is first queried"
+            )
+        if self._is_sparse:
+            raise NotImplementedError("query_sample is not supported for sparse data")
+        if self.quantization is not None and self.quantization not in SQ_MODES:
+            raise NotImplementedError(
+                f"query_sample is not supported with {self.quantization} quantization"
+            )
+        query_sample = _check_array(
+            query_sample,
+            allow_nan=(self.metric == "nan_euclidean"),
+            dtype=np.float32,
+            order="C",
+        )
+        if query_sample.shape[1] != self.dim:
+            raise ValueError(
+                f"query_sample must have {self.dim} features, "
+                f"got {query_sample.shape[1]}"
+            )
+        if self._mips_max_norm is not None:
+            query_sample, _ = _mips_pad_queries(query_sample, self.dim)
+        if self._normalized_data:
+            norms = np.linalg.norm(query_sample, axis=1, keepdims=True)
+            query_sample = query_sample / np.where(norms > 0, norms, 1).astype(np.float32)
+        if query_neighbors is None:
+            query_neighbors = self._query_sample_neighbors(
+                query_sample, self._query_edge_candidates
+            )
+        query_neighbors = np.asarray(query_neighbors)
+        if query_neighbors.ndim != 2 or query_neighbors.shape[0] != query_sample.shape[0]:
+            raise ValueError(
+                "query_neighbors must be a 2-D array with a row for each sample query"
+            )
+        if not np.issubdtype(query_neighbors.dtype, np.integer):
+            raise ValueError("query_neighbors must hold integer indices")
+        if query_neighbors.size and query_neighbors.max() >= self._raw_data.shape[0]:
+            raise ValueError("query_neighbors holds indices beyond the indexed data")
+        self._query_sample = np.ascontiguousarray(query_sample, dtype=np.float32)
+        self._query_neighbors = np.ascontiguousarray(query_neighbors, dtype=np.int32)
+
+    def _query_sample_neighbors(self, query_sample, k):
+        """Approximate nearest neighbours of the sample queries, found with a
+        temporary copy of the index prepared without them."""
+        helper = NNDescent.__new__(NNDescent)
+        helper.__dict__.update(self.__dict__)
+        # Exact distances and a parallel batch search, sharing no state that
+        # preparing modifies with this index.
+        helper.quantization = None
+        helper.quantization_dims = None
+        helper.rerank_precision = "float32"
+        helper.compressed = False
+        helper.parallel_batch_queries = True
+        helper.verbose = False
+        helper.rng_state = self.rng_state.copy()
+        helper.search_rng_state = self.search_rng_state.copy()
+        helper.prepare()
+        # The sample is already in the indexed data's form (normalized or padded).
+        return helper._query(
+            query_sample,
+            min(k, self._raw_data.shape[0]),
+            0.1,
+            None,
+            None,
+            None,
+            False,
+            False,
+        )
+
+    def prepare(self, compile_search=False, query_sample=None, query_neighbors=None):
         """Prepare the index for querying.
 
         Builds the search tree (a graph-informed "hub" tree, built in parallel)
@@ -2644,8 +3490,34 @@ class NNDescent:
             time an index is prepared. Other metrics and data types always use a
             compiled, specialised search function. The choice is kept when the
             index is pickled.
+
+        query_sample: array of shape (n_samples, n_features) (optional, default=None)
+            Example queries, drawn from the distribution of the queries the
+            index will answer. This matters most when that distribution differs
+            from the data's (text queries against image embeddings, say):
+            the search graph gains edges among each sample query's nearest data
+            points, and searches start from a random projection tree built over
+            the sample queries, whose leaves list their nearest data points.
+            With ``quantization_dims``, the projection is also fitted to the
+            queries as well as the data. Searches of queries like the sample
+            reach a given recall with less work; a few tens of thousands of
+            sample queries or more work best. Only dense data, and no
+            quantization or sq8/sq4 quantization, are supported. The sample
+            must be given before the search index is built, that is before
+            the index is first queried or prepared.
+
+        query_neighbors: array of shape (n_samples, n_query_neighbors) (optional, default=None)
+            The indices, nearest first, of each sample query's nearest
+            neighbours in the indexed data (as ``query`` would return them;
+            negative values are ignored); 64 or more are best. If None, they are
+            found with a search of the index prepared without the sample, which
+            adds that preparation and search to the cost of this one.
         """
         compile_search = bool(compile_search)
+        if query_sample is not None:
+            self._set_query_sample(query_sample, query_neighbors)
+        elif query_neighbors is not None:
+            raise ValueError("query_neighbors requires query_sample")
         if (
             hasattr(self, "_search_function")
             and getattr(self, "_compile_search", False) != compile_search
@@ -2654,7 +3526,7 @@ class NNDescent:
             del self._search_function
         self._compile_search = compile_search
 
-        if self.quantization is not None:
+        if self.quantization is not None and self.quantization not in SQ_MODES:
             if self.quantization == "binary":
                 # Quantize data to binary and set bit-based distance functions
                 self._quantized_data = np.packbits(
@@ -2791,7 +3663,7 @@ class NNDescent:
         """
         search_function = self._search_function
         usable = (
-            self.metric not in ("bit_hamming", "bit_jaccard")
+            self.metric not in ("bit_hamming", "bit_jaccard", "nan_euclidean")
             and self.quantization is None
             and not self._is_proxy_distance
             and not self.parallel_batch_queries
@@ -2851,6 +3723,200 @@ class NNDescent:
             self._query_finisher_fn = finisher
         return finisher
 
+    def _init_sq_search_function(self):
+        """Fit the scalar quantizer (once) and bind the cached quantized search."""
+        data = self._raw_data
+        kernel = select_kernel(self._distance_func, data)
+        if (
+            self._is_sparse
+            or not self.tree_init
+            or kernel not in (KERNEL_SQEUCLIDEAN, KERNEL_ALT_DOT)
+        ):
+            raise ValueError(
+                f"{self.quantization} quantization supports dense float32 data with "
+                "euclidean, cosine, dot or mips metrics and tree initialisation"
+            )
+        mips = self._mips_max_norm is not None
+        if mips:
+            kernel = KERNEL_MIPS
+        bits = 8 if self.quantization == "sq8" else 4
+        if not hasattr(self, "_sq_codes"):
+            # The data has already been reordered to match the search tree. For
+            # mips only the original features are coded: queries never weight
+            # the appended one (see quantized_search).
+            encoded = data[:, :-1] if mips else data
+            query_pca_sample = getattr(self, "_query_pca_sample", None)
+            if mips and query_pca_sample is not None:
+                query_pca_sample = query_pca_sample[:, :-1]
+            self._sq_projection = None
+            dims = getattr(self, "quantization_dims", None)
+            if dims is not None:
+                # Search over codes of the top principal components only;
+                # reranking still uses every feature.
+                self._sq_projection = fit_pca_projection(
+                    encoded,
+                    dims,
+                    random_state=int(self.rng_state[0]) & 0x7FFFFFFF,
+                    extra=query_pca_sample,
+                )
+                if self._sq_projection is not None:
+                    encoded = project_rows(encoded, *self._sq_projection)
+            clip = getattr(self, "_sq_clip_quantile", self._sq_clip_quantiles[bits])
+            self._sq_offsets, self._sq_scales = fit_scalar_quantizer(
+                encoded,
+                bits,
+                clip_quantile=clip,
+                random_state=int(self.rng_state[0]) & 0x7FFFFFFF,
+            )
+            self._sq_codes = sq_encode(encoded, self._sq_offsets, self._sq_scales, bits)
+            del encoded
+            self.__dict__.pop("_query_pca_sample", None)
+        integer_query = (
+            bool(getattr(self, "_sq_integer_query", False))
+            and self._sq_codes.shape[1] <= MAX_CODE_BYTES
+        )
+        if integer_query or getattr(self, "_sq_align_codes", False):
+            self._sq_codes = aligned_padded_codes(self._sq_codes)
+        projection = getattr(self, "_sq_projection", None)
+        projection_mean, projection8, projection_scale = (
+            projection if projection is not None else (None, None, None)
+        )
+        rerank16 = None
+        rerank_scale = 1.0
+        if getattr(self, "rerank_precision", "float32") == "float16":
+            if not hasattr(self, "_sq_rerank16"):
+                self._sq_rerank16, self._sq_rerank_scale = encode_float16(data)
+            rerank16 = self._sq_rerank16
+            rerank_scale = self._sq_rerank_scale
+
+        angular = self.metric in ("cosine", "direct_cosine", "dot")
+        # mips distances are squared euclidean ones on the augmented data
+        min_distance = self._min_distance if kernel != KERNEL_ALT_DOT else 0.0
+        self._search_function = make_quantized_search_function(
+            self._sq_codes,
+            data,
+            self._sq_offsets,
+            self._sq_scales,
+            self._search_graph.indptr,
+            self._search_graph.indices,
+            self._search_forest,
+            self.search_tree_leaf_budget,
+            self.n_neighbors,
+            min_distance,
+            angular,
+            angular,
+            kernel,
+            bits,
+            prefetch_lines=getattr(self, "_prefetch_lines", None),
+            adjacency_lines=getattr(self, "_adjacency_lines", None),
+            rerank16=rerank16,
+            rerank_scale=rerank_scale,
+            projection8=projection8,
+            projection_scale=projection_scale,
+            projection_mean=projection_mean,
+            integer_query=integer_query,
+            vertex_order=self._vertex_order,
+            mips_norm2=float(self._mips_max_norm) ** 2 if mips else 0.0,
+            route_centroids=getattr(self, "_route_centroids", None),
+            route_bias=getattr(self, "_route_bias", None),
+            graph_layout=getattr(self, "_graph_layout", "padded"),
+            code_statistics=getattr(self, "_sq_code_statistics", None),
+            parallel=self.parallel_batch_queries,
+        )
+        self._uses_cached_search = True
+        # See _init_cached_search_function
+        self._visited = parallel_visited(
+            data.shape[0], numba.get_num_threads() if self.parallel_batch_queries else 1
+        )
+        self._deheap_function = deheap_sort_serial
+        self._fast_plan = None
+        # Per-index decisions for _sq_query, made once: the search function, the
+        # number of features, whether pre_normalized queries are allowed, and the
+        # distance correction (None when the search's distances need none).
+        self._sq_plan = (
+            self._search_function,
+            int(data.shape[1]),
+            bool(self._uses_normalized_data()),
+            self._sq_distance_correction(),
+        )
+
+    def _sq_distance_correction(self):
+        """The correction for sorted quantized-search distances: a compiled
+        function bound to the search's result type (skipping per-call type
+        resolution), the index's own correction if it has no compiled form, or
+        None when the distances need no correction."""
+        correction = self._distance_correction
+        if correction is None:
+            return None
+        if correction is np.sqrt:
+            corrector = correct_sorted_sqrt
+        elif (
+            correction is pynnd_dist.correct_alternative_cosine
+            or correction is pynnd_dist.correct_alternative_jaccard
+        ):
+            # Same formula (1 - 2**-d) as correct_alternative_cosine
+            corrector = correct_sorted_alternative_cosine
+        elif correction is pynnd_dist.correct_alternative_hellinger:
+            corrector = correct_sorted_alternative_hellinger
+        else:
+            return correction
+        sample = np.zeros((1, 1), dtype=np.float32)
+        corrector(sample)  # compile
+        try:
+            return corrector.overloads[(numba.typeof(sample),)].entry_point
+        except (AttributeError, KeyError, TypeError):
+            return corrector
+
+    def _sq_query(
+        self,
+        query_data,
+        k,
+        epsilon,
+        proxy_beam_size,
+        candidate_width,
+        rerank_width,
+        return_distances,
+        pre_normalized,
+    ):
+        search, n_features, normalizes, correct = self._sq_plan
+        if pre_normalized and not normalizes:
+            raise ValueError(
+                "pre_normalized is only supported for dense cosine, direct_cosine "
+                "and dot"
+            )
+        if candidate_width is None:
+            candidate_width = proxy_beam_size * k if proxy_beam_size is not None else 2 * k
+        if candidate_width < k:
+            raise ValueError("candidate_width must be at least k")
+        if rerank_width is None or rerank_width == candidate_width:
+            rerank_width = 0  # all candidates
+        elif not k <= rerank_width <= candidate_width:
+            raise ValueError(
+                f"with {self.quantization} quantization rerank_width must be between k "
+                "and candidate_width"
+            )
+
+        # The search only reads the queries, so they need no copy.
+        query_data = np.ascontiguousarray(query_data, dtype=np.float32)
+        if query_data.ndim != 2 or query_data.shape[1] != n_features:
+            raise ValueError(
+                "query_data must be a 2-D array with "
+                f"{n_features} features, got shape {query_data.shape}"
+            )
+        indices, dists = search(
+            query_data,
+            k,
+            candidate_width,
+            epsilon,
+            rerank_width,
+            self._visited,
+            pre_normalized,
+            self.search_rng_state,
+        )
+        if not return_distances:
+            return indices
+        return indices, (dists if correct is None else correct(dists))
+
     def query(
         self,
         query_data,
@@ -2878,7 +3944,8 @@ class NNDescent:
             controls the trade-off between accuracy and search cost. Larger values
             produce more accurate nearest neighbor results at larger computational
             cost for the search. Values should be in the range 0.0 to 0.5, but
-            should probably not exceed 0.3 without good reason.
+            should probably not exceed 0.3 without good reason (``mips``
+            indexes need much smaller values; see the class documentation).
 
         proxy_beam_size: int or None (optional, default=None)
             Backward-compatible multiplier for the proxy candidate width.
@@ -2888,13 +3955,14 @@ class NNDescent:
             Absolute number of proxy candidates retained before exact reranking.
             Only applies to proxy and quantized searches and must be at least
             ``k``. Defaults to ``proxy_beam_size * k`` if ``proxy_beam_size`` is
-            given, otherwise ``int(1.66 * k)`` for int8 quantization and
-            ``4 * k`` for other proxy searches.
+            given, otherwise ``int(1.66 * k)`` for int8 quantization, ``2 * k``
+            for sq8/sq4 quantization and ``4 * k`` for other proxy searches.
 
         rerank_width: int or None (optional, default=None)
             Number of proxy finalists to score with the exact distance. Defaults
             to all proxy candidates. Set to zero to return proxy-ranked results
-            without retaining the cost of exact reranking. For
+            without retaining the cost of exact reranking (not available with
+            sq8/sq4 quantization, which needs ``k <= rerank_width``). For
             ``proxy_inner_product`` these results are ranked, and their distances
             given, by ``-log2(<q, y> / (|q| * max |y|))``.
 
@@ -2923,8 +3991,93 @@ class NNDescent:
 
             If ``return_distances`` is False only ``indices`` is returned.
         """
+        if self._mips_max_norm is not None:
+            return self._mips_query(
+                query_data,
+                k,
+                epsilon,
+                proxy_beam_size,
+                candidate_width,
+                rerank_width,
+                return_distances,
+                pre_normalized,
+            )
+        return self._query(
+            query_data,
+            k,
+            epsilon,
+            proxy_beam_size,
+            candidate_width,
+            rerank_width,
+            return_distances,
+            pre_normalized,
+        )
+
+    def _mips_query(
+        self,
+        query_data,
+        k,
+        epsilon,
+        proxy_beam_size,
+        candidate_width,
+        rerank_width,
+        return_distances,
+        pre_normalized,
+    ):
+        """query() for metric='mips': searches with zero-padded queries and
+        returns negative inner products as distances."""
+        if pre_normalized:
+            raise ValueError(
+                "pre_normalized is only supported for dense cosine, direct_cosine "
+                "and dot"
+            )
+        query_data, query_squared_norms = _mips_pad_queries(query_data, self.dim)
+        result = self._query(
+            query_data,
+            k,
+            epsilon,
+            proxy_beam_size,
+            candidate_width,
+            rerank_width,
+            return_distances,
+            False,
+        )
+        if not return_distances:
+            return result
+        indices, dists = result
+        # |q' - x'|**2 = |q|**2 + M**2 - 2 <q, x>
+        dists = np.float32(0.5) * (
+            dists - query_squared_norms[:, None] - self._mips_max_norm**2
+        )
+        return indices, dists
+
+    def _query(
+        self,
+        query_data,
+        k,
+        epsilon,
+        proxy_beam_size,
+        candidate_width,
+        rerank_width,
+        return_distances,
+        pre_normalized,
+    ):
+        """query() on the indexed data as stored (see query for the parameters)."""
+        k = _check_count("k", k)
         if not hasattr(self, "_search_graph") or not hasattr(self, "_search_function"):
             self.prepare()
+
+        if self.quantization in SQ_MODES:
+            return self._sq_query(
+                query_data,
+                k,
+                epsilon,
+                proxy_beam_size,
+                candidate_width,
+                rerank_width,
+                return_distances,
+                pre_normalized,
+            )
 
         # Fast path for plain dense and sparse queries; every per-index decision
         # (including whether the index is sparse) is made once, in the plan.
@@ -2952,6 +4105,8 @@ class NNDescent:
                             query_data, csr_array
                         ):
                             query_data = csr_array(query_data, dtype=np.float32)
+                    if query_data.shape[1] != n_features:
+                        raise ValueError(f"query_data must have {n_features} features")
                     query_data = _canonicalize_sparse_data(query_data)
                     indices, dists, _ = search_function(
                         query_data.indices,
@@ -2963,7 +4118,9 @@ class NNDescent:
                         self.search_rng_state,
                     )
                 else:
-                    query_data = np.asarray(query_data).astype(np.float32, order="C")
+                    query_data = np.asarray(query_data).astype(
+                        self._input_dtype, order="C"
+                    )
                     if query_data.ndim != 2 or query_data.shape[1] != n_features:
                         raise ValueError(
                             "query_data must be a 2-D array with "
@@ -3028,19 +4185,16 @@ class NNDescent:
 
         if not self._is_sparse:
             # Standard case
-            if self.metric in ("bit_hamming", "bit_jaccard"):
+            if self._input_dtype == np.uint8:
                 query_data = np.asarray(query_data).astype(np.uint8, order="C")
             else:
                 query_data = np.asarray(query_data).astype(np.float32, order="C")
-                if (
-                    query_data.ndim != 2
-                    or query_data.shape[1] != self._raw_data.shape[1]
-                ):
-                    raise ValueError(
-                        "query_data must be a 2-D array with "
-                        f"{self._raw_data.shape[1]} features, got shape "
-                        f"{query_data.shape}"
-                    )
+            if query_data.ndim != 2 or query_data.shape[1] != self._raw_data.shape[1]:
+                raise ValueError(
+                    "query_data must be a 2-D array with "
+                    f"{self._raw_data.shape[1]} features, got shape "
+                    f"{query_data.shape}"
+                )
 
             # On the plain dense path the compiled search normalises each query
             # itself; quantised and proxy-distance searches need normalised
@@ -3090,9 +4244,15 @@ class NNDescent:
             ):
                 self._query_workspace = make_heap(*workspace_shape)
 
+            tree_query_data = (
+                _nan_impute_with_means(query_data, self._nan_col_means)
+                if self.metric == "nan_euclidean"
+                else query_data
+            )
+
             indices, dists, _ = self._search_function(
                 proxy_query_data,
-                query_data,
+                tree_query_data,
                 query_inv_norms,
                 self._query_workspace,
                 search_k,
@@ -3120,6 +4280,8 @@ class NNDescent:
             query_data = check_array(query_data, accept_sparse="csr", dtype=np.float32)
             if not isspmatrix_csr(query_data) and not isinstance(query_data, csr_array):
                 query_data = csr_array(query_data, dtype=np.float32)
+            if query_data.shape[1] != self.dim:
+                raise ValueError(f"query_data must have {self.dim} features")
             query_data = _canonicalize_sparse_data(query_data)
 
             indices, dists, _ = self._search_function(
@@ -3150,8 +4312,8 @@ class NNDescent:
                 indices = indices[:, :k]
                 dists = dists[:, :k]
 
-        # Sort to input graph_data order
-        indices = self._vertex_order[indices]
+        # An unfilled heap entry must not select the last vertex.
+        indices = np.where(indices < 0, -1, self._vertex_order[indices])
 
         if not return_distances:
             return indices
@@ -3185,18 +4347,36 @@ class NNDescent:
         indices: array of shape (n_queries, k)
             The indices of the nearest neighbors of each query point.
         """
-        return self.query(
+        if self._mips_max_norm is not None:
+            return self._mips_query(
+                query_data,
+                k,
+                epsilon,
+                proxy_beam_size,
+                candidate_width,
+                rerank_width,
+                False,
+                pre_normalized,
+            )
+        return self._query(
             query_data,
-            k=k,
-            epsilon=epsilon,
-            proxy_beam_size=proxy_beam_size,
-            candidate_width=candidate_width,
-            rerank_width=rerank_width,
-            return_distances=False,
-            pre_normalized=pre_normalized,
+            k,
+            epsilon,
+            proxy_beam_size,
+            candidate_width,
+            rerank_width,
+            False,
+            pre_normalized,
         )
 
-    def update(self, xs_fresh=None, xs_updated=None, updated_indices=None):
+    def update(
+        self,
+        xs_fresh=None,
+        xs_updated=None,
+        updated_indices=None,
+        query_sample=None,
+        query_neighbors=None,
+    ):
         """
         Updates the index with a) fresh data (that is appended to
         the existing data), and b) data that was only updated (but should not be appended
@@ -3219,20 +4399,43 @@ class NNDescent:
             If self is currently built from xs, then xs[update_indices[i]]
             will be replaced by xs_updated[i].
 
+        query_sample: array of shape (n_samples, n_features) (optional, default=None)
+            Example queries to prepare the updated index for, as in ``prepare``.
+            The sample given to an earlier ``prepare`` is not kept, so if the
+            index was prepared with one, pass it (or a new one) again here to
+            keep the adaptation; otherwise the updated index is prepared
+            without it, with a warning.
+
+        query_neighbors: array of shape (n_samples, n_query_neighbors) (optional, default=None)
+            The indices of each sample query's nearest neighbours in the
+            updated data (the original data followed by ``xs_fresh``), as in
+            ``prepare``. If None they are found with a search of the index.
+
         Returns
         -------
             None
         """
+        error_sparse_to_do = NotImplementedError("Sparse update not complete yet")
+        if self._is_sparse:
+            raise error_sparse_to_do
+        if not hasattr(self, "_neighbor_graph"):
+            raise ValueError("Cannot update a compressed index without a neighbor graph")
+        if query_neighbors is not None and query_sample is None:
+            raise ValueError("query_neighbors requires query_sample")
         current_random_state = check_random_state(self.random_state)
         rng_state = current_random_state.randint(INT32_MIN, INT32_MAX, 3).astype(
             np.int64
         )
-        error_sparse_to_do = NotImplementedError("Sparse update not complete yet")
         # input checks
         if xs_updated is not None:
-            xs_updated = check_array(
-                xs_updated, dtype=self._input_dtype, accept_sparse="csr", order="C"
+            xs_updated = _check_array(
+                xs_updated,
+                allow_nan=(self.metric == "nan_euclidean"),
+                dtype=self._input_dtype,
+                order="C",
             )
+            if xs_updated.shape[1] != self.dim:
+                raise ValueError(f"xs_updated must have {self.dim} features")
             if self.metric == "dot":
                 xs_updated = normalize(xs_updated, norm="l2", copy=True)
             if updated_indices is None:
@@ -3255,6 +4458,8 @@ class NNDescent:
                         f"Number of updated indices ({n1}) must match "
                         f"number of rows of xs_updated ({n2})."
                     )
+                if any(i < 0 or i >= self._raw_data.shape[0] for i in updated_indices):
+                    raise ValueError("updated_indices must be valid data row indices")
         else:
             if updated_indices is not None:
                 warn(
@@ -3278,11 +4483,20 @@ class NNDescent:
                     (0, self._raw_data.shape[1]), dtype=self._input_dtype
                 )
         else:
-            xs_fresh = check_array(
-                xs_fresh, dtype=self._input_dtype, accept_sparse="csr", order="C"
+            xs_fresh = _check_array(
+                xs_fresh,
+                allow_nan=(self.metric == "nan_euclidean"),
+                dtype=self._input_dtype,
+                order="C",
             )
+            if xs_fresh.shape[1] != self.dim:
+                raise ValueError(f"xs_fresh must have {self.dim} features")
             if self.metric == "dot":
                 xs_fresh = normalize(xs_fresh, norm="l2", copy=True)
+            if self._mips_max_norm is not None:
+                xs_fresh = _mips_augment(xs_fresh, self._mips_max_norm)
+        if self._mips_max_norm is not None and len(updated_indices) > 0:
+            xs_updated = _mips_augment(xs_updated, self._mips_max_norm)
         # data preparation
         if hasattr(self, "_vertex_order"):
             original_order = np.argsort(self._vertex_order)
@@ -3325,34 +4539,27 @@ class NNDescent:
             raise error_sparse_to_do
         else:
             self.n_trees = self.n_trees_after_update
+            if self.quantization == "binary":
+                # prepare() searches bit trees over the packed codes, but the
+                # forest here is built on the raw data (prepare() resets this)
+                self._bit_trees = False
             leaf_array = self._build_init_forest(
                 self._raw_data, self.n_trees, rng_state, current_random_state
             )
-            current_graph = make_heap(self._raw_data.shape[0], self.n_neighbors)
+            # update() joins on float32 data only; drop the forest's codes
+            self.__dict__.pop("_tree_codes", None)
+            current_graph = make_heap(self._raw_data.shape[0], self._build_width)
             init_from_neighbor_graph(
                 current_graph, self._neighbor_graph[0], self._neighbor_graph[1]
             )
-            init_rp_tree(self._raw_data, self._distance_func, current_graph, leaf_array, n_threads=numba.get_num_threads())
-
-            if self.max_candidates is None:
-                effective_max_candidates = min(60, self.n_neighbors)
+            if self.tree_init == "leaders":
+                leader_join.join_leaves(current_graph, leaf_array, numba.get_num_threads(),
+                                        data=self._raw_data)
             else:
-                effective_max_candidates = self.max_candidates
+                init_rp_tree(self._raw_data, self._distance_func, current_graph, leaf_array,
+                             n_threads=numba.get_num_threads())
 
-            self._neighbor_graph = run_nn_descent(
-                self._raw_data,
-                self.n_neighbors,
-                self.rng_state,
-                effective_max_candidates,
-                self._distance_func,
-                self.n_iters,
-                self.delta,
-                init_graph=current_graph,
-                low_memory=self.low_memory,
-                rp_tree_init=False,
-                leaf_array=np.array([[-1], [-1]]),
-                verbose=self.verbose,
-            )
+            self._neighbor_graph = self._build_dense_graph(current_graph, leaf_array, False)
 
             # Remove search graph and search function
             # and rerun prepare if it was graph_data previously
@@ -3369,11 +4576,35 @@ class NNDescent:
 
                 if hasattr(self, "_search_function"):
                     del self._search_function
+                for attribute in (
+                    "_sq_codes",
+                    "_sq_offsets",
+                    "_sq_scales",
+                    "_sq_rerank16",
+                    "_sq_rerank_scale",
+                    "_sq_projection",
+                    "_sq_workspace",
+                ):
+                    if hasattr(self, attribute):
+                        delattr(self, attribute)
 
-                self.prepare()
+                if query_sample is None and getattr(self, "_query_sample_used", False):
+                    warn(
+                        "This index was prepared with a query_sample, which is not "
+                        "kept; the updated index is prepared without it. Pass "
+                        "query_sample to update() to keep the adaptation."
+                    )
+                self._query_sample_used = False
+                self.prepare(
+                    compile_search=getattr(self, "_compile_search", False),
+                    query_sample=query_sample,
+                    query_neighbors=query_neighbors,
+                )
+            elif query_sample is not None:
+                self.prepare(query_sample=query_sample, query_neighbors=query_neighbors)
 
 
-class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
+class PyNNDescentTransformer(TransformerMixin, BaseEstimator):
     """PyNNDescentTransformer for fast approximate nearest neighbor transformer.
     It uses the NNDescent algorithm, and is thus
     very flexible and supports a wide variety of distances, including
@@ -3398,6 +4629,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         include:
 
             * euclidean
+            * nan_euclidean
             * manhattan
             * chebyshev
             * minkowski
@@ -3421,10 +4653,8 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
             * hellinger
             * wasserstein-1d
 
-        Metrics that take arguments (such as minkowski, mahalanobis etc.)
-        can have arguments passed via the metric_kwds dictionary. At this
-        time care must be taken and dictionary elements must be ordered
-        appropriately; this will hopefully be fixed in the future.
+        Pass metric arguments by name through ``metric_kwds``. For a custom
+        metric with variadic arguments, pass values in positional order.
 
     metric_kwds: dict (optional, default {})
         Arguments to pass on to the metric, such as the ``p`` value for
@@ -3467,8 +4697,15 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         cost for the search. Values should be in the range 0.0 to 0.5, but
         should probably not exceed 0.3 without good reason.
 
-    tree_init: bool (optional, default=True)
-        Whether to use random projection trees for initialization.
+    tree_init: "auto", "leaders", True or False (optional, default="auto")
+        Use overlapping leaders for dense cosine or dot data, random projection
+        trees (True), or random initialization (False). "auto" chooses leaders
+        for at least one million rows on those metrics with default tree
+        settings. Otherwise it selects random projection trees. Leaders use
+        two levels of overlapping spherical partitions, independent of the
+        search tree. This can reduce build time at some cost in recall.
+        Supplying an initial graph or setting n_trees=0 disables both
+        partitioning methods.
 
     random_state: int, RandomState instance or None, optional (default: None)
         If int, random_state is the seed used by the random number generator;
@@ -3489,13 +4726,12 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         with excessive memory use for your dataset consider setting this
         to True.
 
-    max_candidates: int (optional, default=20)
-        Internally each "self-join" keeps a maximum number of candidates (
-        nearest neighbors and reverse nearest neighbors) to be considered.
-        This value controls this aspect of the algorithm. Larger values will
-        provide more accurate search results later, but potentially at
-        non-negligible computation cost in building the index. Don't tweak
-        this value unless you know what you're doing.
+    propagation_width: int (optional, default=None)
+        Dense construction width passed to NNDescent. The transformer
+        requests n_neighbors + 1 entries internally to allow for self.
+
+    max_candidates: int (optional, default=None)
+        Limit per new and old candidate list, as in NNDescent.
 
     n_iters: int (optional, default=None)
         The maximum number of NN-descent iterations to perform. The
@@ -3518,6 +4754,24 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
     verbose: bool (optional, default=False)
         Whether to print status graph_data during the computation.
 
+    quantization: string or None (optional, default=None)
+        Quantize the indexed data to speed up the searches of ``transform``
+        (see :class:`NNDescent` for the options and the metrics each supports).
+        The k-neighbor graph of the training data returned by
+        ``fit_transform`` is not affected.
+
+    rerank_precision: string (optional, default="float32")
+        With ``"sq8"`` or ``"sq4"`` quantization, the precision of the data the
+        best candidates are reranked with (see :class:`NNDescent`).
+
+    quantization_dims: int, float or None (optional, default=None)
+        With ``"sq8"`` or ``"sq4"`` quantization, search over codes of the
+        data's top principal components (see :class:`NNDescent`).
+
+    progressive_build: "auto", True, "sq8" or False (optional, default="auto")
+        Whether to run the early phases of index construction on 8-bit codes
+        (see :class:`NNDescent`).
+
     Examples
     --------
     >>> from sklearn.manifold import Isomap
@@ -3539,7 +4793,7 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         pruning_degree_multiplier=1.5,
         diversify_prob=1.0,
         n_search_trees=None,
-        tree_init=True,
+        tree_init="auto",
         random_state=None,
         n_jobs=None,
         low_memory=True,
@@ -3548,6 +4802,11 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         early_termination_value=0.001,
         parallel_batch_queries=False,
         verbose=False,
+        quantization=None,
+        rerank_precision="float32",
+        quantization_dims=None,
+        progressive_build="auto",
+        propagation_width=None,
     ):
 
         self.n_neighbors = n_neighbors
@@ -3568,8 +4827,13 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         self.n_jobs = n_jobs
         self.parallel_batch_queries = parallel_batch_queries
         self.verbose = verbose
+        self.quantization = quantization
+        self.rerank_precision = rerank_precision
+        self.quantization_dims = quantization_dims
+        self.progressive_build = progressive_build
+        self.propagation_width = propagation_width
 
-    def fit(self, X, compress_index=True):
+    def fit(self, X, y=None, *, compress_index=True):
         """Fit the PyNNDescent transformer to build KNN graphs with
         neighbors given by the dataset X.
 
@@ -3577,6 +4841,8 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         ----------
         X : array-like, shape (n_samples, n_features)
             Sample graph_data
+
+        y : ignored
 
         compress_index : bool (optional, default=True)
             Whether to compress the fitted index (see
@@ -3622,6 +4888,11 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
             compressed=compress_index,
             parallel_batch_queries=self.parallel_batch_queries,
             verbose=self.verbose,
+            quantization=self.quantization,
+            rerank_precision=self.rerank_precision,
+            quantization_dims=self.quantization_dims,
+            progressive_build=self.progressive_build,
+            propagation_width=self.propagation_width,
         )
 
         return self
@@ -3662,14 +4933,26 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
 
         if self.verbose:
             print(ts(), "Constructing neighbor matrix")
-        result = coo_array((n_samples_transform, self.n_samples_fit), dtype=np.float32)
-        result.row = np.repeat(
-            np.arange(indices.shape[0], dtype=np.int32), indices.shape[1]
+        # Build CSR directly so rows stay in distance order. Converting from
+        # COO sorts by column (vertex ID) and allocates a row ID per edge.
+        ptr_dtype = np.int64 if indices.size > np.iinfo(np.int32).max else np.int32
+        cols = indices.ravel()
+        values = distances.ravel()
+        if cols.size and cols.min() < 0:
+            # Some rows lack comparable neighbors and have -1 padding.
+            keep = indices >= 0
+            indptr = np.empty(n_samples_transform + 1, dtype=ptr_dtype)
+            indptr[0] = 0
+            np.cumsum(keep.sum(axis=1), out=indptr[1:])
+            cols, values = indices[keep], distances[keep]
+        else:
+            indptr = np.arange(n_samples_transform + 1, dtype=ptr_dtype)
+            indptr *= indices.shape[1]
+        return csr_array(
+            (values, cols, indptr),
+            shape=(n_samples_transform, self.n_samples_fit),
+            dtype=np.float32,
         )
-        result.col = indices.ravel()
-        result.data = distances.ravel()
-
-        return result.tocsr()
 
     def fit_transform(self, X, y=None, **fit_params):
         """Fit to graph_data, then transform it.
@@ -3699,3 +4982,9 @@ class PyNNDescentTransformer(BaseEstimator, TransformerMixin):
         self.index_.compress_index()
 
         return result
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        # The transform output is float32 for float32 and float64 input.
+        tags.transformer_tags.preserves_dtype = ["float32"]
+        return tags
