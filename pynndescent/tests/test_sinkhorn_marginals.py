@@ -2,6 +2,11 @@ import numpy as np
 import pytest
 
 from pynndescent.distances import sinkhorn
+from pynndescent.optimal_transport import (
+    make_fixed_cost_sinkhorn_distance,
+    sinkhorn_distance,
+    sinkhorn_transport_plan,
+)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -34,6 +39,66 @@ def test_sinkhorn_single_nonzero_bin_uses_masked_cost(dtype):
     y = np.array([0.0, 7.0, 0.0, 0.0], dtype=dtype)
     cost = np.arange(12, dtype=dtype).reshape(3, 4)
     assert sinkhorn(x, y, cost, 2.0) == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize("mass", [0.9, 0.51])
+@pytest.mark.parametrize("metric", [sinkhorn, sinkhorn_distance])
+def test_sinkhorn_reports_unstable_scaling(metric, mass):
+    x = np.array([mass, 1.0 - mass])
+    y = x[::-1].copy()
+    cost = np.array([[0.0, 1000.0], [1000.0, 0.0]])
+
+    with pytest.raises(ValueError, match="Increase regularization"):
+        metric(x, y, cost, 0.1)
+
+    assert metric(x, x, cost, 0.1) == pytest.approx(0.0)
+
+
+def test_fixed_cost_sinkhorn_reports_unreachable_marginals():
+    x = np.array([0.51, 0.49])
+    y = x[::-1].copy()
+    cost = np.array([[0.0, 1000.0], [1000.0, 0.0]])
+    metric = make_fixed_cost_sinkhorn_distance(cost, 0.1)
+    with pytest.raises(ValueError, match="Increase regularization"):
+        metric(x, y)
+    assert metric(x, x) == pytest.approx(0.0)
+
+
+def test_sinkhorn_accepts_feasible_marginals_after_kernel_underflow():
+    x = np.array([0.4, 0.3, 0.3])
+    y = np.array([0.2, 0.5, 0.3])
+    cost = np.array([[0.0, 0.2, 1000.0], [0.2, 0.0, 1000.0], [1000.0, 1000.0, 0.0]])
+
+    expected = sinkhorn(x, y, np.minimum(cost, 40.0), 0.1)
+    assert sinkhorn(x, y, cost, 0.1) == pytest.approx(expected)
+
+
+def test_sinkhorn_accepts_feasible_kernel_at_a_saturated_edge():
+    x = np.array([0.5, 0.5])
+    cost = np.array([[0.0, 1000.0], [1.0, 0.0]])
+
+    result = sinkhorn(x, x, cost, 0.1)
+
+    assert 0.0 <= result < 1e-4
+
+
+def test_sinkhorn_reports_an_infeasible_group_of_kernel_rows():
+    x = np.array([0.3, 0.3, 0.4])
+    y = np.array([0.5, 0.25, 0.25])
+    cost = np.array([[0.0, 1000.0, 1000.0], [0.0, 1000.0, 1000.0], [0.0, 0.0, 0.0]])
+
+    with pytest.raises(ValueError, match="Increase regularization"):
+        sinkhorn(x, y, cost, 0.1)
+
+
+def test_sinkhorn_transport_plan_honors_an_explicit_iteration_limit():
+    x = np.array([0.51, 0.49])
+    y = x[::-1].copy()
+    cost = np.array([[0.0, 1000.0], [1000.0, 0.0]])
+
+    plan = sinkhorn_transport_plan(x, y, cost, 0.1, max_iter=1)
+
+    np.testing.assert_allclose(plan, np.diag(x))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
