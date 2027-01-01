@@ -1120,6 +1120,26 @@ def test_wasserstein_1d_matches_cdf_reference(p):
 		assert dist.wasserstein_1d(x, y, p) == pytest.approx(expected, rel=1e-9)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_wasserstein_1d_sparse_bins_with_unequal_totals(dtype):
+	x = np.zeros(1024, dtype=dtype)
+	y = np.zeros_like(x)
+	x[[0, 17, 800]] = [1, 4, 2]
+	y[[0, 31, 1023]] = [3, 1, 9]
+	bins = np.arange(x.size)
+	expected = stats.wasserstein_distance(bins, bins, x, y)
+	assert dist.wasserstein_1d(x, y) == pytest.approx(expected, rel=1e-9)
+	assert dist.wasserstein_1d(y, x, p=1.0) == pytest.approx(expected, rel=1e-9)
+
+
+@pytest.mark.parametrize("mass", [49.0, 1e-310])
+def test_wasserstein_1d_scaled_point_mass(mass):
+	# Multiplying by a reciprocal can round below one or overflow.
+	x = np.array([mass, 0.0, 0.0])
+	assert dist.wasserstein_1d(x, np.array([1.0, 0.0, 0.0])) == 0.0
+	assert dist.wasserstein_1d(x, np.array([0.0, 0.0, 1.0])) == 2.0
+
+
 def test_wasserstein_1d_matches_scipy_for_p1_and_does_not_mutate_inputs():
 	"""Check wasserstein 1d matches scipy for p1 and does not mutate inputs."""
 	for x, y in _positive_pairs(dtype=np.float64):

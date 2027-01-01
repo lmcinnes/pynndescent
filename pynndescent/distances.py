@@ -1690,6 +1690,18 @@ def wasserstein_1d(x, y, p=1):
         x_sum += x[i]
         y_sum += y[i]
 
+    # Stream the default L1 distance without materializing either CDF.
+    # Leave zero totals on the array path to preserve NumPy division semantics.
+    if p == 1 and x_sum != 0.0 and y_sum != 0.0:
+        cdf_x = 0.0
+        cdf_y = 0.0
+        result = 0.0
+        for i in range(x.shape[0]):
+            cdf_x += x[i] / x_sum
+            cdf_y += y[i] / y_sum
+            result += np.abs(cdf_x - cdf_y)
+        return result
+
     x_cdf = x / x_sum
     y_cdf = y / y_sum
 
