@@ -12,6 +12,14 @@ NN-descent runs to convergence from there. The wider heap is what keeps the
 quality: pairs compared under the codes are not compared again, so the true
 neighbours have to survive the approximate phase somewhere in the heap.
 
+Where neighbours are closer together than the codes can resolve, they do not
+survive: the codes order such points at random. Rows whose exact order disagrees
+with their approximate order (``MAX_DISORDER``) therefore have all their edges
+marked new at the switch, so that float32 NN-descent joins them again, and
+identical rows are linked to each other directly. When most of the data is
+like that the approximate phase is no use, so ``usable_build_codes`` checks a
+sample of the leaves first, and the build runs on float32 throughout.
+
 The codes and distances are those of the quantized search
 (``quantized_search``): each point ``p`` acts as a query, with int8 weights
 ``w_p`` (from ``_integer_query``), and its distance to ``q`` is
@@ -29,6 +37,7 @@ import numpy as np
 from pynndescent import leader_join
 from pynndescent.leader_join import _prefetch_point
 from pynndescent.distances import alternative_dot, squared_euclidean
+from pynndescent.duplicates import duplicate_groups
 from pynndescent.integer_dot import MAX_CODE_BYTES, dot4_u8, dot_u8
 from pynndescent.kernels import (
     KERNEL_ALT_DOT,
@@ -71,6 +80,10 @@ APPROX_WIDTH = 1.25
 # SQ8 iterations before switching to float32; None runs them until the update
 # count converges on the codes (bounded by n_iters).
 APPROX_ITERS = None
+# Share of a row's neighbour pairs that the codes may order wrongly before the
+# row is joined again on exact distances. The 99th percentile over rows is about
+# 0.05 on embeddings (agnews, landmark), and random order gives 0.5.
+MAX_DISORDER = 0.1
 CACHE_LINE = 64
 # The initialisation forest of wide data is built on a Gaussian random
 # projection to TREE_DIMENSION features, with TREE_MULTIPLIER times the trees.
@@ -605,6 +618,62 @@ def _rescore_alternative_dot(indices, flags, data, k_out, order, out_i, out_d, o
                       out_f, 2, lines)
 
 
+@numba.njit(parallel=True, cache=True)
+def _renew_disordered_rows(indices, approx, out_i, out_d, out_f, limit):
+    """Mark all edges of a rescored row new if the codes could not order them.
+
+    ``indices`` and ``approx`` are the approximate heaps, and ``out_*`` the
+    rescored ones. A row's disorder is the share of its kept pairs, other than
+    those at equal exact distances, that the approximate distances order the
+    other way (or, counting half, not at all).
+    """
+    k = out_i.shape[1]
+    for i in numba.prange(out_i.shape[0]):
+        before = np.empty(k, dtype=np.float32)
+        for a in range(k):
+            before[a] = np.inf
+            for j in range(indices.shape[1]):
+                if indices[i, j] == out_i[i, a]:
+                    before[a] = approx[i, j]
+                    break
+        pairs = 0
+        disorder = 0.0
+        for a in range(k):
+            if out_i[i, a] < 0:
+                continue
+            for b in range(a):
+                if out_i[i, b] < 0 or out_d[i, a] == out_d[i, b]:
+                    continue
+                pairs += 1
+                if before[a] == before[b]:
+                    disorder += 0.5
+                elif (before[a] < before[b]) != (out_d[i, a] < out_d[i, b]):
+                    disorder += 1.0
+        if disorder > limit * pairs:
+            for a in range(k):
+                if out_i[i, a] >= 0:
+                    out_f[i, a] = 1
+
+
+@numba.njit(parallel=True, cache=True)
+def _link_duplicates(indices, distances, flags, data, members, starts, kernel):
+    """Push each row's identical rows (up to a heap of them) into its heap, at
+    their exact distances. Each row is in one group, so has one writer."""
+    k = indices.shape[1]
+    for g in numba.prange(starts.shape[0] - 1):
+        size = starts[g + 1] - starts[g]
+        for a in range(size):
+            p = members[starts[g] + a]
+            for step in range(1, min(size, k + 1)):
+                q = members[starts[g] + (a + step) % size]
+                if kernel == KERNEL_SQEUCLIDEAN:
+                    d = np.float32(squared_euclidean(data[p], data[q]))
+                else:
+                    d = np.float32(alternative_dot(data[p], data[q]))
+                checked_flagged_heap_push(distances[p], indices[p], flags[p], d, q,
+                                          np.uint8(1))
+
+
 @numba.njit(cache=True)
 def leaf_order(leaf_array, n):
     """Points in order of first appearance in the leaves (a permutation of range(n)).
@@ -647,6 +716,95 @@ def _init_random_exact(n_neighbors, data, heap, rng_state, kernel):
                     d = alternative_dot(data[idx], data[i])
                 checked_flagged_heap_push(heap[1][i], heap[0][i], heap[2][i], d, idx,
                                           np.uint8(1))
+
+
+# --------------------------------------------------------------------------
+# Are the codes fine enough?
+# --------------------------------------------------------------------------
+
+
+@numba.njit(parallel=True, cache=True)
+def _leaf_disorder(leaves, n_rows, k, data, codes, weights, meta, kernel):
+    """For ``n_rows`` rows of each leaf, the share of pairs of their ``k``
+    nearest leaf members that the codes order wrongly (as in
+    :func:`_renew_disordered_rows`)."""
+    n_leaves, width = leaves.shape
+    out = np.zeros((n_leaves, n_rows), dtype=np.float32)
+    for r in numba.prange(n_leaves * n_rows):
+        leaf = leaves[r // n_rows]
+        size = _leaf_length(leaf)
+        a = (r % n_rows) * size // n_rows
+        p = leaf[a]
+        exact = np.full(size, np.inf, dtype=np.float32)
+        for j in range(size):
+            if j != a:
+                if kernel == KERNEL_SQEUCLIDEAN:
+                    exact[j] = squared_euclidean(data[p], data[leaf[j]])
+                else:
+                    exact[j] = alternative_dot(data[p], data[leaf[j]])
+        near = np.argsort(exact)[: min(k, size - 1)]
+        approx = np.empty(near.shape[0], dtype=np.float32)
+        for j in range(near.shape[0]):
+            q = leaf[near[j]]
+            total = dot_u8(codes, q, weights[p])
+            approx[j] = _to_distance(kernel, meta[p, 1], meta[p, 2], total, meta, q)
+        pairs = 0
+        wrong = 0.0
+        for j in range(near.shape[0]):
+            for i in range(j):  # i is at least as near as j
+                if exact[near[i]] < exact[near[j]]:
+                    pairs += 1
+                    if approx[i] == approx[j]:
+                        wrong += 0.5
+                    elif approx[i] > approx[j]:
+                        wrong += 1.0
+        if pairs:
+            out[r // n_rows, r % n_rows] = wrong / pairs
+    return out
+
+
+COARSE_SAMPLE_LEAVES = 64
+COARSE_SAMPLE_ROWS = 16
+# Mean sampled disorder from which a build stays on float32. Embeddings (agnews,
+# landmark, yahoo, inaturalist, glove) measure 0.004-0.022. On synthetic clusters
+# of shrinking width, quantized builds start losing recall at about 0.06.
+COARSE_DISORDER = 0.05
+
+
+def sample_disorder(data, leaf_array, k, kernel, codes):
+    """:func:`_leaf_disorder` of a sample of rows. ``codes`` is a
+    :func:`sq8_build_codes` result for ``data``."""
+    usable = np.flatnonzero(np.count_nonzero(leaf_array[:, :3] >= 0, axis=1) == 3)
+    if usable.shape[0] == 0:
+        return np.zeros((0, COARSE_SAMPLE_ROWS), dtype=np.float32)
+    if usable.shape[0] > COARSE_SAMPLE_LEAVES:
+        usable = np.sort(
+            np.random.default_rng(0).choice(usable, COARSE_SAMPLE_LEAVES, replace=False)
+        )
+    leaves = leaf_array[usable]
+    # Encode just the sampled rows. Their code means differ from those of all
+    # the data, but only add a constant to each row's distances.
+    rows, local = np.unique(leaves[leaves >= 0], return_inverse=True)
+    sampled = np.full(leaves.shape, -1, dtype=np.int32)
+    sampled[leaves >= 0] = local
+    values = np.ascontiguousarray(data[rows])
+    row_codes = _aligned_empty((rows.shape[0], codes[0].shape[1]), np.uint8)
+    row_codes[:] = codes[0][rows]
+    row_codes, weights, meta = encode_sq8_build(values, kernel, (row_codes, *codes[1:]))
+    return _leaf_disorder(
+        sampled, COARSE_SAMPLE_ROWS, k, values, row_codes, weights, meta, kernel
+    )
+
+
+def usable_build_codes(data, leaf_array, k, kernel, codes=None):
+    """:func:`sq8_build_codes` of ``data`` (``codes`` if given), or None if they
+    are too coarse to order close neighbours in much of the data."""
+    if codes is None:
+        codes = sq8_build_codes(data)
+    disorder = sample_disorder(data, leaf_array, k, kernel, codes)
+    if disorder.size > 0 and float(disorder.mean()) > COARSE_DISORDER:
+        return None
+    return codes
 
 
 # --------------------------------------------------------------------------
@@ -750,6 +908,19 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
     reverse_src = np.empty_like(reverse_dst)
     bucket_bounds = np.zeros((n_threads, n_threads + 1), dtype=np.int64)
 
+    def to_exact(heap):
+        """The k nearest of each row's approximate heap, by exact distance."""
+        out_i = np.empty((n, k), dtype=np.int32)
+        out_d = np.empty((n, k), dtype=np.float32)
+        out_f = np.empty((n, k), dtype=np.uint8)
+        rescore(heap[0], heap[2], data, k, leaves, out_i, out_d, out_f, n_threads,
+                default_prefetch_lines(data))
+        _renew_disordered_rows(heap[0], heap[1], out_i, out_d, out_f, MAX_DISORDER)
+        members, starts = duplicate_groups(data)
+        if members.shape[0]:
+            _link_duplicates(out_i, out_d, out_f, data, members, starts, kernel)
+        return out_i, out_d, out_f
+
     if approx_iters is None:
         approx_iters = n_iters
     approximate = quantized
@@ -767,12 +938,7 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
         if approximate and it >= approx_iters:
             if verbose:
                 print("\t Switching to exact distances")
-            out_i = np.empty((n, k), dtype=np.int32)
-            out_d = np.empty((n, k), dtype=np.float32)
-            out_f = np.empty((n, k), dtype=np.uint8)
-            rescore(heap[0], heap[2], data, k, leaves, out_i, out_d,
-                    out_f, n_threads, default_prefetch_lines(data))
-            heap = (out_i, out_d, out_f)
+            heap = to_exact(heap)
             approximate = False
             del codes, weights, meta
         if memberships is not None and (it >= leader_join.FILTER_ROUNDS or approximate != quantized):
@@ -818,10 +984,5 @@ def progressive_nn_descent(data, n_neighbors, rng_state, max_candidates, kernel,
             break
 
     if approximate:
-        out_i = np.empty((n, k), dtype=np.int32)
-        out_d = np.empty((n, k), dtype=np.float32)
-        out_f = np.empty((n, k), dtype=np.uint8)
-        rescore(heap[0], heap[2], data, k, leaves, out_i, out_d, out_f,
-                n_threads, default_prefetch_lines(data))
-        heap = (out_i, out_d, out_f)
+        heap = to_exact(heap)
     return deheap_sort(heap[0], heap[1])

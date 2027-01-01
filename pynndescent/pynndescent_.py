@@ -88,6 +88,7 @@ from pynndescent.progressive_build import (
     progressive_nn_descent,
     project_for_trees,
     sq8_build_codes,
+    usable_build_codes,
 )
 from pynndescent.hub_tree import make_hub_search_tree
 from pynndescent.search_graph import build_search_graph, permute_graph, permute_rows
@@ -711,7 +712,9 @@ def run_nn_descent(
     With ``progressive`` ("auto", True, "sq8" or False) and a fresh build from
     leaves on dense float32 squared euclidean / alternative dot data, the
     early phases run on 8-bit codes (see ``progressive_build``); "auto" does so
-    from ``progressive_build.MIN_DIMENSION`` features up.
+    from ``progressive_build.MIN_DIMENSION`` features up. Whatever the setting,
+    the build stays on float32 if the codes are too coarse to order close
+    neighbours (see ``progressive_build.usable_build_codes``).
     """
     kernel = select_kernel(dist, data)
     quantized = (
@@ -726,6 +729,12 @@ def run_nn_descent(
             or progressive_build_applies(kernel, data)
         )
     )
+    if quantized:
+        codes = usable_build_codes(data, leaf_array, n_neighbors, kernel, codes)
+        if codes is None:
+            if verbose:
+                print(ts(), "8-bit codes are too coarse for this data, using float32")
+            quantized = False
     if quantized or leaders:
         return progressive_nn_descent(
             data, n_neighbors, rng_state, max_candidates, kernel, n_iters, delta,
@@ -1367,7 +1376,10 @@ class NNDescent:
         ``tree_codes=False``, from 1024 features up it is instead built on a
         128-dimensional random projection of the data, with 1.5 times as many
         trees. ``True`` and ``"sq8"`` enable progressive construction even for
-        shorter vectors. ``False`` keeps the original build throughout.
+        shorter vectors. ``False`` keeps the original build throughout. With any
+        setting, the build runs on float32 throughout if a sample of the data
+        shows that the codes are too coarse to order close neighbours (points in
+        clusters that are tiny compared with the spread of the data).
 
     tree_codes: "auto", True or False (optional, default="auto")
         Whether to decide the sides of the initialisation forest's splits on
