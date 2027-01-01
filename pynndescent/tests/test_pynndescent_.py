@@ -2246,6 +2246,32 @@ def test_query_sample_validation():
         sparse_index.prepare(query_sample=sample)
 
 
+@pytest.mark.parametrize("prepared", [False, True])
+def test_invalid_query_sample_does_not_apply_update(prepared):
+    data = np.random.default_rng(42).normal(size=(121, 5)).astype(np.float32)
+    index = NNDescent(data[:-1], n_neighbors=10, random_state=42, n_jobs=1)
+    if prepared:
+        index.prepare()
+    before = index.neighbor_graph
+    fresh = data[-1:]
+    neighbors = np.array([[len(data) - 1, 0]])
+
+    for sample, ids, message in (
+        (fresh[:, :2], None, "features"),
+        (fresh, neighbors[:0], "row for each"),
+        (fresh, neighbors.astype(float), "integer"),
+        (fresh, neighbors + 1, "beyond"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            index.update(xs_fresh=fresh, query_sample=sample, query_neighbors=ids)
+        for actual, expected in zip(index.neighbor_graph, before):
+            np.testing.assert_array_equal(actual, expected)
+
+    # A retry may refer to the row being appended.
+    index.update(xs_fresh=fresh, query_sample=fresh, query_neighbors=neighbors)
+    assert len(index.neighbor_graph[0]) == len(data)
+
+
 def test_update_with_query_sample():
     data, sample, queries = _out_of_distribution_problem()
     fresh = data[6000:]
