@@ -18,7 +18,7 @@ run:
   single queries 5-7 times faster than the partition at the same recall, in a
   small fraction of the memory, and its rows take a third of the disk (the
   partition stores each row once per cluster it was assigned to). With
-  ``index_kwds={"quantization": "sq8"}`` (or ``"sq4"``) the search runs on codes
+  ``index_kwds={"quantization": "sq8"}`` (or ``"sq4"``, ``"sq4_rotated"``) the search runs on codes
   and only the rerank reads rows, so it stays fast with the rows uncached.
 * *The partition* (:func:`query_partitions`, :class:`PartitionIndex`): each
   cluster searched on its own, as when clusters live on different machines.
@@ -624,11 +624,13 @@ def _write_codes(index, rows, path, verbose=False, block=65536):
     are fitted on a sample, full ranges in a pass over the rows. Rows are padded
     and aligned as the integer-query search wants them, and their statistics
     saved, so loading the codes never reads them all."""
+    from pynndescent.sq_encoding import rotation_weights
     from pynndescent.integer_dot import CODE_ALIGNMENT
     from pynndescent.kernels import select_kernel
     from pynndescent.quantized_search import (
         compute_code_statistics,
         encode,
+        encode_rotated_sq4,
         fit_pca_projection,
         fit_scalar_quantizer,
         project_rows,
@@ -648,7 +650,9 @@ def _write_codes(index, rows, path, verbose=False, block=65536):
         return x if projection is None else project_rows(x, *projection)
 
     clip = getattr(index, "_sq_clip_quantile", index._sq_clip_quantiles[bits])
-    if clip:
+    rotated = index.quantization == "sq4_rotated"
+    dims = rows.shape[1] if projection is None else projection[1].shape[1]
+    if clip and not rotated:
         rng = np.random.default_rng(seed)
         sample = np.sort(rng.choice(N, min(N, 100_000), replace=False))
         x = np.asarray(rows[sample], dtype=np.float32)
@@ -656,14 +660,13 @@ def _write_codes(index, rows, path, verbose=False, block=65536):
         offsets, scales = fit_scalar_quantizer(
             x, bits, sample_size=x.shape[0], clip_quantile=clip, random_state=seed
         )
-    else:
+    elif not rotated:
         lo = hi = None
         for a in range(0, N, block):
             x = encoded(a, a + block)
             lo = x.min(axis=0) if lo is None else np.minimum(lo, x.min(axis=0))
             hi = x.max(axis=0) if hi is None else np.maximum(hi, x.max(axis=0))
         offsets, scales = quantizer_from_ranges(lo, hi, bits)
-    dims = offsets.shape[0]
     width = dims if bits == 8 else (dims + 1) // 2
     aligned = getattr(index, "_sq_integer_query", False) or getattr(
         index, "_sq_align_codes", False
@@ -671,11 +674,15 @@ def _write_codes(index, rows, path, verbose=False, block=65536):
     if aligned:
         width = -(-width // CODE_ALIGNMENT) * CODE_ALIGNMENT
     codes = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint8, shape=(N, width))
-    for a in range(0, N, block):
-        c = encode(encoded(a, a + block), offsets, scales, bits)
-        codes[a : a + c.shape[0], : c.shape[1]] = c
-        if c.shape[1] < width:
-            codes[a : a + c.shape[0], c.shape[1] :] = 0
+    if rotated:
+        index._sq_rotation = rotation_weights(dims, seed)
+        offsets, scales, _ = encode_rotated_sq4(rows, index._sq_rotation, clip, out=codes)
+    else:
+        for a in range(0, N, block):
+            c = encode(encoded(a, a + block), offsets, scales, bits)
+            codes[a : a + c.shape[0], : c.shape[1]] = c
+            if c.shape[1] < width:
+                codes[a : a + c.shape[0], c.shape[1] :] = 0
     codes.flush()
     del codes
     codes = np.asarray(np.load(path, mmap_mode="r"))
@@ -785,8 +792,9 @@ def prepare_global(
     index_kwds: dict, optional
         Extra keyword arguments for the :class:`NNDescent` index, for instance
         ``pruning_degree_multiplier``, ``search_tree_leaf_size``,
-        ``quantization`` ("sq8" or "sq4": searches then run on the codes and
-        only the rerank reads rows) and ``quantization_dims``.
+        ``quantization`` ("sq8", "sq4" or "sq4_rotated": searches then run on the codes and
+        only the rerank reads rows) and ``quantization_dims``. Rotated SQ4
+        supports full dimensions only.
     """
     from pynndescent import NNDescent
 
@@ -803,8 +811,8 @@ def prepare_global(
         raise ValueError(f"entry must be one of {ENTRIES}")
     kwds = dict(index_kwds or {})
     kwds.pop("n_iters", None)
-    if kwds.get("quantization") not in (None, "sq8", "sq4"):
-        raise ValueError("a global index supports quantization None, 'sq8' or 'sq4'")
+    if kwds.get("quantization") not in (None, "sq8", "sq4", "sq4_rotated"):
+        raise ValueError("a global index supports quantization None, 'sq8', 'sq4' or 'sq4_rotated'")
     if kwds.get("rerank_precision", "float32") != "float32":
         raise ValueError("a global index reranks from its float32 rows")
     spec = {
@@ -1121,21 +1129,21 @@ class GlobalIndex:
         self._trial = {True: [0.0, 0], False: [0.0, 0]} if self._candidates else None
         self._set_hints(self._candidates, False)
 
-    def _search(self, Q, k, epsilon):
+    def _search(self, Q, k, epsilon, expansion_budget):
         if self.prefetch != "auto" or not self._hinted:
-            return self.index.query(Q, k=k, epsilon=epsilon)
+            return self.index.query(Q, k=k, epsilon=epsilon, expansion_budget=expansion_budget)
         if self._trial is None:
             self._since_check += Q.shape[0]
             if self._since_check >= self.prefetch_check:
                 self._start_trial()
             if self._trial is None:
-                return self.index.query(Q, k=k, epsilon=epsilon)
+                return self.index.query(Q, k=k, epsilon=epsilon, expansion_budget=expansion_budget)
         trial = self._trial
         # Alternate, so that both settings meet the same conditions.
         on = trial[True][1] <= trial[False][1]
         self._set_hints(self._candidates, on)
         t0 = time.perf_counter()
-        result = self.index.query(Q, k=k, epsilon=epsilon)
+        result = self.index.query(Q, k=k, epsilon=epsilon, expansion_budget=expansion_budget)
         trial[on][0] += time.perf_counter() - t0
         trial[on][1] += Q.shape[0]
         half = self.prefetch_trial // 2
@@ -1146,9 +1154,11 @@ class GlobalIndex:
             self._since_check = 0
         return result
 
-    def query(self, queries, k=10, epsilon=0.1):
+    def query(self, queries, k=10, epsilon=0.1, *, expansion_budget=None):
         """``(indices, distances)`` of the ``k`` approximate nearest rows of each
-        query: build row ids (int64) and distances in the build's metric."""
+        query: build row ids (int64) and distances in the build's metric.
+        For SQ indexes an optional positive expansion budget replaces epsilon.
+        """
         Q = np.array(queries, dtype=np.float32, order="C", copy=True)
         if Q.ndim == 1:
             Q = Q[None, :]
@@ -1157,7 +1167,7 @@ class GlobalIndex:
         _check_finite(Q)
         if self.metric == "cosine":
             _normalize_rows(Q)
-        idx, dist = self._search(Q, k, epsilon)
+        idx, dist = self._search(Q, k, epsilon, expansion_budget)
         dist = np.asarray(dist, dtype=np.float32)
         if self.metric in ("sqeuclidean", "cosine"):
             dist = dist**2
