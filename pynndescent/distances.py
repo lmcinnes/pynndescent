@@ -175,7 +175,7 @@ def chebyshev(x, y):
     return result
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=False)
 def minkowski(x, y, p=2):
     r"""Minkowski distance.
 
@@ -187,6 +187,9 @@ def minkowski(x, y, p=2):
     for p=infinity it is Chebyshev distance. In general it is better
     to use the more specialised functions for those distances.
     """
+    if p == np.inf:
+        return chebyshev(x, y)
+
     result = 0.0
     for i in range(x.shape[0]):
         result += (np.abs(x[i] - y[i])) ** p
