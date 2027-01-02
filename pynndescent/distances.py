@@ -1727,17 +1727,32 @@ def circular_kantorovich(x, y, p=1):
         x_cdf[i] += x_cdf[i - 1]
         y_cdf[i] += y_cdf[i - 1]
 
-    mu = np.median(x_cdf - y_cdf)
-
-    # Now we just want minkowski distance on the CDFs shifted by mu
+    # We want the minkowski distance on the CDFs shifted by the constant mu that
+    # minimizes it: the median for p=1, the mean for p=2, and the root of the
+    # (monotone) derivative for larger p.
     result = 0.0
     if p > 2:
-        for i in range(x_cdf.shape[0]):
-            result += np.abs(x_cdf[i] - y_cdf[i] - mu) ** p
+        diff = x_cdf - y_cdf
+        low = np.min(diff)
+        high = np.max(diff)
+        for _ in range(30):
+            mu = 0.5 * (low + high)
+            slope = 0.0
+            for i in range(diff.shape[0]):
+                val = diff[i] - mu
+                slope += np.sign(val) * np.abs(val) ** (p - 1)
+            if slope > 0:
+                low = mu
+            else:
+                high = mu
+
+        for i in range(diff.shape[0]):
+            result += np.abs(diff[i] - mu) ** p
 
         return result ** (1.0 / p)
 
     elif p == 2:
+        mu = np.mean(x_cdf - y_cdf)
         for i in range(x_cdf.shape[0]):
             val = x_cdf[i] - y_cdf[i] - mu
             result += val * val
@@ -1745,6 +1760,7 @@ def circular_kantorovich(x, y, p=1):
         return np.sqrt(result)
 
     elif p == 1:
+        mu = np.median(x_cdf - y_cdf)
         for i in range(x_cdf.shape[0]):
             result += np.abs(x_cdf[i] - y_cdf[i] - mu)
 
