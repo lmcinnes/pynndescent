@@ -121,10 +121,11 @@ Behaviour changes
   floating point rounding can no longer make them negative (or NaN).
 * ``proxy_inner_product`` search results are ranked by inner product, and a
   zero inner product is treated as maximally distant.
-* ``circular_kantorovich`` centers the CDF difference with its median rather
-  than the median of its ``p``-th powers, and ``sinkhorn`` ignores zero-mass
-  bins and normalizes the marginals, so both give different (correct) values
-  from 0.7.
+* ``circular_kantorovich`` shifts the CDF difference by the constant that
+  minimizes its ``p``-norm (the median for ``p=1``, the mean for ``p=2``)
+  rather than the median of its ``p``-th powers, and ``sinkhorn`` ignores
+  zero-mass bins and normalizes the marginals, so both give different (correct)
+  values from 0.7.
 * ``NNDescent`` validates its inputs (``n_neighbors`` and the data) up front,
   and ``transform(None)`` on a compressed ``PyNNDescentTransformer`` raises a
   clear error.
