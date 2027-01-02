@@ -516,8 +516,9 @@ def test_sparse_wasserstein_1d_widely_spaced_bins():
 def test_circular_kantorovich_centering(dtype, p, x, y, centered_difference):
     x = np.asarray(x, dtype=dtype)
     y = np.asarray(y, dtype=dtype)
-    # Analytically centered CDF differences, independent of the implementation.
-    expected = np.linalg.norm(centered_difference, ord=p)
+    # Smallest norm over a fine grid of shifts, independent of the implementation.
+    shifts = np.linspace(-1, 1, 20001)[:, np.newaxis]
+    expected = np.min(np.linalg.norm(centered_difference - shifts, ord=p, axis=1))
     result = dist.circular_kantorovich(x, y, p)
     assert result == pytest.approx(expected, abs=1e-6)
     assert dist.circular_kantorovich(y, x, p) == pytest.approx(result, abs=1e-6)
@@ -527,6 +528,15 @@ def test_circular_kantorovich_centering(dtype, p, x, y, centered_difference):
         ) == pytest.approx(result, abs=1e-6)
     assert dist.circular_kantorovich(x, x, p) == pytest.approx(0.0, abs=1e-6)
     assert dist.circular_kantorovich(3 * x, 5 * y, p) == pytest.approx(result, abs=1e-6)
+
+
+@pytest.mark.parametrize("p", [1, 2, 3, 4])
+def test_circular_kantorovich_triangle_inequality(p):
+    rng = np.random.default_rng(0)
+    for x, y, z in rng.dirichlet(np.full(8, 0.5), size=(200, 3)):
+        direct = dist.circular_kantorovich(x, z, p)
+        detour = dist.circular_kantorovich(x, y, p) + dist.circular_kantorovich(y, z, p)
+        assert direct <= detour + 1e-9
 
 
 def test_bit_hamming():
