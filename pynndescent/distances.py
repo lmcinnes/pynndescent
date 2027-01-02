@@ -1313,7 +1313,7 @@ def true_angular_from_alt_cosine(d):
     .. math::
         D_{angular}(x, y) = \frac{\arccos(2^{-D_{alt}})}{\pi}
     """
-    return np.arccos(pow(2.0, -d)) / np.pi
+    return np.arccos(min(pow(2.0, -d), 1.0)) / np.pi
 
 
 @numba.njit(fastmath=True)
